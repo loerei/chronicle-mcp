@@ -552,6 +552,40 @@ Always write clean code
       assert.strictEqual(execStep.status, "DONE");
       assert.strictEqual(execStep.toolResult, "File contents here");
     });
+
+    it("should classify compaction resumption headers as system CHECKPOINT steps", () => {
+      const sessionId = "session-compaction-test";
+      const jsonl = [
+        JSON.stringify({
+          type: "USER_INPUT",
+          step_index: 0,
+          content: "Initial request",
+          created_at: "2026-08-20T10:00:00.000Z",
+        }),
+        JSON.stringify({
+          type: "CHECKPOINT",
+          step_index: 1,
+          source: "SYSTEM",
+          status: "DONE",
+          content: "# Resuming from a compaction\n\nYou are continuing work...",
+          created_at: "2026-08-20T10:05:00.000Z",
+        }),
+        JSON.stringify({
+          type: "USER_INPUT",
+          step_index: 2,
+          content: "Next request",
+          created_at: "2026-08-20T10:06:00.000Z",
+        }),
+      ].join("\n");
+
+      const session = SessionParser.parseAntigravity(sessionId, jsonl);
+      assert.ok(session);
+      const allSteps = session.turns!.flatMap((t) => t.steps || []);
+      const ckpt = allSteps.find((s) => s.type === "CHECKPOINT");
+      assert.ok(ckpt, "Must find CHECKPOINT step");
+      assert.strictEqual(ckpt.category, "system");
+      assert.strictEqual(ckpt.type, "CHECKPOINT");
+    });
   });
 
   describe("AntigravityAdapter & discoverBrainArtifacts", () => {

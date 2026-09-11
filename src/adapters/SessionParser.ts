@@ -469,7 +469,13 @@ export class SessionParser {
       }
 
       // Handle CHECKPOINT explicitly as a system event
-      if (stepType === "CHECKPOINT" || (raw.content && typeof raw.content === "string" && raw.content.startsWith("{{ CHECKPOINT"))) {
+      if (
+        stepType === "CHECKPOINT" ||
+        (raw.content &&
+          typeof raw.content === "string" &&
+          (raw.content.startsWith("{{ CHECKPOINT") ||
+            raw.content.startsWith("# Resuming from a compaction")))
+      ) {
         activeTurn.steps.push({
           stepIndex,
           turnIndex: activeTurn.turnIndex,

@@ -898,7 +898,15 @@ function sumTokens(tokens: number[], start: number, end: number): number {
 
 export function isCheckpointStep(step: StepData): boolean {
   if (step.type === "CHECKPOINT") return true;
-  if (step.category === "system" && step.content && (step.content.startsWith("{{ CHECKPOINT") || step.content.includes("CHECKPOINT"))) return true;
+  if (
+    step.category === "system" &&
+    step.content &&
+    (step.content.startsWith("{{ CHECKPOINT") ||
+      step.content.includes("CHECKPOINT") ||
+      step.content.startsWith("# Resuming from a compaction"))
+  ) {
+    return true;
+  }
   return false;
 }
 

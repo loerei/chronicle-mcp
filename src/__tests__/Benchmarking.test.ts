@@ -698,4 +698,71 @@ describe("Benchmarking Logic", () => {
     assert.strictEqual(prefixBenchmarks[0].totalSteps, 7);
     assert.ok(prefixBenchmarks[0].cumulativeInputTokens > 0);
   });
+
+  it("should preserve step.type CHECKPOINT in SqliteHistoryStore and recognize Antigravity compaction headers", async () => {
+    const { computeSessionBenchmarks } = await import("../search.js");
+    setStore(sqliteStore);
+
+    const sessionId = "antigravity-compaction-session-123";
+    const steps: StepData[] = [
+      { stepIndex: 0, turnIndex: 1, stepOrder: 1, category: "user", status: "DONE", content: "Do some complex task" },
+      { stepIndex: 1, turnIndex: 1, stepOrder: 2, category: "agent", status: "DONE", content: "Working on it" },
+      {
+        stepIndex: 2,
+        turnIndex: 2,
+        stepOrder: 1,
+        category: "system",
+        type: "CHECKPOINT",
+        status: "DONE",
+        content: "# Resuming from a compaction\n\nYou are continuing work on the task described above...",
+      },
+      { stepIndex: 3, turnIndex: 2, stepOrder: 2, category: "user", status: "DONE", content: "Proceed with step 2" },
+      { stepIndex: 4, turnIndex: 2, stepOrder: 3, category: "agent", status: "DONE", content: "Completed step 2" },
+    ];
+
+    const turns: TurnData[] = [
+      {
+        turnIndex: 1,
+        userPrompt: "Do some complex task",
+        assistantResponse: "Working on it",
+        turnText: "Do some complex task Working on it",
+        inputTokens: 10,
+        outputTokens: 20,
+        toolCount: 0,
+        errorCount: 0,
+      },
+      {
+        turnIndex: 2,
+        userPrompt: "Proceed with step 2",
+        assistantResponse: "Completed step 2",
+        turnText: "Proceed with step 2 Completed step 2",
+        inputTokens: 5,
+        outputTokens: 15,
+        toolCount: 0,
+        errorCount: 0,
+      },
+    ];
+
+    const session: SessionData = {
+      id: sessionId,
+      adapter: "antigravity",
+      title: "Antigravity Compaction Checkpoint Test",
+      createdAt: 1000,
+      firstPrompt: "Do some complex task",
+    };
+
+    sqliteStore.saveSession(session, turns, steps);
+
+    // Verify roundtrip from SQLite
+    const retrievedSteps = sqliteStore.getSteps(sessionId);
+    assert.strictEqual(retrievedSteps.length, 5);
+    const checkpointStep = retrievedSteps.find((s) => s.stepIndex === 2);
+    assert.ok(checkpointStep, "Checkpoint step must exist");
+    assert.strictEqual(checkpointStep.type, "CHECKPOINT", "Retrieved step must have type CHECKPOINT");
+
+    // Verify benchmarking detects it
+    const benchmarks = await computeSessionBenchmarks([sessionId]);
+    assert.strictEqual(benchmarks.length, 1);
+    assert.strictEqual(benchmarks[0].checkpointsCount, 1, "Should count exactly 1 checkpoint");
+  });
 });

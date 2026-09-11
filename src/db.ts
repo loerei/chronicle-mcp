@@ -353,6 +353,7 @@ function mapRowToStepData(r: any): StepData {
     turnIndex: r.turn_index,
     stepOrder: r.step_order,
     category: r.category,
+    type: r.type ?? undefined,
     kind: r.kind ?? undefined,
     status: r.status,
     content: r.content ?? undefined,
@@ -748,6 +749,7 @@ export function initDatabaseSchema(db: DatabaseSync): void {
       step_index INTEGER NOT NULL,
       step_order INTEGER NOT NULL,
       category TEXT NOT NULL,
+      type TEXT,
       kind TEXT,
       status TEXT NOT NULL,
       content TEXT,
@@ -772,6 +774,23 @@ export function initDatabaseSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_steps_status ON transcript_steps(session_id, status);
     CREATE INDEX IF NOT EXISTS idx_steps_subagent ON transcript_steps(subagent_session_id);
   `);
+
+  ensureStepColumnsExist(db);
+}
+
+function ensureStepColumnsExist(db: DatabaseSync): void {
+  try {
+    const stepColumns = db.prepare("PRAGMA table_info(transcript_steps)").all() as { name: string }[];
+    if (stepColumns.length > 0) {
+      const hasType = stepColumns.some((col) => col.name === "type");
+      if (!hasType) {
+        db.exec("ALTER TABLE transcript_steps ADD COLUMN type TEXT;");
+      }
+      db.exec("CREATE INDEX IF NOT EXISTS idx_steps_type ON transcript_steps(type);");
+    }
+  } catch (err) {
+    console.error("[Chronicle MCP] Failed to ensure transcript_steps columns:", err);
+  }
 }
 
 export function getDb(): DatabaseSync {
@@ -1943,12 +1962,12 @@ export class SqliteHistoryStore implements HistoryStore {
 
         const insertStep = db.prepare(`
           INSERT INTO transcript_steps (
-            session_id, turn_index, step_index, step_order, category, kind,
+            session_id, turn_index, step_index, step_order, category, type, kind,
             status, content, thinking, tool_name, server_name, file_path,
             exit_code, error_message, tool_args, tool_result, tool_duration_ms,
             subagent_session_id, created_at, is_undone
           )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `);
 
         for (const step of steps) {
@@ -1958,6 +1977,7 @@ export class SqliteHistoryStore implements HistoryStore {
             step.stepIndex,
             step.stepOrder ?? step.stepIndex,
             step.category ?? "agent",
+            step.type ?? null,
             step.kind ?? null,
             step.status ?? "DONE",
             step.content ?? null,
