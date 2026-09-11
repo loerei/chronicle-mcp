@@ -85,26 +85,27 @@ export function cosineSimilarityFloat32(
   return Number.isNaN(sim) ? 0 : sim;
 }
 
-let extractor: any = null;
+let extractorPromise: Promise<any> | null = null;
 
-export async function getExtractor() {
-  if (extractor) {
-    return extractor;
+export async function getExtractor(): Promise<any> {
+  if (!extractorPromise) {
+    extractorPromise = pipeline("feature-extraction", "Xenova/all-MiniLM-L6-v2", {
+      device: "cpu",
+      dtype: "fp32",
+    });
   }
-  
-  // Disable native/local path warnings and log noise
-  // pipeline returns a singleton or cached pipeline instance
-  extractor = await pipeline("feature-extraction", "Xenova/all-MiniLM-L6-v2", {
-    device: "cpu", // Force CPU execution to avoid GPU driver issues on server environment
-  });
-  return extractor;
+  return extractorPromise;
 }
 
 export async function getEmbedding(text: string): Promise<number[]> {
   const pipe = await getExtractor();
-  // Generate embedding with mean pooling and L2 normalization
-  const output = await pipe(text, { pooling: "mean", normalize: true });
-  // output.data is a Float32Array containing the vector coordinates
+  const safeText = typeof text === "string" && text.trim().length > 0 ? text : " ";
+  const output = await pipe(safeText, {
+    pooling: "mean",
+    normalize: true,
+    truncation: true,
+    max_length: 512,
+  });
   return Array.from(output.data);
 }
 
@@ -114,7 +115,31 @@ export interface EmbeddingClient {
 
 export class TransformersEmbeddingClient implements EmbeddingClient {
   async embed(texts: string[]): Promise<number[][]> {
-    return Promise.all(texts.map(text => getEmbedding(text)));
+    if (texts.length === 0) return [];
+    const pipe = await getExtractor();
+    const batchSize = 16;
+    const results: number[][] = [];
+
+    for (let i = 0; i < texts.length; i += batchSize) {
+      const batch = texts.slice(i, i + batchSize);
+      const safeBatch = batch.map((t) => (typeof t === "string" && t.trim().length > 0 ? t : " "));
+      const output = await pipe(safeBatch, {
+        pooling: "mean",
+        normalize: true,
+        truncation: true,
+        max_length: 512,
+      });
+
+      if (safeBatch.length === 1) {
+        results.push(Array.from(output.data));
+      } else {
+        for (let b = 0; b < safeBatch.length; b++) {
+          const slice = output.data.subarray(b * EMBEDDING_DIMENSION, (b + 1) * EMBEDDING_DIMENSION);
+          results.push(Array.from(slice));
+        }
+      }
+    }
+    return results;
   }
 }
 
