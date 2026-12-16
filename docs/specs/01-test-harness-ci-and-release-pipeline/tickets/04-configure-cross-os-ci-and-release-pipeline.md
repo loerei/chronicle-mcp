@@ -14,7 +14,7 @@ planned
 
 Implement cross-OS CI verification and the `SINGLE-PACKAGE-REGISTRY.md` release pipeline using `.changes/*.md` fragments, a deterministic SemVer bump script, isolated tarball smoke testing, and npm OIDC Trusted Publishing.
 
-- [ ] 1. **Add deterministic changelog fragment bump script and release policy**:
+- [x] 1. **Add deterministic changelog fragment bump script and release policy**:
   - **Files:** **[NEW]** [scripts/release-bump.mjs](file:///d:/Projects/chronicle-mcp/scripts/release-bump.mjs), **[NEW]** [scripts/verify-changelog-fragment.mjs](file:///d:/Projects/chronicle-mcp/scripts/verify-changelog-fragment.mjs), **[NEW]** [docs/release-policy.md](file:///d:/Projects/chronicle-mcp/docs/release-policy.md), **[NEW]** [CHANGELOG.md](file:///d:/Projects/chronicle-mcp/CHANGELOG.md), **[NEW]** [.changes/.gitkeep](file:///d:/Projects/chronicle-mcp/.changes/.gitkeep), **[MODIFY]** [AGENTS.md](file:///d:/Projects/chronicle-mcp/AGENTS.md), **[MODIFY]** [package.json](file:///d:/Projects/chronicle-mcp/package.json)
   - `scripts/release-bump.mjs`: Reads all `.changes/*.md` files (ignoring `.gitkeep`), parses YAML frontmatter `bump: patch | minor | major`, deterministically computes the next SemVer version (`max` bump) from `package.json`, prepends a formatted release section to `CHANGELOG.md`, updates `package.json`, and deletes consumed fragments. Supports `--dry-run` and exits `1` if zero fragments exist or frontmatter is invalid.
   - `scripts/verify-changelog-fragment.mjs`: Validates that every `.changes/*.md` file has valid frontmatter (`bump: patch | minor | major`) and a non-empty summary body.
@@ -46,7 +46,7 @@ Implement cross-OS CI verification and the `SINGLE-PACKAGE-REGISTRY.md` release 
 ## Acceptance Criteria
 - [ ] `scripts/release-bump.mjs` deterministically computes SemVer `max` bump, updates `package.json` + `CHANGELOG.md`, deletes consumed fragments, and exits `1` on invalid/missing fragments.
 - [ ] `.github/workflows/ci.yml`, `.github/workflows/sonarcloud.yml`, and `.github/workflows/release.yml` have valid YAML syntax and enforce tag-to-manifest parity, isolated tarball smoke testing, PR changelog gating, and OIDC Trusted Publishing.
-- [ ] `AGENTS.md` addition is strictly 3–4 lines linking `docs/release-policy.md`.
+- [x] `AGENTS.md` addition is strictly 3–4 lines linking `docs/release-policy.md`.
 - [ ] Execute automated verification command: `pnpm run check && pnpm run verify:changes && pnpm run build`.
 
 ## Verification Command

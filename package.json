@@ -29,7 +29,9 @@
     "clean": "node scripts/clean.mjs",
     "build": "pnpm run check && tsc",
     "build:fast": "tsc",
-    "start": "node dist/index.js"
+    "start": "node dist/index.js",
+    "release:bump": "node scripts/release-bump.mjs",
+    "verify:changes": "node scripts/verify-changelog-fragment.mjs"
   },
   "dependencies": {
     "@huggingface/transformers": "^3.0.0",
