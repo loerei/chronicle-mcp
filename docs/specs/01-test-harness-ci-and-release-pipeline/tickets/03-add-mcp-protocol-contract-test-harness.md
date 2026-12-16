@@ -14,7 +14,7 @@ planned
 
 Add an end-to-end JSON-RPC contract test suite using `@modelcontextprotocol/sdk`'s official `Client` and `InMemoryTransport` so every MCP tool, schema, progress notification, and error envelope is verified over the wire before Epics 02–04 refactor storage, adapters, and server internals.
 
-- [ ] 1. **Create `InMemoryTransport` MCP client/server test harness**:
+- [x] 1. **Create `InMemoryTransport` MCP client/server test harness**:
   - **Files:** **[NEW]** [src/__tests__/McpProtocolContract.test.ts](file:///d:/Projects/chronicle-mcp/src/__tests__/McpProtocolContract.test.ts)
   - Connect an MCP `Client` (`@modelcontextprotocol/sdk/client/index.js`) to the live chronicle `Server` over `InMemoryTransport.createLinkedPair()` (`@modelcontextprotocol/sdk/inMemory.js`), backed by an isolated `SqliteHistoryStore(":memory:")` and `MockEmbeddingClient`.
   - Exercise and assert wire-level contracts for:
@@ -25,9 +25,9 @@ Add an end-to-end JSON-RPC contract test suite using `@modelcontextprotocol/sdk`
   - Properly close both client and transport in `afterEach`.
 
 ## Acceptance Criteria
-- [ ] `McpProtocolContract.test.ts` verifies `listTools`, all 9 default tools via `callTool`, `_meta.progressToken`, and error envelopes strictly through the MCP `Client` + `InMemoryTransport` seam.
-- [ ] Zero real filesystem mutations to `~/.config/chronicle-mcp` or live ONNX model loads occur during execution.
-- [ ] Execute automated verification command: `pnpm run test:unit`.
+- [x] `McpProtocolContract.test.ts` verifies `listTools`, all 9 default tools via `callTool`, `_meta.progressToken`, and error envelopes strictly through the MCP `Client` + `InMemoryTransport` seam.
+- [x] Zero real filesystem mutations to `~/.config/chronicle-mcp` or live ONNX model loads occur during execution.
+- [x] Execute automated verification command: `pnpm run test:unit`.
 
 ## Verification Command
 ```bash

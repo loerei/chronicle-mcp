@@ -225,7 +225,7 @@ export async function syncHistory(force: boolean = false, reporter?: ProgressRep
 }
 
 // Initialize MCP Server
-const server = new Server(
+export const server = new Server(
   // NOSONAR
   {
     name: "chronicle-mcp",
