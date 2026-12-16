@@ -111,6 +111,8 @@ flowchart TD
     
     Choice -->|"Inspect detailed tool calls / errors / thinking"| DeepInspect["Call query_transcript(sessionId, turnIndex=-1, detailLevel='full', include=['executions', 'thinking'])"]
     
+    Choice -->|"Export full session transcript to Markdown/JSON"| ExportTranscript["Call query_transcript(sessionId, detailLevel='full', output='<path.md>')"]
+    
     Choice -->|"Trace subagent tree & hierarchy"| RelTree["Call get_session_relationship(sessionId, maxDepth=3)"]
     
     Choice -->|"Aggregate subagent execution history"| SubtreeHistory["Call query_transcript(sessionId, includeSubtree=true, detailLevel='compact')"]
@@ -130,15 +132,18 @@ flowchart TD
    - Call \`list_sessions(scope='workspace', limit=10)\` $\\rightarrow$ returns compact 1-line numbered markdown list with turns, steps, and error badges (\`, 1 error\`).
 3. **Read High-Level Dialogue**:
    - Call \`query_transcript(sessionId, lastTurns=5, detailLevel='compact')\` (saves ~80% tokens compared to full dumps).
+   - To recover verbatim dialogue while keeping 1-line execution summaries, use granular detail: \`detailLevel: { dialogue: "full", executions: "compact" }\` or override \`dialogueDetailLevel: "full"\`.
 4. **Deep-Dive Specific Turn or Errors**:
    - Call \`query_transcript(sessionId, turnIndex=-1, detailLevel='full')\` to examine full arguments, results, thinking, and file modifications.
 5. **Debug Subagent Swarms**:
-   - Call \`get_session_relationship(sessionId, maxDepth=3)\` to map child/parent links.
+   - Call \`get_session_relationship(sessionId, maxDepth=3)\` to map child/parent links (default: compact Markdown tree; \`format='json'\` with \`detailLevel='compact'|'full'\`, \`output='<path>'\`).
    - Call \`query_transcript(sessionId, includeSubtree=true, detailLevel='compact')\` to see full chronological timeline across all subagents.
 6. **Analyze Tool Usage & Thrashing**:
    - Call \`get_tool_usage_stats(format='markdown')\` to view formatted execution counts, failure rates, and detected loop thrashing.
 7. **Inspect Artifacts**:
    - Call \`get_session_artifacts(sessionId, includeSubtree=true)\` to retrieve plans, walkthroughs, and designs produced by the session and its subagents.
+8. **Export Full Transcript to Disk**:
+   - Call \`query_transcript(sessionId, detailLevel='full', output='<path>/transcript.md')\` to stream unabridged dialogue and executions directly to a Markdown or JSON file with zero token consumption.
 
 ### Session ID Prefix Resolution
 - **Prefix Lookup**: All tools accepting \`sessionId\` (\`query_transcript\`, \`get_session_relationship\`, \`get_session_artifacts\`) support short hex prefixes (minimum 6 characters, e.g. \`105081dd\`).
@@ -147,7 +152,7 @@ flowchart TD
 ### Parameter Bounds & Validation
 - \`limit\`: Clamped between 1 and 100 across all tools (defaults: 5 for \`search_history\`, 10 for \`list_sessions\`, 30 for \`get_tool_usage_stats\`).
 - \`maxSnippetChars\`: Clamped between 20 and 500 characters (default: 120) for markdown titles and assistant snippets.
-- \`format\`: \`"markdown"\` (default compact 1-line presentation) or \`"json"\` (structured data).
+- \`format\`: \`"markdown"\` / \`"compact"\` (default compact hierarchy or 1-line presentation) or \`"json"\` (structured data).
 - \`detailLevel\`: In JSON mode, \`"compact"\` (default essential projection) or \`"full"\` (unabridged fields).
 - \`fields\` / \`order\`: Optional array or comma-separated string to project specific keys (e.g. \`fields: ["id", "title"]\`).
 - \`output\`: Direct file export path (\`.md\` or \`.json\`) to write large payloads directly to disk without context token consumption.
@@ -162,8 +167,8 @@ flowchart TD
 | :--- | :--- | :--- |
 | \`search_history\` | Zero-copy turn-level hybrid (FTS5 + Vector BLOB RRF), semantic, or keyword search across sessions (default: compact markdown). | Searching within an already known single session turn (use \`query_transcript\`). |
 | \`list_sessions\` | Finding sessions by \`scope\`, \`adapter\`, \`parentId\` ('root'|'<id>'), \`role\`, \`hasErrors\`, or \`sortBy='active'\` (default: compact markdown). | Reading transcript dialogue or steps (use \`query_transcript\`). |
-| \`query_transcript\` | Reading dialogue, turn slicing (\`turnIndex\`, \`lastTurns\`, \`startTurn\`/\`endTurn\`), \`detailLevel\` ('compact'|'full'|'summary'), \`toolFilter\`, or \`includeSubtree\`. | Searching across all sessions with natural language query (use \`search_history\`). |
-| \`get_session_relationship\` | Exploring parent, ancestors, child subagents hierarchy, with optional \`includeMandate\`. | Querying step content or tool execution results (use \`query_transcript\`). |
+| \`query_transcript\` | Reading dialogue, turn slicing (\`turnIndex\`, \`lastTurns\`, \`startTurn\`/\`endTurn\`), \`detailLevel\` ('compact'|'full'|'summary' or granular \`{ dialogue, executions }\`), \`toolFilter\`, \`includeSubtree\`, or exporting full transcript directly to disk via \`output\`. | Searching across all sessions with natural language query (use \`search_history\`). |
+| \`get_session_relationship\` | Exploring parent, ancestors, child subagents hierarchy (default: compact Markdown tree; \`format='json'\` with \`detailLevel='compact'|'full'\`, \`output='<path>'\`). | Querying step content or tool execution results (use \`query_transcript\`). |
 | \`get_tool_usage_stats\` | Retrieving per-tool execution counts, failure rates, average durations, and thrash loops across sessions (\`format='markdown'\` or \`'json'\`). | Inspecting individual tool arguments or results (use \`query_transcript\`). |
 | \`get_session_artifacts\` | Retrieving generated markdown artifacts (walkthroughs, implementation plans, notes) with optional subtree discovery. | Reading raw step logs or tool execution details (use \`query_transcript\`). |
 | \`get_session_benchmarks\` | Comparing token usage, duration, cache hit rates, and peak context size across sessions. | Retrieving actual conversation text or code artifacts. |
@@ -197,6 +202,16 @@ export function renderSearchGuide(): string {
      "detailLevel": "compact"
    }
    \`\`\`
+3. **Export Full Transcript to Disk (Zero Context Tokens)**:
+   \`\`\`json
+   {
+     "sessionId": "105081dd",
+     "detailLevel": "full",
+     "output": "C:/path/to/transcript.md",
+     "includeSubtree": true
+   }
+   \`\`\`
+   - Writes unabridged session conversation, tool calls, and subagent timeline directly to disk.
 
 ### Search Modes
 - \`mode: "hybrid"\` (Default): Combines FTS5 full-text keyword ranking with vector BLOB cosine similarity using Reciprocal Rank Fusion (RRF). Best for natural language questions and multi-term topics.
@@ -211,9 +226,22 @@ export function renderSearchGuide(): string {
   - \`startTurn: 5, endTurn: 10\`: Slices turns 5 through 10 (inclusive).
   - \`lastTurns: 3\`: Slices the last 3 conversation turns.
 - **Detail Levels in \`query_transcript\`**:
-  - \`detailLevel: "compact"\` (Default): Shows turn sequence, user prompt, and assistant summary text. Consumes minimal context.
-  - \`detailLevel: "summary"\`: High-level synopsis of conversation turns.
-  - \`detailLevel: "full"\`: Unabridged tool arguments, execution outputs, thinking blocks, and file modifications. Use for deep debugging of specific steps.
+  - \`detailLevel: "compact"\` (Default): Shows turn sequence, truncated prompt/response preview, and 1-line execution summaries. Consumes minimal context (~80% token savings).
+  - \`detailLevel: "summary"\`: High-level conversational dialogue only (omits execution steps).
+  - \`detailLevel: "full"\`: Unabridged dialogue, tool arguments, execution outputs, thinking blocks, and delivery verifications. Use for deep debugging of specific steps.
+  - **Granular Detail Object**: Configure per-category detail level independently:
+    \`\`\`json
+    {
+      "detailLevel": {
+        "dialogue": "full",
+        "executions": "compact"
+      },
+      "lastTurns": 3
+    }
+    \`\`\`
+  - **Explicit Category Overrides**: Alternatively, specify top-level overrides such as \`dialogueDetailLevel: "full"\` alongside base \`detailLevel: "compact"\`.
+- **Direct File Export with \`output\`**:
+  - \`output: "<path>.md"\` or \`output: "<path>.json"\`: Writes transcript directly to disk without context token consumption. Set \`includeSubtree: true\` to aggregate all descendant subagents.
 
 ### Field Projection & JSON Mode
 When structured JSON output is required:
@@ -255,7 +283,8 @@ When exporting large markdown summaries, full benchmark dumps, or multi-turn tra
 }
 \`\`\`
 - **Zero Context Pollution**: Writes output directly to disk and returns a markdown link.
-- **Path Security**: Validates containment within authorized roots (workspace root, OS temp directory, AppData directory, Home/UserProfile). Traversal attempts (\`../\`) outside authorized roots are rejected.`;
+- **Path Security**: Validates containment within authorized roots (workspace root, OS temp directory, AppData directory, Home/UserProfile). Traversal attempts (\`../\`) outside authorized roots are rejected.
+- **Supported Tools**: Direct disk export via \`output\` is supported on \`query_transcript\` (for session/subagent transcripts), \`get_session_relationship\` (for subagent hierarchy trees), and \`get_session_benchmarks\` (for benchmark summaries).`;
 }
 
 export function renderSubagentsGuide(): string {

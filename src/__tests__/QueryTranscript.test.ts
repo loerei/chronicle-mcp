@@ -137,6 +137,60 @@ describe("QueryTranscript Unit & Integration Suite", () => {
     assert.ok(!res.text.includes("patchitright/patch_file"));
   });
 
+  it("should support granular detailLevel object: dialogue full and executions compact", async () => {
+    const res = await queryTranscript({
+      sessionId: "sess-query-test-1",
+      turnIndex: 1,
+      detailLevel: { dialogue: "full", executions: "compact" },
+    });
+    assert.ok(res.text.includes("[Turn 1]"));
+    assert.ok(res.text.includes("**User**:\nFix bug in patch_file tool execution"));
+    assert.ok(res.text.includes("**Assistant**:\nI will patch the file using patch_file."));
+    assert.ok(res.text.includes("- [patchitright/patch_file] `src/index.ts` - DONE (80ms)"));
+    assert.ok(!res.text.includes("Successfully patched src/index.ts"));
+    assert.ok(!res.text.includes("Analyzing file contents and patch delta."));
+  });
+
+  it("should support granular detailLevel object: dialogue compact and executions full", async () => {
+    const res = await queryTranscript({
+      sessionId: "sess-query-test-1",
+      turnIndex: 1,
+      detailLevel: { dialogue: "compact", executions: "full" },
+    });
+    assert.ok(res.text.includes("[Turn 1]"));
+    assert.ok(res.text.includes("**User**: Fix bug in patch_file"));
+    assert.ok(res.text.includes("#### Tool Call: `patchitright/patch_file` (DONE)"));
+    assert.ok(res.text.includes("Successfully patched src/index.ts"));
+    assert.ok(res.text.includes("Analyzing file contents and patch delta."));
+    assert.ok(res.text.includes("**Assistant**: I will patch the file using patch_file."));
+  });
+
+  it("should support dedicated component overrides: dialogueDetailLevel full with base detailLevel compact", async () => {
+    const res = await queryTranscript({
+      sessionId: "sess-query-test-1",
+      turnIndex: 1,
+      detailLevel: "compact",
+      dialogueDetailLevel: "full",
+    });
+    assert.ok(res.text.includes("**User**:\nFix bug in patch_file tool execution"));
+    assert.ok(res.text.includes("**Assistant**:\nI will patch the file using patch_file."));
+    assert.ok(res.text.includes("- [patchitright/patch_file] `src/index.ts` - DONE (80ms)"));
+    assert.ok(!res.text.includes("Successfully patched src/index.ts"));
+  });
+
+  it("should support dedicated component overrides: executionsDetailLevel compact with base detailLevel full", async () => {
+    const res = await queryTranscript({
+      sessionId: "sess-query-test-1",
+      turnIndex: 1,
+      detailLevel: "full",
+      executionsDetailLevel: "compact",
+    });
+    assert.ok(res.text.includes("**User**:\nFix bug in patch_file tool execution"));
+    assert.ok(res.text.includes("**Assistant**:\nI will patch the file using patch_file."));
+    assert.ok(res.text.includes("- [patchitright/patch_file] `src/index.ts` - DONE (80ms)"));
+    assert.ok(!res.text.includes("Successfully patched src/index.ts"));
+  });
+
   it("should handle turn slicing with negative indexing", async () => {
     const res = await queryTranscript({
       sessionId: "sess-query-test-1",

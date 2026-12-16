@@ -12,7 +12,16 @@ import {
   TurnData,
   ToolUsageStatsOptions,
   ToolUsageReport,
+  TranscriptDetailLevel,
+  TranscriptComponentDetailLevel,
+  GranularDetailLevel,
 } from "./adapters/types.js";
+
+export type {
+  TranscriptDetailLevel,
+  TranscriptComponentDetailLevel,
+  GranularDetailLevel,
+};
 import { formatSearchHistoryMarkdown, projectFields } from "./presentation.js";
 import { getEncoding } from "js-tiktoken";
 import { getAntigravityAdapter } from "./adapters/Antigravity.js";
@@ -64,7 +73,11 @@ export interface TranscriptQueryOptions {
   startTurn?: number;
   endTurn?: number;
   lastTurns?: number;
-  detailLevel?: "compact" | "full" | "summary";
+  detailLevel?: TranscriptDetailLevel;
+  dialogueDetailLevel?: TranscriptComponentDetailLevel;
+  executionsDetailLevel?: TranscriptComponentDetailLevel;
+  thinkingDetailLevel?: TranscriptComponentDetailLevel;
+  systemDetailLevel?: TranscriptComponentDetailLevel;
   include?: ("dialogue" | "thinking" | "executions" | "system_events")[];
   filePath?: string;
   toolFilter?: ToolFilterOptions;
@@ -293,6 +306,139 @@ export async function searchHistory(
   return slicedCandidates;
 }
 
+export interface ResolvedDetailLevels {
+  dialogue: TranscriptComponentDetailLevel;
+  executions: TranscriptComponentDetailLevel;
+  thinking: TranscriptComponentDetailLevel;
+  system: TranscriptComponentDetailLevel;
+}
+
+export function normalizeDetailLevel(
+  options: TranscriptQueryOptions
+): ResolvedDetailLevels {
+  const base = options.detailLevel;
+  let dialogue: TranscriptComponentDetailLevel = "compact";
+  let executions: TranscriptComponentDetailLevel = "compact";
+  let thinking: TranscriptComponentDetailLevel = "compact";
+  let system: TranscriptComponentDetailLevel = "compact";
+
+  if (typeof base === "string") {
+    if (base === "full") {
+      dialogue = "full";
+      executions = "full";
+      thinking = "full";
+      system = "full";
+    } else if (base === "summary") {
+      dialogue = "summary";
+      executions = "summary";
+      thinking = "summary";
+      system = "summary";
+    } else {
+      dialogue = "compact";
+      executions = "compact";
+      thinking = "compact";
+      system = "compact";
+    }
+  } else if (typeof base === "object" && base !== null) {
+    if (base.dialogue) dialogue = base.dialogue;
+    if (base.executions) executions = base.executions;
+    if (base.thinking) {
+      thinking = base.thinking;
+    } else {
+      thinking = executions === "full" ? "full" : "compact";
+    }
+    if (base.system) system = base.system;
+  }
+
+  if (options.dialogueDetailLevel) dialogue = options.dialogueDetailLevel;
+  if (options.executionsDetailLevel) executions = options.executionsDetailLevel;
+  if (options.thinkingDetailLevel) thinking = options.thinkingDetailLevel;
+  if (options.systemDetailLevel) system = options.systemDetailLevel;
+
+  return { dialogue, executions, thinking, system };
+}
+
+function formatUserPrompt(
+  prompt: string,
+  detailLevel: TranscriptComponentDetailLevel
+): string {
+  if (detailLevel === "compact") {
+    const promptPreview =
+      prompt.length > 200 ? prompt.slice(0, 200) + "..." : prompt;
+    return `**User**: ${promptPreview}`;
+  }
+  return `**User**:\n${prompt}`;
+}
+
+function formatAssistantResponse(
+  response: string,
+  detailLevel: TranscriptComponentDetailLevel
+): string {
+  if (detailLevel === "compact") {
+    const respPreview =
+      response.length > 200 ? response.slice(0, 200) + "..." : response;
+    return `**Assistant**: ${respPreview}`;
+  }
+  return `**Assistant**:\n${response}`;
+}
+
+function formatFullExecutionStep(
+  step: StepData,
+  maxResultChars: number,
+  store: any
+): string[] {
+  const sections: string[] = [];
+  const sName = step.serverName ? `${step.serverName}/` : "";
+  const tName = step.toolName || "tool";
+  sections.push(`#### Tool Call: \`${sName}${tName}\` (${step.status})`);
+  if (step.filePath) {
+    sections.push(`**File**: \`${step.filePath}\``);
+  }
+  if (step.toolArgs) {
+    sections.push(
+      `**Arguments**:\n\`\`\`json\n${tryFormatPayload(step.toolArgs, maxResultChars)}\n\`\`\``
+    );
+  }
+  if (step.toolResult) {
+    sections.push(
+      `**Result**:\n\`\`\`\n${tryFormatPayload(step.toolResult, maxResultChars)}\n\`\`\``
+    );
+  }
+  if (step.toolName === "send_message" && step.toolArgs) {
+    let recipientId = "";
+    try {
+      const parsedArgs =
+        typeof step.toolArgs === "string"
+          ? JSON.parse(step.toolArgs)
+          : step.toolArgs;
+      recipientId = parsedArgs.Recipient || parsedArgs.recipient || "";
+      recipientId = String(recipientId).replace(/^["']|["']$/g, "").trim();
+    } catch {}
+
+    if (recipientId) {
+      const delivery = getAntigravityAdapter().checkMessageDelivery(recipientId);
+      const deliveryBadge = delivery.isDelivered
+        ? "DELIVERED (consumed by recipient)"
+        : `UNDELIVERED (${delivery.pendingCount} message(s) pending in inbox)`;
+
+      let recipientDetails = "";
+      const recipientSession = store.getSession(recipientId);
+      if (recipientSession?.lifecycle) {
+        const lc = recipientSession.lifecycle;
+        recipientDetails = `\n- **Recipient State**: \`${lc.status.toUpperCase()}\` (turns: ${recipientSession.totalTurns ?? 0}${lc.lastToolExecuted ? `, last tool: ${lc.lastToolExecuted}` : ""}${!lc.hasTurnCompletion ? ", incomplete turn" : ""})`;
+      }
+
+      sections.push(
+        `**Delivery Verification**:\n- **Status**: \`${deliveryBadge}\`${recipientDetails}`
+      );
+    }
+  }
+  if (step.errorMessage) {
+    sections.push(`**Error**: ${step.errorMessage}`);
+  }
+  return sections;
+}
+
 export async function queryTranscript(
   options: TranscriptQueryOptions = {}
 ): Promise<QueryTranscriptResult> {
@@ -401,6 +547,13 @@ export async function queryTranscript(
     options.endTurn !== undefined ||
     options.lastTurns !== undefined;
 
+  const resolvedDetail = normalizeDetailLevel(options);
+  const isExplicitFullOrDiskExport =
+    options.detailLevel === "full" ||
+    resolvedDetail.dialogue === "full" ||
+    resolvedDetail.executions === "full" ||
+    Boolean(options.output);
+
   let slicedTurns: AnnotatedTurn[] = [];
   let cappedNotice = "";
 
@@ -443,7 +596,7 @@ export async function queryTranscript(
     } else {
       slicedTurns = [];
     }
-  } else if (!hasExplicitSlicing && T > 100) {
+  } else if (!hasExplicitSlicing && !isExplicitFullOrDiskExport && T > 100) {
     slicedTurns = allTurns.slice(-100);
     cappedNotice = `\n> [!NOTE]\n> Transcript automatically capped to the last 100 turns. Specify turnIndex or startTurn/endTurn to inspect earlier turns.\n\n`;
   } else {
@@ -467,7 +620,6 @@ export async function queryTranscript(
     loadedStepsMap.set(sid, sMap);
   }
 
-  const detailLevel = options.detailLevel || "compact";
   const maxResultChars =
     typeof options.maxResultChars === "number" && options.maxResultChars > 0
       ? options.maxResultChars
@@ -503,15 +655,9 @@ export async function queryTranscript(
     outputSections.push(header);
 
     if (hasDialogue && turn.userPrompt) {
-      if (detailLevel === "compact") {
-        const promptPreview =
-          turn.userPrompt.length > 200
-            ? turn.userPrompt.slice(0, 200) + "..."
-            : turn.userPrompt;
-        outputSections.push(`**User**: ${promptPreview}`);
-      } else {
-        outputSections.push(`**User**:\n${turn.userPrompt}`);
-      }
+      outputSections.push(
+        formatUserPrompt(turn.userPrompt, resolvedDetail.dialogue)
+      );
     }
 
     const sessionSteps = loadedStepsMap.get(turn.sessionId);
@@ -560,15 +706,37 @@ export async function queryTranscript(
       }
     );
 
-    if (detailLevel === "summary") {
-      if (hasDialogue && turn.assistantResponse) {
-        outputSections.push(`**Assistant**:\n${turn.assistantResponse}`);
-      }
-      outputSections.push("");
-      continue;
-    }
+    // Render Executions / Thinking
+    if (resolvedDetail.executions === "full") {
+      for (const step of turnSteps) {
+        if (
+          step.thinking &&
+          hasThinking &&
+          resolvedDetail.thinking !== "summary" &&
+          resolvedDetail.thinking !== "compact"
+        ) {
+          outputSections.push(
+            `> [!NOTE] Thinking\n> ${step.thinking.replaceAll("\n", "\n> ")}`
+          );
+        }
 
-    if (detailLevel === "compact") {
+        if (step.category === "execution") {
+          outputSections.push(
+            ...formatFullExecutionStep(step, maxResultChars, store)
+          );
+        }
+      }
+    } else if (resolvedDetail.executions === "compact") {
+      if (hasThinking && resolvedDetail.thinking === "full") {
+        for (const step of turnSteps) {
+          if (step.thinking) {
+            outputSections.push(
+              `> [!NOTE] Thinking\n> ${step.thinking.replaceAll("\n", "\n> ")}`
+            );
+          }
+        }
+      }
+
       if (turnSteps.length > 0) {
         outputSections.push("**Executions**:");
         for (const step of turnSteps) {
@@ -579,74 +747,31 @@ export async function queryTranscript(
             step.toolDurationMs !== undefined
               ? ` (${step.toolDurationMs}ms)`
               : "";
-          const err = step.errorMessage ? ` - ERROR: ${step.errorMessage.slice(0, 100)}` : "";
+          const err = step.errorMessage
+            ? ` - ERROR: ${step.errorMessage.slice(0, 100)}`
+            : "";
           outputSections.push(
             `- [${sName}${tName}]${target} - ${step.status}${dur}${err}`
           );
         }
       }
-      if (hasDialogue && turn.assistantResponse) {
-        const respPreview =
-          turn.assistantResponse.length > 200
-            ? turn.assistantResponse.slice(0, 200) + "..."
-            : turn.assistantResponse;
-        outputSections.push(`**Assistant**: ${respPreview}`);
-      }
-      outputSections.push("");
-      continue;
-    }
-
-    // detailLevel === "full"
-    for (const step of turnSteps) {
-      if (step.thinking && hasThinking) {
-        outputSections.push(`> [!NOTE] Thinking\n> ${step.thinking.replaceAll("\n", "\n> ")}`);
-      }
-
-      if (step.category === "execution") {
-        const sName = step.serverName ? `${step.serverName}/` : "";
-        const tName = step.toolName || "tool";
-        outputSections.push(`#### Tool Call: \`${sName}${tName}\` (${step.status})`);
-        if (step.filePath) {
-          outputSections.push(`**File**: \`${step.filePath}\``);
-        }
-        if (step.toolArgs) {
-          outputSections.push(`**Arguments**:\n\`\`\`json\n${tryFormatPayload(step.toolArgs, maxResultChars)}\n\`\`\``);
-        }
-        if (step.toolResult) {
-          outputSections.push(`**Result**:\n\`\`\`\n${tryFormatPayload(step.toolResult, maxResultChars)}\n\`\`\``);
-        }
-        if (step.toolName === "send_message" && step.toolArgs) {
-          let recipientId = "";
-          try {
-            const parsedArgs = typeof step.toolArgs === "string" ? JSON.parse(step.toolArgs) : step.toolArgs;
-            recipientId = parsedArgs.Recipient || parsedArgs.recipient || "";
-            recipientId = String(recipientId).replace(/^["']|["']$/g, "").trim();
-          } catch {}
-
-          if (recipientId) {
-            const delivery = getAntigravityAdapter().checkMessageDelivery(recipientId);
-            const deliveryBadge = delivery.isDelivered
-              ? "DELIVERED (consumed by recipient)"
-              : `UNDELIVERED (${delivery.pendingCount} message(s) pending in inbox)`;
-
-            let recipientDetails = "";
-            const recipientSession = store.getSession(recipientId);
-            if (recipientSession?.lifecycle) {
-              const lc = recipientSession.lifecycle;
-              recipientDetails = `\n- **Recipient State**: \`${lc.status.toUpperCase()}\` (turns: ${recipientSession.totalTurns ?? 0}${lc.lastToolExecuted ? `, last tool: ${lc.lastToolExecuted}` : ""}${!lc.hasTurnCompletion ? ", incomplete turn" : ""})`;
-            }
-
-            outputSections.push(`**Delivery Verification**:\n- **Status**: \`${deliveryBadge}\`${recipientDetails}`);
+    } else {
+      // resolvedDetail.executions === "summary"
+      if (hasThinking && resolvedDetail.thinking === "full") {
+        for (const step of turnSteps) {
+          if (step.thinking) {
+            outputSections.push(
+              `> [!NOTE] Thinking\n> ${step.thinking.replaceAll("\n", "\n> ")}`
+            );
           }
-        }
-        if (step.errorMessage) {
-          outputSections.push(`**Error**: ${step.errorMessage}`);
         }
       }
     }
 
     if (hasDialogue && turn.assistantResponse) {
-      outputSections.push(`**Assistant**:\n${turn.assistantResponse}`);
+      outputSections.push(
+        formatAssistantResponse(turn.assistantResponse, resolvedDetail.dialogue)
+      );
     }
     outputSections.push("");
   }
@@ -682,7 +807,8 @@ export async function queryTranscript(
         const exportData = {
           sessionId: targetSessionId,
           includeSubtree: options.includeSubtree,
-          detailLevel,
+          detailLevel: options.detailLevel || "compact",
+          resolvedDetailLevel: resolvedDetail,
           turnCount: slicedTurns.length,
           turns: slicedTurns.map((t) => ({
             turnIndex: t.unifiedTurnIndex,
@@ -1379,6 +1505,47 @@ export function generateInteractiveContextChartHtml(
     }
   });
 
+  function formatStepFullContent(step: StepData): string {
+    if (!step) return "";
+    const parts: string[] = [];
+
+    if (step.toolName) {
+      parts.push(`Tool: ${step.toolName}${step.serverName ? ` (${step.serverName})` : ""}`);
+    }
+    if (step.filePath) {
+      parts.push(`File: ${step.filePath}`);
+    }
+    if (step.status) {
+      parts.push(`Status: ${step.status}${step.exitCode !== undefined && step.exitCode !== null ? ` (exit: ${step.exitCode})` : ""}`);
+    }
+    if (step.toolDurationMs) {
+      parts.push(`Duration: ${step.toolDurationMs}ms`);
+    }
+    if (step.errorMessage) {
+      parts.push(`Error: ${step.errorMessage}`);
+    }
+    if (step.toolArgs) {
+      const argsStr = typeof step.toolArgs === "string" ? step.toolArgs : JSON.stringify(step.toolArgs, null, 2);
+      parts.push(`\n--- Tool Arguments ---\n${argsStr}`);
+    }
+    if (step.toolResult) {
+      const resStr = typeof step.toolResult === "string" ? step.toolResult : JSON.stringify(step.toolResult, null, 2);
+      parts.push(`\n--- Tool Result ---\n${resStr}`);
+    }
+    if (step.thinking) {
+      parts.push(`\n--- Thinking ---\n${step.thinking}`);
+    }
+    if (step.content) {
+      parts.push(`\n--- Content ---\n${step.content}`);
+    }
+
+    const combined = parts.join("\n").trim();
+    if (combined) {
+      return combined.slice(0, 8000);
+    }
+    return "";
+  }
+
   const pointsDataJson = JSON.stringify(points.map((p, idx) => ({
     idx,
     cx: Number(getX(idx).toFixed(1)),
@@ -1392,7 +1559,7 @@ export function generateInteractiveContextChartHtml(
     isCkpt: p.isCheckpoint,
     isConv: p.isConversational,
     preview: p.contentPreview,
-    fullContent: (steps[idx].content || steps[idx].thinking || "").slice(0, 8000),
+    fullContent: formatStepFullContent(steps[idx]),
     createdAt: p.createdAt ? new Date(p.createdAt).toLocaleString() : "N/A"
   })));
   const pointsDataB64 = Buffer.from(pointsDataJson, "utf-8").toString("base64");

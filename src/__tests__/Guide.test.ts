@@ -21,6 +21,8 @@ describe("Dynamic Topic-Based chronicle_guide Test Suite", () => {
     assert.ok(resNoArgs.content.includes("## Topic: General Quickstart & Decision Router"));
     assert.ok(resNoArgs.content.includes("### Tool & Parameter Decision Router"));
     assert.ok(resNoArgs.content.includes("flowchart TD"));
+    assert.ok(resNoArgs.content.includes("Export full session transcript to Markdown/JSON"));
+    assert.ok(resNoArgs.content.includes("Export Full Transcript to Disk"));
     assert.ok(resNoArgs.content.includes("### Tool Matrix"));
     assert.ok(resNoArgs.content.includes("*Topic Catalog:"));
 
@@ -33,7 +35,9 @@ describe("Dynamic Topic-Based chronicle_guide Test Suite", () => {
     const res = getGuide({ topic: "search" });
     assert.ok(res.content.includes("## Topic: Historical Search & Turn Slicing"));
     assert.ok(res.content.includes("### Precision Search Recipes"));
+    assert.ok(res.content.includes("Export Full Transcript to Disk"));
     assert.ok(res.content.includes("### Slicing & Detail Level Control"));
+    assert.ok(res.content.includes("Direct File Export with `output`"));
     // Should NOT contain the general decision tree flowchart
     assert.ok(!res.content.includes("### Tool & Parameter Decision Router"));
   });
@@ -43,6 +47,7 @@ describe("Dynamic Topic-Based chronicle_guide Test Suite", () => {
     assert.ok(res.content.includes("## Topic: Artifact Discovery & Direct Disk Export"));
     assert.ok(res.content.includes("### Artifact Retrieval Recipes"));
     assert.ok(res.content.includes("### Direct Disk Export & Path Traversal Security"));
+    assert.ok(res.content.includes("Supported Tools"));
     assert.ok(!res.content.includes("## Topic: General Quickstart"));
   });
 

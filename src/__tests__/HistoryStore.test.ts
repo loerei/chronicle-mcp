@@ -445,6 +445,17 @@ function runTestSuite(name: string, storeFactory: () => HistoryStore) {
       assert.strictEqual(relGrand?.ancestors[0].id, "root-sess");
       assert.strictEqual(relGrand?.ancestors[1].id, "child-2");
 
+      // Verify includeAncestors: false does NOT leak turns/steps and preserves rootSessionId
+      const relWithoutAncestors = store.getSessionRelationship("grandchild-1", 3, false, false);
+      assert.ok(relWithoutAncestors);
+      assert.strictEqual(relWithoutAncestors?.ancestors.length, 0);
+      assert.strictEqual(relWithoutAncestors?.rootSessionId, "root-sess");
+      assert.strictEqual(relWithoutAncestors?.parent?.id, "child-2");
+      assert.strictEqual((relWithoutAncestors?.parent as any)?.turns, undefined);
+      assert.strictEqual((relWithoutAncestors?.parent as any)?.steps, undefined);
+      assert.strictEqual((relWithoutAncestors?.parent as any)?.filesTouched, undefined);
+      assert.strictEqual((relWithoutAncestors?.parent as any)?.turnVector, undefined);
+
       store.close();
     });
 

@@ -1336,7 +1336,7 @@ export class InMemoryHistoryStore implements HistoryStore {
     };
 
     const ancestors: SessionRelationshipNode[] = [];
-    let rootSessionId = currentSession.id;
+    let rootSessionId = currentSession.rootId || currentSession.parentId || currentSession.id;
 
     if (includeAncestors) {
       let curParentId = currentSession.parentId;
@@ -2416,36 +2416,44 @@ export class SqliteHistoryStore implements HistoryStore {
     };
 
     const ancestors: SessionRelationshipNode[] = [];
-    let rootSessionId = current.id;
+    let rootSessionId = current.rootId || current.parentId || current.id;
 
     if (includeAncestors && current.parentId) {
       const ancestorSql = `
         WITH RECURSIVE ancestors_cte(id, parent_id, depth) AS (
-          SELECT id, parent_id, 0 FROM sessions WHERE id = ?
+          SELECT id, parent_id, 1 FROM sessions WHERE id = ?
           UNION ALL
           SELECT s.id, s.parent_id, a.depth + 1
           FROM sessions s
           JOIN ancestors_cte a ON s.id = a.parent_id
           WHERE a.depth < 10
         )
-        SELECT s.* FROM sessions s
+        SELECT s.*, a.depth as tree_depth FROM sessions s
         JOIN ancestors_cte a ON s.id = a.id
         WHERE s.id != ?
         ORDER BY a.depth DESC
       `;
       const ancRows = this.db.prepare(ancestorSql).all(current.parentId, current.id) as any[];
       for (const row of ancRows) {
-        ancestors.push(buildSqliteNode(row, row.depth));
+        ancestors.push(buildSqliteNode(row, row.tree_depth ?? row.depth));
       }
       if (ancestors.length > 0) {
         rootSessionId = ancestors[0].id;
       }
     }
 
-    const parentNode = current.parentId
-      ? ancestors.find((a) => a.id === current.parentId) ||
-        (this.getSession(current.parentId) as any)
-      : null;
+    let parentNode: SessionRelationshipNode | null = null;
+    if (current.parentId) {
+      parentNode = ancestors.find((a) => a.id === current.parentId) || null;
+      if (!parentNode) {
+        const pRow = this.db
+          .prepare("SELECT * FROM sessions WHERE id = ?")
+          .get(current.parentId) as any;
+        if (pRow) {
+          parentNode = buildSqliteNode(pRow, 1);
+        }
+      }
+    }
 
     // Children recursive query up to effectiveMaxDepth
     const childCteSql = `

@@ -326,24 +326,60 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
   it("3. should get session relationships with recursive tree and ancestry", async () => {
     populateSampleData();
 
+    // Default compact format (Markdown Tree)
+    const resRootRelCompact = await handleGetSessionRelationship({
+      sessionId: "root-sess-1",
+      maxDepth: 2,
+    });
+    assert.ok(resRootRelCompact.content[0].text.includes("# Session Hierarchy for `root-sess-1`"));
+    assert.ok(resRootRelCompact.content[0].text.includes("[child-se](conversation://child-sess-1)"));
+
+    // JSON format with full detail
     const resRootRel = await handleGetSessionRelationship({
       sessionId: "root-sess-1",
       maxDepth: 2,
+      format: "json",
+      detailLevel: "full",
     });
     const rootRel = JSON.parse(resRootRel.content[0].text);
     assert.strictEqual(rootRel.sessionId, "root-sess-1");
     assert.strictEqual(rootRel.children.length, 1);
     assert.strictEqual(rootRel.children[0].id, "child-sess-1");
 
+    // JSON format with compact detail
+    const resCompactJson = await handleGetSessionRelationship({
+      sessionId: "child-sess-1",
+      format: "json",
+      detailLevel: "compact",
+    });
+    const compactRel = JSON.parse(resCompactJson.content[0].text);
+    assert.strictEqual(compactRel.sessionId, "child-sess-1");
+    assert.strictEqual(compactRel.parentId, "root-sess-1");
+    assert.deepStrictEqual(compactRel.ancestorIds, ["root-sess-1"]);
+
     const resChildRel = await handleGetSessionRelationship({
       sessionId: "child-sess-1",
       includeAncestors: true,
+      format: "json",
+      detailLevel: "full",
     });
     const childRel = JSON.parse(resChildRel.content[0].text);
     assert.strictEqual(childRel.sessionId, "child-sess-1");
     assert.strictEqual(childRel.parent?.id, "root-sess-1");
     assert.strictEqual(childRel.ancestors.length, 1);
     assert.strictEqual(childRel.ancestors[0].id, "root-sess-1");
+
+    // Output file export
+    const tempExportPath = path.join(os.tmpdir(), `test_rel_${Date.now()}.md`);
+    const resExport = await handleGetSessionRelationship({
+      sessionId: "child-sess-1",
+      output: tempExportPath,
+    });
+    assert.ok(resExport.content[0].text.includes("Output successfully saved to:"));
+    assert.ok(fs.existsSync(tempExportPath));
+    const savedContent = fs.readFileSync(tempExportPath, "utf-8");
+    assert.ok(savedContent.includes("# Session Hierarchy for `child-sess-1`"));
+    fs.unlinkSync(tempExportPath);
   });
 
   it("4. should slice transcript turns symmetrically with negative indexing and boundaries", async () => {
@@ -440,6 +476,27 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
     });
     assert.ok(resErrorFilter.content[0].text.includes("patchitright/patch_file"));
     assert.ok(!resErrorFilter.content[0].text.includes("write_to_file"));
+
+    // Granular detailLevel: dialogue full, executions compact
+    const resGranular = await handleQueryTranscript({
+      sessionId: "root-sess-1",
+      turnIndex: 1,
+      detailLevel: { dialogue: "full", executions: "compact" },
+    });
+    assert.ok(resGranular.content[0].text.includes("**User**:\nDesign the 2-layer storage model"));
+    assert.ok(resGranular.content[0].text.includes("**Assistant**:\nI have designed the storage engine with SQLite."));
+    assert.ok(resGranular.content[0].text.includes("- [default_api/write_to_file] `src/db.ts` - DONE"));
+    assert.ok(!resGranular.content[0].text.includes('"TargetFile": "src/db.ts"'));
+
+    // Dedicated override options: dialogueDetailLevel full with base detailLevel compact
+    const resOverride = await handleQueryTranscript({
+      sessionId: "root-sess-1",
+      turnIndex: 1,
+      detailLevel: "compact",
+      dialogueDetailLevel: "full",
+    });
+    assert.ok(resOverride.content[0].text.includes("**User**:\nDesign the 2-layer storage model"));
+    assert.ok(resOverride.content[0].text.includes("- [default_api/write_to_file] `src/db.ts` - DONE"));
 
     // Multi-Tool filtering
     const resMultiFilter = await handleQueryTranscript({
@@ -905,7 +962,11 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
     });
 
     // 2. Verify handleGetSessionRelationship reports lifecycle and inbox
-    const relRes = await handleGetSessionRelationship({ sessionId: "root-sess-1" });
+    const relRes = await handleGetSessionRelationship({
+      sessionId: "root-sess-1",
+      format: "json",
+      detailLevel: "full",
+    });
     const rel = JSON.parse(relRes.content[0].text);
     assert.strictEqual(rel.children.length, 1);
     const child = rel.children[0];

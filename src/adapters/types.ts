@@ -89,7 +89,18 @@ export interface ChunkData {
   text: string;
 }
 
-export type TranscriptDetailLevel = "compact" | "full" | "summary";
+export type TranscriptComponentDetailLevel = "compact" | "full" | "summary";
+
+export interface GranularDetailLevel {
+  dialogue?: TranscriptComponentDetailLevel;
+  executions?: TranscriptComponentDetailLevel;
+  thinking?: TranscriptComponentDetailLevel;
+  system?: TranscriptComponentDetailLevel;
+}
+
+export type TranscriptDetailLevel =
+  | TranscriptComponentDetailLevel
+  | GranularDetailLevel;
 
 export interface ToolFilterOptions {
   name?: string | string[];
@@ -105,6 +116,10 @@ export interface TranscriptQueryOptions {
   endTurn?: number;
   lastTurns?: number;
   detailLevel?: TranscriptDetailLevel;
+  dialogueDetailLevel?: TranscriptComponentDetailLevel;
+  executionsDetailLevel?: TranscriptComponentDetailLevel;
+  thinkingDetailLevel?: TranscriptComponentDetailLevel;
+  systemDetailLevel?: TranscriptComponentDetailLevel;
   include?: Array<"dialogue" | "thinking" | "executions" | "system_events">;
   filePath?: string;
   toolFilter?: ToolFilterOptions;

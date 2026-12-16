@@ -454,6 +454,11 @@ describe("SearchEngine & Progressive Disclosure Test Suite", () => {
     assert.ok(resBig.text.includes("Transcript automatically capped to the last 100 turns"));
     assert.ok(resBig.text.includes("[Turn 120]"));
     assert.ok(!resBig.text.includes("[Turn 15]"));
+    // When detailLevel: "full" is explicitly specified, all turns are returned without 100-turn cap
+    const resBigFull = await queryTranscript({ sessionId: "sess-big", detailLevel: "full" });
+    assert.ok(!resBigFull.text.includes("Transcript automatically capped to the last 100 turns"));
+    assert.ok(resBigFull.text.includes("[Turn 1]"));
+    assert.ok(resBigFull.text.includes("[Turn 120]"));
   });
 
   // Scenario 7: Progressive Disclosure (compact vs full vs summary)

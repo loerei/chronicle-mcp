@@ -10,7 +10,11 @@ import fs from "node:fs";
 import os from "node:os";
 import { getStore, getDb, type StepCategory } from "./db.js";
 import { ADAPTERS } from "./adapters/index.js";
-import type { TurnData } from "./adapters/types.js";
+import type {
+  TurnData,
+  SessionRelationshipNode,
+  SessionRelationshipResult,
+} from "./adapters/types.js";
 import { getEmbeddingClient } from "./embeddings.js";
 import {
   searchHistory,
@@ -431,6 +435,25 @@ export function getMcpToolDefinitions(): any[] {
               "Include raw initial prompt mandate for nodes (default: false to save tokens).",
             default: false,
           },
+          format: {
+            type: "string",
+            enum: ["compact", "json"],
+            description:
+              "Output format: 'compact' (default, token-saving hierarchy tree in markdown) or 'json'.",
+            default: "compact",
+          },
+          detailLevel: {
+            type: "string",
+            enum: ["compact", "full"],
+            description:
+              "Detail level when format is 'json': 'compact' (relationship IDs only) or 'full' (all session relationship nodes).",
+            default: "compact",
+          },
+          output: {
+            type: "string",
+            description:
+              "Path to write output file directly (.md or .json). If a directory is specified, a default timestamped filename will be generated.",
+          },
         },
         required: ["sessionId"],
       },
@@ -467,11 +490,69 @@ export function getMcpToolDefinitions(): any[] {
             description: "Retrieve the last N turns.",
           },
           detailLevel: {
+            oneOf: [
+              {
+                type: "string",
+                enum: ["compact", "full", "summary"],
+                description:
+                  "Detail level: 'compact' (dialogue + execution summary, saving ~80% tokens), 'full' (complete dialogue, thinking, tool args & results), 'summary' (conversational dialogue only).",
+              },
+              {
+                type: "object",
+                properties: {
+                  dialogue: {
+                    type: "string",
+                    enum: ["compact", "full", "summary"],
+                    description:
+                      "Detail level for dialogue: 'compact' (truncated prompt/response preview), 'full' (unabridged prompt and response), 'summary' (conversational dialogue).",
+                  },
+                  executions: {
+                    type: "string",
+                    enum: ["compact", "full", "summary"],
+                    description:
+                      "Detail level for executions: 'compact' (1-line summaries), 'full' (complete tool args and results), 'summary' (omits executions).",
+                  },
+                  thinking: {
+                    type: "string",
+                    enum: ["compact", "full", "summary"],
+                    description:
+                      "Detail level for thinking blocks: 'full' (renders thinking blocks), 'compact' or 'summary' (omits thinking).",
+                  },
+                  system: {
+                    type: "string",
+                    enum: ["compact", "full", "summary"],
+                    description: "Detail level for system events.",
+                  },
+                },
+                description:
+                  "Granular per-category detail level configuration (e.g. { dialogue: 'full', executions: 'compact' }).",
+              },
+            ],
+            default: "compact",
+          },
+          dialogueDetailLevel: {
             type: "string",
             enum: ["compact", "full", "summary"],
             description:
-              "Detail level: 'compact' (dialogue + execution summary, saving ~80% tokens), 'full' (complete dialogue, thinking, tool args & results), 'summary' (conversational dialogue only).",
-            default: "compact",
+              "Explicit override for dialogue detail level ('compact' | 'full' | 'summary').",
+          },
+          executionsDetailLevel: {
+            type: "string",
+            enum: ["compact", "full", "summary"],
+            description:
+              "Explicit override for executions detail level ('compact' | 'full' | 'summary').",
+          },
+          thinkingDetailLevel: {
+            type: "string",
+            enum: ["compact", "full", "summary"],
+            description:
+              "Explicit override for thinking detail level ('compact' | 'full' | 'summary').",
+          },
+          systemDetailLevel: {
+            type: "string",
+            enum: ["compact", "full", "summary"],
+            description:
+              "Explicit override for system events detail level ('compact' | 'full' | 'summary').",
           },
           include: {
             type: "array",
@@ -1067,6 +1148,125 @@ export async function handleListSessions(args: any): Promise<any> {
   }
 }
 
+export function formatRelationshipTreeMarkdown(rel: SessionRelationshipResult): string {
+  const shortId = (id: string) => (id && id.length > 8 ? id.slice(0, 8) : id || "");
+  const cleanTitle = (title?: string, maxLen = 70) => {
+    if (!title) return "";
+    const clean = title.replace(/\s+/g, " ").trim();
+    return clean.length > maxLen ? clean.slice(0, maxLen - 3) + "..." : clean;
+  };
+  const nodeLabel = (n: SessionRelationshipNode, tag?: string) => {
+    const sId = shortId(n.id);
+    const link = `[${sId}](conversation://${n.id})`;
+    const tagStr = tag ? ` **${tag}**` : "";
+    const roleStr = n.role ? ` [role: ${n.role}]` : "";
+    const titleStr = n.title ? ` - "${cleanTitle(n.title)}"` : "";
+    const statusStr = n.lifecycle?.status ? ` (${n.lifecycle.status})` : "";
+    return `${link}${tagStr}${roleStr}${titleStr}${statusStr}`;
+  };
+
+  const lines: string[] = [];
+  lines.push(`# Session Hierarchy for \`${rel.sessionId}\``);
+  lines.push("");
+
+  const curr = rel.current;
+  lines.push(
+    `- **Target Session**: [${shortId(curr.id)}](conversation://${curr.id}) (${curr.adapter || "unknown"}, status: ${curr.lifecycle?.status || "completed"}, turns: ${curr.totalTurns ?? 0})`
+  );
+  lines.push(`- **Root Session**: [${shortId(rel.rootSessionId)}](conversation://${rel.rootSessionId})`);
+  if (rel.parent) {
+    lines.push(`- **Parent Session**: [${shortId(rel.parent.id)}](conversation://${rel.parent.id})`);
+  } else {
+    lines.push(`- **Parent Session**: *None (Root)*`);
+  }
+  lines.push(`- **Direct Children**: ${rel.children ? rel.children.length : 0}`);
+  lines.push(`- **Siblings**: ${rel.siblings ? rel.siblings.length : 0}`);
+  lines.push("");
+  lines.push("### Tree");
+  lines.push("");
+
+  if (rel.ancestors && rel.ancestors.length > 0) {
+    let indent = "";
+    rel.ancestors.forEach((anc, idx) => {
+      const isRoot = idx === 0;
+      const label = nodeLabel(anc, isRoot ? "[ROOT]" : "[ANCESTOR]");
+      if (idx === 0) {
+        lines.push(`${label}`);
+        indent = "";
+      } else {
+        lines.push(`${indent}└── ${label}`);
+        indent += "    ";
+      }
+    });
+
+    const hasSiblings = rel.siblings && rel.siblings.length > 0;
+    const currentBranch = hasSiblings ? "├── " : "└── ";
+    const childPrefix = indent + (hasSiblings ? "│   " : "    ");
+
+    lines.push(`${indent}${currentBranch}${nodeLabel(curr, "[CURRENT]")}`);
+
+    if (rel.children && rel.children.length > 0) {
+      lines.push(...renderChildrenNodes(rel.children, childPrefix));
+    }
+
+    if (hasSiblings) {
+      rel.siblings.forEach((sib, sIdx) => {
+        const isLastSib = sIdx === rel.siblings.length - 1;
+        const sBranch = isLastSib ? "└── " : "├── ";
+        lines.push(`${indent}${sBranch}${nodeLabel(sib, "[SIBLING]")}`);
+      });
+    }
+  } else if (rel.parent) {
+    lines.push(`${nodeLabel(rel.parent, "[PARENT]")}`);
+    const hasSiblings = rel.siblings && rel.siblings.length > 0;
+    const currentBranch = hasSiblings ? "├── " : "└── ";
+    const childPrefix = hasSiblings ? "│   " : "    ";
+
+    lines.push(`${currentBranch}${nodeLabel(curr, "[CURRENT]")}`);
+    if (rel.children && rel.children.length > 0) {
+      lines.push(...renderChildrenNodes(rel.children, childPrefix));
+    }
+    if (hasSiblings) {
+      rel.siblings.forEach((sib, sIdx) => {
+        const isLastSib = sIdx === rel.siblings.length - 1;
+        lines.push(`${isLastSib ? "└── " : "├── "}${nodeLabel(sib, "[SIBLING]")}`);
+      });
+    }
+  } else {
+    lines.push(`${nodeLabel(curr, "[CURRENT / ROOT]")}`);
+    if (rel.children && rel.children.length > 0) {
+      lines.push(...renderChildrenNodes(rel.children, ""));
+    }
+  }
+
+  return lines.join("\n");
+}
+
+function renderChildrenNodes(nodes: SessionRelationshipNode[], prefix: string): string[] {
+  const shortId = (id: string) => (id && id.length > 8 ? id.slice(0, 8) : id || "");
+  const cleanTitle = (title?: string, maxLen = 60) => {
+    if (!title) return "";
+    const clean = title.replace(/\s+/g, " ").trim();
+    return clean.length > maxLen ? clean.slice(0, maxLen - 3) + "..." : clean;
+  };
+  const lines: string[] = [];
+  nodes.forEach((node, idx) => {
+    const isLast = idx === nodes.length - 1;
+    const branch = isLast ? "└── " : "├── ";
+    const nextPrefix = prefix + (isLast ? "    " : "│   ");
+    const sId = shortId(node.id);
+    const link = `[${sId}](conversation://${node.id})`;
+    const roleStr = node.role ? ` [${node.role}]` : "";
+    const titleStr = node.title ? ` - "${cleanTitle(node.title)}"` : "";
+    const statusStr = node.lifecycle?.status ? ` (${node.lifecycle.status})` : "";
+    lines.push(`${prefix}${branch}${link}${roleStr}${titleStr}${statusStr}`);
+    if (node.children && node.children.length > 0) {
+      lines.push(...renderChildrenNodes(node.children, nextPrefix));
+    }
+  });
+  return lines;
+}
+
 export async function handleGetSessionRelationship(args: any): Promise<any> {
   try {
     const sessionId = args?.sessionId as string | undefined;
@@ -1085,6 +1285,9 @@ export async function handleGetSessionRelationship(args: any): Promise<any> {
     const maxDepth = typeof args?.maxDepth === "number" ? args.maxDepth : 3;
     const includeAncestors = args?.includeAncestors !== false;
     const includeMandate = args?.includeMandate === true;
+    const format = args?.format === "json" ? "json" : "compact";
+    const detailLevel = args?.detailLevel === "full" ? "full" : "compact";
+    const outputPath = typeof args?.output === "string" ? args.output : undefined;
 
     const store = getStore();
     const rel = store.getSessionRelationship(
@@ -1106,14 +1309,45 @@ export async function handleGetSessionRelationship(args: any): Promise<any> {
       };
     }
 
-    return {
-      content: [
-        {
-          type: "text",
-          text: JSON.stringify(rel, null, 2),
-        },
-      ],
-    };
+    if (format === "json") {
+      let payload: any;
+      if (detailLevel === "compact") {
+        const collectSubtreeIds = (nodes: SessionRelationshipNode[]): string[] => {
+          const ids: string[] = [];
+          for (const n of nodes) {
+            ids.push(n.id);
+            if (n.children && n.children.length > 0) {
+              ids.push(...collectSubtreeIds(n.children));
+            }
+          }
+          return ids;
+        };
+        payload = {
+          sessionId: rel.sessionId,
+          rootSessionId: rel.rootSessionId,
+          parentId: rel.parent?.id || null,
+          ancestorIds: rel.ancestors.map((a) => a.id),
+          childIds: rel.children.map((c) => c.id),
+          subtreeChildIds: collectSubtreeIds(rel.children),
+          siblingIds: rel.siblings.map((s) => s.id),
+        };
+      } else {
+        payload = rel;
+      }
+      return handleOutputWrite(
+        payload,
+        outputPath,
+        `relationship_${rel.sessionId.slice(0, 8)}_${Date.now()}.json`
+      );
+    }
+
+    // format === "compact"
+    const md = formatRelationshipTreeMarkdown(rel);
+    return handleOutputWrite(
+      md,
+      outputPath,
+      `relationship_${rel.sessionId.slice(0, 8)}_${Date.now()}.md`
+    );
   } catch (e: any) {
     process.stderr.write(`[Chronicle MCP] Tool "get_session_relationship" failed: ${e.message}\n${e.stack}\n`);
     return {
@@ -1423,6 +1657,10 @@ export async function handleQueryTranscript(args: any): Promise<any> {
       endTurn: args?.endTurn ?? args?.endConversationStep,
       lastTurns: args?.lastTurns,
       detailLevel: args?.detailLevel,
+      dialogueDetailLevel: args?.dialogueDetailLevel,
+      executionsDetailLevel: args?.executionsDetailLevel,
+      thinkingDetailLevel: args?.thinkingDetailLevel,
+      systemDetailLevel: args?.systemDetailLevel,
       include: args?.include,
       filePath: args?.filePath,
       toolFilter:
