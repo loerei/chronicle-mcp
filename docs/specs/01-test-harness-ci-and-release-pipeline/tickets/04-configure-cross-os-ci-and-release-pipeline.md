@@ -39,15 +39,15 @@ Implement cross-OS CI verification and the `SINGLE-PACKAGE-REGISTRY.md` release 
   - `publish` job (`needs: [test-and-build]`, `if: startsWith(github.ref, 'refs/tags/v')`, `environment: npm`, `permissions: { id-token: write, contents: write }`):
     - Downloads tarball, publishes via `npm publish --provenance --access public` using OIDC Trusted Publishing (zero `NPM_TOKEN` secret), and creates/updates the GitHub Release using the matching section extracted from `CHANGELOG.md`.
 
-- [ ] 4. **Add unit tests for release scripts**:
+- [x] 4. **Add unit tests for release scripts**:
   - **Files:** **[NEW]** [src/__tests__/ReleaseScripts.test.ts](file:///d:/Projects/chronicle-mcp/src/__tests__/ReleaseScripts.test.ts)
   - Tests `release-bump.mjs` deterministic SemVer math (`patch`, `minor`, `major` precedence, `--dry-run` no-mutation, invalid frontmatter exit code `1`) and `verify-changelog-fragment.mjs` inside isolated temp directories.
 
 ## Acceptance Criteria
-- [ ] `scripts/release-bump.mjs` deterministically computes SemVer `max` bump, updates `package.json` + `CHANGELOG.md`, deletes consumed fragments, and exits `1` on invalid/missing fragments.
+- [x] `scripts/release-bump.mjs` deterministically computes SemVer `max` bump, updates `package.json` + `CHANGELOG.md`, deletes consumed fragments, and exits `1` on invalid/missing fragments.
 - [x] `.github/workflows/ci.yml`, `.github/workflows/sonarcloud.yml`, and `.github/workflows/release.yml` have valid YAML syntax and enforce tag-to-manifest parity, isolated tarball smoke testing, PR changelog gating, and OIDC Trusted Publishing.
 - [x] `AGENTS.md` addition is strictly 3–4 lines linking `docs/release-policy.md`.
-- [ ] Execute automated verification command: `pnpm run check && pnpm run verify:changes && pnpm run build`.
+- [x] Execute automated verification command: `pnpm run check && pnpm run verify:changes && pnpm run build`.
 
 ## Verification Command
 ```bash
