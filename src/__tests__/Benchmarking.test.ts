@@ -1,8 +1,5 @@
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import {
   InMemoryHistoryStore,
   SqliteHistoryStore,
@@ -10,24 +7,26 @@ import {
 } from "../db.js";
 import { computeSessionBenchmarks, searchHistory } from "../search.js";
 import { SessionData, StepData, TurnData } from "../adapters/types.js";
-import { MockEmbeddingClient, setEmbeddingClient } from "../embeddings.js";
+import {
+  type EmbeddingClient,
+  getEmbeddingClient,
+  setEmbeddingClient,
+} from "../embeddings.js";
+import { MockEmbeddingClient } from "./doubles/MockEmbeddingClient.js";
 
 describe("Benchmarking Logic", () => {
-  let tempDir: string;
   let sqliteStore: SqliteHistoryStore;
+  let originalEmbeddingClient: EmbeddingClient;
 
   beforeEach(() => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "chronicle-bench-test-"));
-    const dbPath = path.join(tempDir, "bench_test.db");
-    sqliteStore = new SqliteHistoryStore(dbPath);
+    originalEmbeddingClient = getEmbeddingClient();
+    sqliteStore = new SqliteHistoryStore(":memory:");
   });
 
   afterEach(() => {
+    setEmbeddingClient(originalEmbeddingClient);
     sqliteStore.close();
     setStore(null as any);
-    try {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    } catch {}
   });
 
   it("should calculate session benchmark metrics and caching simulation correctly", async () => {
@@ -431,7 +430,7 @@ describe("Benchmarking Logic", () => {
     assert.ok(m.estimatedCostSavings <= 100);
   });
 
-  it("should validate sub-5ms performance for computeSessionBenchmarks and hybrid search", async () => {
+  it("should deterministically compute multi-session benchmarks and bounded hybrid search results", async () => {
     setStore(sqliteStore);
     const mockEmbedding = new MockEmbeddingClient();
     setEmbeddingClient(mockEmbedding);
@@ -491,37 +490,44 @@ describe("Benchmarking Logic", () => {
       );
     }
 
-    // Warmup passes (un-timed)
-    await computeSessionBenchmarks([sessionIds[0]]);
-    await searchHistory({ query: "Turn 1 question", mode: "hybrid", limit: 5 });
+    // Deterministic behavioral verification across all 10 seeded sessions
+    const benchmarks = await computeSessionBenchmarks(sessionIds);
+    assert.strictEqual(benchmarks.length, 10);
 
-    // Measure computeSessionBenchmarks across multiple iterations
-    const iterations = 10;
-    const startBench = performance.now();
-    for (let i = 0; i < iterations; i++) {
-      await computeSessionBenchmarks(sessionIds);
+    for (let i = 0; i < sessionIds.length; i++) {
+      const m = benchmarks[i];
+      assert.strictEqual(m.sessionId, sessionIds[i]);
+      assert.strictEqual(m.totalTurns, 5);
+      assert.strictEqual(m.totalSteps, 5);
+      assert.strictEqual(m.toolCallsCount, 5);
+      assert.strictEqual(m.errorStepsCount, 0);
+      assert.strictEqual(m.hasDetailedSteps, true);
+      assert.ok(m.cumulativeInputTokens > 0);
+      assert.ok(m.peakContextSize > 0);
+      assert.ok(m.peakContextSize <= m.cumulativeInputTokens);
     }
-    const totalBenchElapsed = performance.now() - startBench;
-    const avgBenchPerSession = totalBenchElapsed / (iterations * sessionIds.length);
 
-    // Assert sub-5ms SLA
-    assert.ok(
-      avgBenchPerSession < 5.0,
-      `computeSessionBenchmarks average per session (${avgBenchPerSession.toFixed(3)}ms) must be < 5.0ms`
-    );
+    // Repeated computation must be strictly deterministic with zero drift
+    const benchmarksRepeat = await computeSessionBenchmarks(sessionIds);
+    assert.deepStrictEqual(benchmarksRepeat, benchmarks);
 
-    // Measure searchHistory hybrid mode
-    const startSearch = performance.now();
-    for (let i = 0; i < iterations; i++) {
-      await searchHistory({ query: "performance benchmark test", mode: "hybrid", limit: 5 });
-    }
-    const totalSearchElapsed = performance.now() - startSearch;
-    const avgSearchPerOp = totalSearchElapsed / iterations;
+    // Bounded operation check: single query embedding call and bounded result limit
+    let embedCallCount = 0;
+    const origEmbed = mockEmbedding.embed.bind(mockEmbedding);
+    mockEmbedding.embed = async (texts: string[]) => {
+      embedCallCount++;
+      return origEmbed(texts);
+    };
 
-    assert.ok(
-      avgSearchPerOp < 5.0,
-      `searchHistory average per operation (${avgSearchPerOp.toFixed(3)}ms) must be < 5.0ms`
-    );
+    const hits = await searchHistory({
+      query: "Turn 1 question for session 1",
+      mode: "hybrid",
+      limit: 5,
+    });
+    assert.strictEqual(embedCallCount, 1, "Hybrid search should issue exactly one embedding call per query");
+    assert.strictEqual(hits.length, 5, "Hybrid search must enforce requested limit across 50 indexed turns");
+    assert.strictEqual(hits[0].sessionId, "perf-session-1");
+    assert.strictEqual(hits[0].turnIndex, 1);
   });
 
   it("should generate interactive HTML line chart HTML string correctly", async () => {

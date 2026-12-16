@@ -38,7 +38,6 @@ import { MockEmbeddingClient } from "./doubles/MockEmbeddingClient.js";
 
 describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
   let tempDir: string;
-  let dbPath: string;
   let brainDir: string;
   let store: SqliteHistoryStore;
   let originalEmbeddingClient: EmbeddingClient;
@@ -48,11 +47,10 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
     setEmbeddingClient(new MockEmbeddingClient());
 
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "chronicle-mcp-tools-test-"));
-    dbPath = path.join(tempDir, "test.db");
     brainDir = path.join(tempDir, "brain");
     fs.mkdirSync(brainDir, { recursive: true });
 
-    store = new SqliteHistoryStore(dbPath);
+    store = new SqliteHistoryStore(":memory:");
     setStore(store);
     setAntigravityAdapter(new AntigravityAdapter(brainDir));
   });

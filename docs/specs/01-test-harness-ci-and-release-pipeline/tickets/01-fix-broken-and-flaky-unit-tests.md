@@ -26,18 +26,18 @@ Repair the verified cross-platform failures, tautological ghost assertions, acci
   - Wrap temp-file creation in `McpTools.test.ts` inside `try/finally` cleanup guards, fix the stale suite description (`"all 7 MCP tool schemas"` -> match actual count), and deduplicate the repeated `"16."` test prefix.
   - In `SessionParser.test.ts`, replace the tautological `CHRONICLE_FORCE_FULL_SYNC` / `CHRONICLE_DISABLE_STAT_CACHE` test (which only asserts `process.env`) with a real behavioral test invoking `syncHistory()` with a stubbed adapter/store verifying that both env vars bypass the stat-cache fast path (`cachedStats` omitted or empty).
 
-- [ ] 3. **Eliminate unused disk WAL DB setup and wall-clock flakiness**:
+- [x] 3. **Eliminate unused disk WAL DB setup and wall-clock flakiness**:
   - **Files:** **[MODIFY]** [src/__tests__/Benchmarking.test.ts](file:///d:/Projects/chronicle-mcp/src/__tests__/Benchmarking.test.ts), **[MODIFY]** [src/__tests__/SearchStepsToolResults.test.ts](file:///d:/Projects/chronicle-mcp/src/__tests__/SearchStepsToolResults.test.ts), **[MODIFY]** [src/__tests__/Progress.test.ts](file:///d:/Projects/chronicle-mcp/src/__tests__/Progress.test.ts)
   - Replace per-test disk-backed WAL SQLite DB creation in `Benchmarking.test.ts` and `SearchStepsToolResults.test.ts` with `new SqliteHistoryStore(":memory:")` (only creating temp disk DBs for tests explicitly verifying disk persistence).
   - Replace the brittle `< 5.0 ms` wall-clock performance assertion in `Benchmarking.test.ts` with deterministic behavioral/complexity assertions (e.g., exact step/token counts and bounded operation assertions) so shared CI runners do not flake.
   - Replace the real `setTimeout(..., 200)` wait in `Progress.test.ts` with deterministic fake timers (`mock.timers` / timer mocking) verifying stall watchdog invocation cleanly.
 
 ## Acceptance Criteria
-- [ ] Unit tests execute 100% offline with zero `@huggingface/transformers` model loads and pass identically on Windows and Linux (WSL2 `Ubuntu` verification).
-- [ ] `McpTools.test.ts` path-containment test fails cleanly (`isError: true`) on both Windows and POSIX without creating directories inside `process.cwd()`.
+- [x] Unit tests execute 100% offline with zero `@huggingface/transformers` model loads and pass identically on Windows and Linux (WSL2 `Ubuntu` verification).
+- [x] `McpTools.test.ts` path-containment test fails cleanly (`isError: true`) on both Windows and POSIX without creating directories inside `process.cwd()`.
 - [x] `SessionParser.test.ts` kill-switch test invokes production `syncHistory()` and fails if the kill-switch branches are bypassed.
-- [ ] Total unit test runtime drops below `1,500 ms` (down from `~3,200–4,100 ms`).
-- [ ] Execute automated verification command: `pnpm test`.
+- [x] Total unit test runtime drops below `1,500 ms` (down from `~3,200–4,100 ms`).
+- [x] Execute automated verification command: `pnpm test`.
 
 ## Verification Command
 ```bash
