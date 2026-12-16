@@ -2,13 +2,34 @@
   "name": "chronicle-mcp",
   "version": "1.0.0",
   "description": "Unified session history and local semantic search MCP server",
+  "license": "MIT",
   "main": "dist/index.js",
+  "bin": {
+    "chronicle-mcp": "dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
   "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "packageManager": "pnpm@12.27.0",
   "scripts": {
-    "build": "tsc",
-    "start": "node dist/index.js",
-    "test": "npm run build && node --test dist/__tests__/search.test.js dist/__tests__/SessionParser.test.js dist/__tests__/HistoryStore.test.js dist/__tests__/EmbeddingClient.test.js dist/__tests__/Benchmarking.test.js dist/__tests__/QueryTranscript.test.js dist/__tests__/Progress.test.js dist/__tests__/SearchEngine.test.js dist/__tests__/McpTools.test.js dist/__tests__/SearchStepsToolResults.test.js dist/__tests__/Presentation.test.js dist/__tests__/Guide.test.js",
-    "test:coverage": "npm run build && node -e \"require('fs').mkdirSync('coverage', {recursive: true})\" && node --experimental-test-coverage --test --test-reporter=spec --test-reporter=lcov --test-reporter-destination=stdout --test-reporter-destination=coverage/lcov.info dist/__tests__/search.test.js dist/__tests__/SessionParser.test.js dist/__tests__/HistoryStore.test.js dist/__tests__/EmbeddingClient.test.js dist/__tests__/Benchmarking.test.js dist/__tests__/QueryTranscript.test.js dist/__tests__/Progress.test.js dist/__tests__/SearchEngine.test.js dist/__tests__/McpTools.test.js dist/__tests__/SearchStepsToolResults.test.js dist/__tests__/Presentation.test.js dist/__tests__/Guide.test.js && node scripts/fix-lcov.js"
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check src",
+    "lint:fix": "biome check --write src",
+    "test:unit": "vitest run",
+    "test:integration": "vitest run --config vitest.integration.config.ts",
+    "test": "pnpm run test:unit",
+    "test:coverage": "vitest run --coverage",
+    "check": "pnpm run typecheck && pnpm run lint && pnpm run test:unit",
+    "clean": "node scripts/clean.mjs",
+    "build": "pnpm run check && tsc",
+    "build:fast": "tsc",
+    "start": "node dist/index.js"
   },
   "dependencies": {
     "@huggingface/transformers": "^3.0.0",

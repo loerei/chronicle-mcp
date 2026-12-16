@@ -26,7 +26,7 @@ Replace the hardcoded `node --test` file list, line-shifting `scripts/fix-lcov.j
   - Add cross-platform `scripts/clean.mjs` removing `dist`, `coverage`, and `tsconfig.tsbuildinfo`.
   - Delete stale `run_sync.js`, obsolete `.cursorrules`, and deprecated `.npmrc` (`shamefully-hoist=true`), verifying zero phantom dependency failures under strict pnpm hoisting.
 
-- [ ] 3. **Update `package.json` fail-fast scripts, `bin` shebang, and packaging metadata**:
+- [x] 3. **Update `package.json` fail-fast scripts, `bin` shebang, and packaging metadata**:
   - **Files:** **[MODIFY]** [package.json](file:///d:/Projects/chronicle-mcp/package.json), **[MODIFY]** [src/index.ts](file:///d:/Projects/chronicle-mcp/src/index.ts), **[MODIFY]** [tsconfig.json](file:///d:/Projects/chronicle-mcp/tsconfig.json)
   - Add `#!/usr/bin/env node` at line 1 of `src/index.ts` and enable `"sourceMap": true` in `tsconfig.json`.
   - Update `package.json` with:
@@ -38,11 +38,11 @@ Replace the hardcoded `node --test` file list, line-shifting `scripts/fix-lcov.j
     - Fail-fast scripts using `pnpm` (never `npm`): `typecheck`, `lint`, `lint:fix`, `test:unit`, `test:integration`, `test`, `test:coverage`, `check`, `clean`, `build` (`pnpm run check && tsc`), `build:fast` (`tsc`), `start`.
 
 ## Acceptance Criteria
-- [ ] `pnpm run check` executes `typecheck`, `lint`, and `test:unit` in fail-fast order with zero errors and auto-discovers all unit tests under `src/__tests__/`.
-- [ ] `pnpm run test:coverage` writes `coverage/lcov.info` with `SF:src/...` paths and verified TypeScript line numbers (no `scripts/fix-lcov.js` post-processing, and `sonar.coverage.exclusions=**/*` removed).
-- [ ] `pnpm pack --dry-run` includes only `dist/`, `README.md`, `LICENSE`, and `package.json` (zero `src/`, `.agents/`, `scripts/`, or `benchmark-logs/` leakage).
+- [x] `pnpm run check` executes `typecheck`, `lint`, and `test:unit` in fail-fast order with zero errors and auto-discovers all unit tests under `src/__tests__/`.
+- [x] `pnpm run test:coverage` writes `coverage/lcov.info` with `SF:src/...` paths and verified TypeScript line numbers (no `scripts/fix-lcov.js` post-processing, and `sonar.coverage.exclusions=**/*` removed).
+- [x] `pnpm pack --dry-run` includes only `dist/`, `README.md`, `LICENSE`, and `package.json` (zero `src/`, `.agents/`, `scripts/`, or `benchmark-logs/` leakage).
 - [x] `pnpm install --frozen-lockfile` succeeds cleanly without `.npmrc` `shamefully-hoist` warnings.
-- [ ] Execute automated verification command: `pnpm run check && pnpm run test:coverage && pnpm run build`.
+- [x] Execute automated verification command: `pnpm run check && pnpm run test:coverage && pnpm run build`.
 
 ## Verification Command
 ```bash
