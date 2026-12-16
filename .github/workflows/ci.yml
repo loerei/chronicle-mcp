@@ -1,0 +1,187 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }}, Node ${{ matrix.node-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node-version: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run check (typecheck, lint, unit tests)
+        run: pnpm run check
+
+      - name: Build package
+        run: pnpm run build
+
+      - name: Isolated tarball smoke test
+        shell: bash
+        run: |
+          node --input-type=module -e '
+            import assert from "node:assert";
+            import { execFileSync, spawn } from "node:child_process";
+            import fs from "node:fs";
+            import os from "node:os";
+            import path from "node:path";
+
+            const isWin = process.platform === "win32";
+            const npmCmd = isWin ? "npm.cmd" : "npm";
+            const packDir = fs.mkdtempSync(path.join(os.tmpdir(), "chronicle-pack-"));
+            const smokeDir = fs.mkdtempSync(path.join(os.tmpdir(), "chronicle-smoke-"));
+            const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "chronicle-home-"));
+
+            try {
+              execFileSync(npmCmd, ["pack", "--pack-destination", packDir], {
+                stdio: "inherit",
+                shell: isWin,
+              });
+              const tgz = fs.readdirSync(packDir).find((f) => f.endsWith(".tgz"));
+              assert.ok(tgz, "Expected packed .tgz tarball");
+              const tarballPath = path.join(packDir, tgz);
+
+              execFileSync(npmCmd, ["init", "-y"], { cwd: smokeDir, stdio: "inherit", shell: isWin });
+              execFileSync(npmCmd, ["install", "--no-audit", "--no-fund", tarballPath], {
+                cwd: smokeDir,
+                stdio: "inherit",
+                shell: isWin,
+              });
+
+              const binPath = path.join(
+                smokeDir,
+                "node_modules",
+                ".bin",
+                isWin ? "chronicle-mcp.cmd" : "chronicle-mcp",
+              );
+              assert.ok(fs.existsSync(binPath), `Missing installed bin at ${binPath}`);
+
+              await new Promise((resolve, reject) => {
+                const child = spawn(binPath, [], {
+                  cwd: smokeDir,
+                  shell: isWin,
+                  env: {
+                    ...process.env,
+                    HOME: homeDir,
+                    USERPROFILE: homeDir,
+                    APPDATA: homeDir,
+                  },
+                  stdio: ["pipe", "pipe", "pipe"],
+                });
+
+                let stdoutBuf = "";
+                let stderrBuf = "";
+                const timer = setTimeout(() => {
+                  child.kill();
+                  reject(new Error(`Smoke test timed out. stderr:\n${stderrBuf}`));
+                }, 15000);
+
+                child.stderr.on("data", (chunk) => {
+                  stderrBuf += chunk.toString();
+                });
+
+                child.stdout.on("data", (chunk) => {
+                  stdoutBuf += chunk.toString();
+                  for (const line of stdoutBuf.split(/\r?\n/)) {
+                    const trimmed = line.trim();
+                    if (!trimmed.startsWith("{")) continue;
+                    try {
+                      const msg = JSON.parse(trimmed);
+                      if (msg.id === 1 && msg.result?.serverInfo?.name === "chronicle-mcp") {
+                        clearTimeout(timer);
+                        child.kill();
+                        resolve();
+                        return;
+                      }
+                    } catch {}
+                  }
+                });
+
+                child.on("error", (err) => {
+                  clearTimeout(timer);
+                  reject(err);
+                });
+
+                const initRequest = JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 1,
+                  method: "initialize",
+                  params: {
+                    protocolVersion: "2024-11-05",
+                    capabilities: {},
+                    clientInfo: { name: "tarball-smoke-test", version: "1.0.0" },
+                  },
+                });
+                child.stdin.write(`${initRequest}\n`);
+              });
+
+              console.log("Isolated tarball MCP initialize handshake succeeded.");
+            } finally {
+              fs.rmSync(packDir, { recursive: true, force: true });
+              fs.rmSync(smokeDir, { recursive: true, force: true });
+              fs.rmSync(homeDir, { recursive: true, force: true });
+            }
+          '
+
+  changelog-gate:
+    name: Changelog Fragment Gate
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Check changelog fragment requirement
+        env:
+          SKIP_CHANGELOG: ${{ contains(github.event.pull_request.labels.*.name, 'skip-changelog') }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          CHANGED_FILES=$(git diff --name-only "origin/${BASE_REF}...HEAD")
+          SOURCE_CHANGED=$(printf '%s\n' "$CHANGED_FILES" | grep -E '^(src/|package\.json$)' || true)
+          FRAGMENT_CHANGED=$(printf '%s\n' "$CHANGED_FILES" | grep -E '^\.changes/.*\.md$' || true)
+
+          if [ -n "$SOURCE_CHANGED" ] && [ -z "$FRAGMENT_CHANGED" ]; then
+            if [ "$SKIP_CHANGELOG" = "true" ]; then
+              echo "skip-changelog label present; skipping fragment presence check."
+            else
+              echo "ERROR: Tracked source files changed without a .changes/<slug>.md fragment."
+              echo "Add a fragment file or apply the 'skip-changelog' label."
+              exit 1
+            fi
+          fi
+
+      - name: Validate changelog fragments
+        run: pnpm run verify:changes

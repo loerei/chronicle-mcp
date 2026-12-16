@@ -1970,12 +1970,23 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   }
 });
 
-const isMain =
-  process.argv[1] &&
-  (fileURLToPath(import.meta.url) === path.resolve(process.argv[1]) ||
-    fileURLToPath(import.meta.url).replace(/\.js$/, ".ts") === path.resolve(process.argv[1]));
+function isExecutedDirectly(): boolean {
+  if (!process.argv[1]) return false;
+  const modulePath = fileURLToPath(import.meta.url);
+  const entryPath = path.resolve(process.argv[1]);
+  if (modulePath === entryPath || modulePath.replace(/\.js$/, ".ts") === entryPath) {
+    return true;
+  }
+  try {
+    const realModule = fs.realpathSync(modulePath);
+    const realEntry = fs.realpathSync(entryPath);
+    return realModule === realEntry || realModule.replace(/\.js$/, ".ts") === realEntry;
+  } catch {
+    return false;
+  }
+}
 
-if (isMain) {
+if (isExecutedDirectly()) {
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error("[Chronicle MCP] Unified History Server running on stdio transport.");

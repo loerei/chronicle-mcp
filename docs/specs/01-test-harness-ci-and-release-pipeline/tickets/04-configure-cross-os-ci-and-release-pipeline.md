@@ -22,7 +22,7 @@ Implement cross-OS CI verification and the `SINGLE-PACKAGE-REGISTRY.md` release 
   - Append a 3-line `## Releases & Changelog` section to `AGENTS.md` (linking `docs/release-policy.md` once; never inlining full changelog formatting specs).
   - Add `"release:bump": "node scripts/release-bump.mjs"` and `"verify:changes": "node scripts/verify-changelog-fragment.mjs"` scripts to `package.json`.
 
-- [ ] 2. **Add cross-OS CI workflow and update SonarCloud workflow**:
+- [x] 2. **Add cross-OS CI workflow and update SonarCloud workflow**:
   - **Files:** **[NEW]** [.github/workflows/ci.yml](file:///d:/Projects/chronicle-mcp/.github/workflows/ci.yml), **[MODIFY]** [.github/workflows/sonarcloud.yml](file:///d:/Projects/chronicle-mcp/.github/workflows/sonarcloud.yml)
   - `.github/workflows/ci.yml`:
     - Runs on `push` (`main`) and `pull_request`.
