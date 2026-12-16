@@ -1,103 +1,93 @@
-# Edgecase Detector Reviewer Guide
+# Edgecase Reviewer Guide
 
-Audits boundary conditions, failure paths, and unexpected environment states in the DA.
+Audits boundary conditions, failure paths, OS/filesystem hazards, network partitions, and resource cleanup in the Directive Artifact (DA).
 
-## Cognitive Calibration (Anti-Anchoring & Single-Pass Exhaustiveness Directive)
+## 1. Core Review Protocol & Constraints
 
-Audit the Directive Artifact solely against codebase ground-truth and requirement criteria. Treat the document as a first-draft proposal regardless of git history, commit frequency, or edit timestamps. Past edits are NOT evidence of boundary robustness. Do NOT inspect workspace review coordination files or other reviewer reports.
+- **Clean-Slate Isolation**: Audit target DA(s) solely against codebase ground-truth, `<review_dir>/Context.md`, declared `Upstream` DAs, this guide, and matching §3 subdocuments. NEVER inspect git history, `<review_dir>/host/`, or other roles' reports/sandboxes.
+- **Single-Pass Exhaustiveness, Incremental Capture & Forward Simulation**:
+  - **Incremental Capture (`<review_dir>/sandbox/Edgecase/Findings.md`)**: To prevent lost-in-the-middle drift across large epics, immediately append each discovered boundary condition, resource leak, filesystem hazard, or failure recovery gap (ticket/file location, defect, referenced symbols, upstream triggers) as lightweight notes while reading. NEVER write prematurely to `<review_dir>/reports/Edgecase.md`.
+  - **Synthesis & Forward Simulation**: After scanning the entire DA end-to-end, review `Findings.md` to trace root causes upstream, eliminate false positives, group shared root causes, mentally apply all proposed fixes, and re-audit the projected state. Report all boundary, resource, and failure-path defects in one pass directly to `<review_dir>/reports/Edgecase.md` via your native file-writing tool (reserve `sandbox/Edgecase/` scripts strictly for Empirical Verification repros, never for generating or editing reports).
+- **Upstream Ingress Traversal over Downstream Callee Masking**:
+  When an unhandled edge case or failure condition is detected within an internal function or leaf utility, trace the data flow **upstream** to understand WHY the invalid state or payload reached that point, not just WHERE it manifested. Do NOT propose defensive null-checks, conditional skips, heuristic property sniffing (`if ('x' in obj)`), cascading fallbacks (`a ?? b ?? c`), or silent `catch {}` blocks inside internal leaf callees. Place the fix at the **highest viable caller or ingress boundary** (API controller, message deserializer, route handler, boundary schema parser, or startup $V_1 \to V_2$ migration/ingress boundary for persisted user/client state from prior installed versions such as `localStorage` or `%APPDATA%`/`~/.config` JSON):
+  ```typescript
+  // BAD: Branch Fix / Callee Masking (masks upstream schema defect in leaf helper)
+  function calculateTax(item: Item): number {
+    if (!item || typeof item.price !== "number") return 0; // Downstream masking
+    return item.price * 0.1;
+  }
 
-**Single-Pass Exhaustiveness**: You MUST perform an exhaustive full-document sweep from beginning to end. Report an unabridged inventory of ALL edge-case failures, unhandled exceptions, resource leaks, and concurrency hazards across the entire document in a single pass. Do NOT stop scanning upon finding the first flaw, and NEVER drip-feed defects across multiple rounds.
+  // GOOD: Root Fix / Ingress Validation (enforces contract at boundary)
+  const ItemPayloadSchema = z.object({ price: z.number().positive() });
 
-**Ground-Truth Alignment**:
-- Cross-reference edge cases against active codebase handlers. Do NOT demand fail-fast exception boundaries on ingress/decode paths that cause regressions for synthetic mock data or lenient user files.
-- **Dependency Lineage Alignment**: If `.scratch/deep-review/Context.md` specifies `## Cross-Referenced DAs & Dependency Lineage`, you MUST read all listed DAs:
-  - Cross-reference failure recovery, lockfile lifecycles, and edge-case handling against `Upstream` DAs to ensure failure paths are handled cohesively without resource contention or conflicting recovery logic across epics.
-- Follow Postel's Law: Handle edge-case input malformations gracefully on read paths with fallback values.
+  // Internal domain helper remains pure and fail-fast:
+  function calculateTax(item: Item): number {
+    return item.price * 0.1;
+  }
+  ```
+- **Lineage Alignment & Empirical Verification (`<review_dir>/sandbox/Edgecase/`)**:
+  - Read all DAs in `## Cross-Referenced DAs & Dependency Lineage` in `Context.md` to ensure lockfiles, teardown hooks, and error recovery do not conflict with `Upstream` DAs.
+  - Author inline reproduction probes in `<review_dir>/sandbox/Edgecase/repro_<name>.*` testing boundary payloads (`null`, `0`, empty, overflow, `AbortSignal`, concurrent bursts; monitor/kill hung tasks via `manage_task`). NEVER modify repository source files.
+- **Fix Pre-Verification & Miss-Probability Gate (Headless AI Implementer Baseline)**:
+  - Verify directly on disk that referenced callers, ingress boundaries, resource handles, and target locations exist (never infer caller signatures or key names from memory or zero-match searches) and that producer/consumer contracts update symmetrically.
+  Assume the implementer is an AI coding agent that (a) writes production code and tests directly from ticket text in headless CI with no human operating the app, and (b) writes ONLY the tests its ticket's Acceptance Criteria explicitly call for (never unprompted exploratory or adversarial tests). `"A human tester would notice this in the browser/console"` is NEVER valid grounds to downgrade a defect to Suggestion.
+  For in-scope defects (excluding optional non-blocking suggestions), classify as **Suggestion Only** if and only if both conditions hold:
+  1. It raises an immediate, unmistakable alert (compiler error, crash, or failing assertion against stated Acceptance Criteria) during headless CI execution.
+  2. The fix is mechanically obvious from the symptom without requiring the reviewer's domain-specific insight.
+  Otherwise, classify as a **Blocking Defect** (MUST include `Why This Would Be Missed`).
+  *(Exception: If a requirement violates hard physical, platform, or sandbox constraints with zero viable in-scope fixes, classify as `STATUS: INFEASIBLE`)*.
 
-**Fix Pre-Verification**:
-- **Ground-Truth**: Verify on disk that any pre-existing method, type, or module referenced or consumed by a proposed fix actually exists in the target codebase, upstream specs, or planned declarations within the target DA itself. If introducing new methods, types, or interfaces, verify that their target landing locations exist (or are scheduled for creation in the DA), names do not collide with active exports, all consumed external dependencies are verified on disk or in upstream specs, and for internal communication boundaries (e.g. IPC, RPC, events), verify that both producer/caller and consumer/handler endpoints are updated symmetrically. Create simulation scripts in `.scratch/deep-review/sandbox/` where applicable to verify execution correctness.
-- **Macro Flow**: Verify that the proposed fix does not break initialization order, variable scoping, or lifecycle contracts across the enclosing module (or specification consistency across sections for document/policy DAs).
+## 2. Mandatory Audit Checklist
 
-## Empirical Verification: Shadow Sandbox (.scratch/deep-review/sandbox/)
+1. **Boundary Inputs**: Empty collections, `0` / `-0` / `NaN`, max string/buffer lengths, numeric overflows, Unicode/whitespace paths, zero-length or truncated/unterminated frames, non-UTF-8/raw byte strings, and non-canonical root shapes.
+2. **Upstream Ingress Enforcement & Anti-Swallowing**: Are untrusted inputs validated at ingress boundaries, internal invariant breaches allowed to fail fast without leaf fallback masking, and `catch` blocks propagating/logging errors with `cause`?
+3. **Deterministic Resource & Process Cleanup**: Are file descriptors, DB connections, sockets, and child processes cleaned up deterministically via `try/finally` / `defer` / RAII, with `SIGTERM`/`SIGINT` handlers in host applications (or explicit `dispose()` / `Symbol.asyncDispose` in libraries/SDKs, never process signal handlers)?
+4. **Local Filesystem & Cancellation Edge Cases**: Are atomic writes staged in the same directory (avoiding `EXDEV`), transient `EBUSY`/`EPERM` locks handled, incomplete `.tmp` files unlinked on `ENOSPC` or `AbortSignal` cancellation, and symlink loops (`ELOOP`) prevented?
+5. **Network & IPC Faults**: Do outbound calls enforce explicit connection/read/write timeouts, bounded retries with exponential backoff + full jitter, and circuit breakers?
 
-When auditing boundary conditions or failure paths, author a self-contained inline probe script in `<repo-root>/.scratch/deep-review/sandbox/`:
-1. **Inline Probe**: Author `.scratch/deep-review/sandbox/repro_edgecase_<name>.*` via `write_to_file` directly importing unmodified project dependencies and defining or wrapping the uncommitted proposed logic inline (or clone the target file into `.scratch/deep-review/sandbox/shadow_edgecase_<name>.*` with adjusted relative imports if full-module replacement is required). For long-running stress tests, scripts MUST emit fine-grained progress markers to stdout (e.g. iteration counters or boundary step markers) so progression is observable.
-2. **Probe Execution**: Execute the probe using the appropriate runtime (`node .scratch/deep-review/sandbox/...`, `npx tsx .scratch/deep-review/sandbox/...`, `python .scratch/deep-review/sandbox/...`) with boundary payloads (null, 0, empty collection, overflow, concurrent bursts) under a 15s execution timeout. If probe execution runs as a background task, reviewer MUST NOT remain idle indefinitely. Periodically monitor task status via `manage_task(Action="status")`; if stdout stops advancing across checks indicating a hang or frozen loop, terminate the task via `manage_task(Action="kill")` and record the blocker.
-3. **Cite Proof**: Write evaluation to `.scratch/deep-review/reports/Edgecase.md` via `write_to_file`, including thrown stack traces, unexpected return values, unhandled promise rejections, or execution timeouts/process hangs.
+## 3. Domain Subdocuments Routing Table
 
-> [!CAUTION]
-> **STRICT SOURCE CODE WRITE BAN**: You are authorized to create and run temporary files inside `.scratch/deep-review/sandbox/` ONLY. You MUST NOT modify or delete project source files. Write all findings to `.scratch/deep-review/reports/Edgecase.md`.
+Read every subdocument whose trigger matches the target DA using your native file-reading tool:
 
-## Mandatory Audit Checklist
-
-1. **Boundary Values**: Empty collections, zero values, max string lengths, numeric overflows.
-2. **Resource Contention & Teardown Failures**: Network timeouts, disk exhaustion, API rate limits, filesystem/database lock contentions (e.g. external process locks, unreleased handles), and recovery from aborted cleanups.
-3. **Concurrency & Race Conditions**: Simultaneous requests, stale cache hits, re-entrancy risks.
-4. **Malformed Payload Handling**: Missing JSON keys, invalid data types, unescaped special characters.
-
-## Domain Subdocuments Routing Table
-
-When the target Directive Artifact touches specific subsystem archetypes below, MUST call `view_file` on the corresponding subdocument for specialized audit criteria:
-
-| Target Subsystem Archetype | Triggers & Indicators | Subdocument |
+| Target Subsystem Archetype | Trigger Condition (When to Load) | Subdocument |
 | :--- | :--- | :--- |
-| **Resource Lifecycle & Teardown** | Process resource allocation (defer/RAII), OS file handles, signal handling (SIGTERM), orphan prevention | [`EDGE-RESOURCE-CLEANUP.md`](EDGE-RESOURCE-CLEANUP.md) |
-| **Network Faults & Partitions** | Network partitions, RPC timeouts, circuit breaker state integrity, exponential backoff jitter | [`EDGE-NETWORK-PARTITION.md`](EDGE-NETWORK-PARTITION.md) |
+| **Local Filesystem & Async Cancellation** | DA reads/writes local files, renames/swaps artifacts, walks directories, or supports job cancellation (`AbortSignal`) | [`EDGE-LOCAL-FILESYSTEM.md`](EDGE-LOCAL-FILESYSTEM.md) |
+| **OS Resource Lifecycle & Teardown** | DA allocates file descriptors, sockets, streams, memory buffers, or spawns child processes / daemons | [`EDGE-RESOURCE-CLEANUP.md`](EDGE-RESOURCE-CLEANUP.md) |
+| **Network Faults & Partitions** | DA performs outbound HTTP, gRPC, WebSocket, or remote database/queue calls | [`EDGE-NETWORK-PARTITION.md`](EDGE-NETWORK-PARTITION.md) |
+| **Library Boundaries & Disposal** | DA targets a reusable library, SDK, or stateful client with caller callbacks/`AbortSignal` | [`EDGE-LIBRARY-BOUNDARIES.md`](EDGE-LIBRARY-BOUNDARIES.md) |
 
-## Verdict Rules
+## 4. Verdict Rules & Standard Output Protocol
 
-- Return `STATUS: REVISIONS NEEDED` if an unhandled edge case could cause crashes, unhandled exceptions, or silent data corruption.
-- Return `STATUS: PASS` if all failure paths have explicit mitigation specifications.
+Write evaluation to `<review_dir>/reports/Edgecase.md`, then notify Host via `send_message`:
+- `STATUS: PASS`: Zero Blocking Defects under §2 checklist and loaded §3 subdocuments.
+- `STATUS: REVISIONS NEEDED`: One or more Blocking Defects exist under §2 checklist or loaded §3 subdocuments.
+- `STATUS: INFEASIBLE`: Requirement violates hard OS/platform/protocol bounds (overrides fixable defects as overall status).
 
-## Standard Output Protocol
-
-Save evaluation to `.scratch/deep-review/reports/Edgecase.md` via `write_to_file` using this format:
-
+```markdown
 ### Review Evaluation: Edgecase Detector
 
-- **Status**: `STATUS: PASS` or `STATUS: REVISIONS NEEDED`
+- **Status**: `STATUS: PASS`, `STATUS: REVISIONS NEEDED`, or `STATUS: INFEASIBLE`
 
 ### Blocking Issues (Exhaustive List of ALL Identified Defects):
-<!-- Compile an exhaustive, unabridged list of EVERY blocking flaw found across the entire document. Do NOT truncate or defer issues. -->
-
-1. **[Issue Title 1]**:
+<!-- For Fixable Defects -->
+1. **[Issue Title]**:
    - **Target Section**: `<Section_Name>`
-   - **Required Fix**: <Exact fix required>
-   - **Ground-Truth Proof**: <Path and symbol in codebase or upstream spec proving existence of referenced APIs/types, or verified target landing location and non-collision confirmation for newly proposed symbols, or .scratch/deep-review/sandbox/ simulation script proving correctness>
-   - **Macro Flow Proof**: <Verification that declaration order, initialization sequence, and lifecycle remain valid in the enclosing module (or specification consistency across sections for document/policy DAs)>
+   - **Required Fix**: <Diff-ready boundary remediation specifying: (1) exact upstream ingress parser, cleanup hook, or guard code blocks, (2) all parallel execution branches & symmetrical caller/callee sites, (3) any [NEW]/[MODIFY]/[DELETE] file manifest updates, and (4) synchronized test & Acceptance Criteria updates>
+   - **Why This Would Be Missed**: <Why headless AI implementation silently misses this edge case or why symptom does not reveal generalized fix>
+   - **Proof**: `Evidence:` <verified codebase/upstream `file:line` and symbol, or `<review_dir>/sandbox/Edgecase/` probe output> | `Placement & Impact:` <why this ingress/caller/lifecycle boundary is the highest-leverage root fix (not downstream leaf masking) + affected callers/tickets, or `Local-only` for isolated leaf fixes>
 
-2. **[Issue Title 2]**:
+<!-- For Infeasible Defects (forces overall Status to STATUS: INFEASIBLE) -->
+1. **[Issue Title]**:
    - **Target Section**: `<Section_Name>`
-   - **Required Fix**: <Exact fix required>
-   - **Ground-Truth Proof**: <Path and symbol in codebase or upstream spec proving existence of referenced APIs/types, or verified target landing location and non-collision confirmation for newly proposed symbols, or .scratch/deep-review/sandbox/ simulation script proving correctness>
-   - **Macro Flow Proof**: <Verification that declaration order, initialization sequence, and lifecycle remain valid in the enclosing module (or specification consistency across sections for document/policy DAs)>
+   - **Infeasibility Proof**: <Empirical sandbox trace demonstrating hard OS/platform constraint>
+   - **Alternative Architectural Paths**: <Viable pivot options>
 
 ### Suggestions for Improvement (Non-blocking):
+```
 
-Once your report is written, send a notification message back to Host via `send_message` confirming completion.
+## 5. Gate Response Protocol (Host Interaction)
 
-## Gate Response Protocol (Host Interaction)
-
-If Host determines that any issue in your report lacks Ground-Truth Proof, lacks Macro Flow Proof, cites non-existent codebase APIs, breaks boundary contract symmetry, introduces cross-section contradictions, or violates scope boundaries, Host will file `.scratch/deep-review/reports/Edgecase_Gated_Issues.md` and notify you via message.
-
-Upon receiving a gating notification from Host, you MUST read `.scratch/deep-review/reports/Edgecase_Gated_Issues.md` via `view_file` and choose one of three actions:
-
-1. **Refine / Complete as Requested**:
-   - If the defect is real but your proposed fix was ungrounded, broke boundary symmetry, or introduced intra-DA contradictions:
-   - Edit `.scratch/deep-review/reports/Edgecase.md` in-place via native `write_to_file`.
-   - Strip the invalid code snippet and restate the fix as an abstract, unambiguous specification requirement, or provide verified ground-truth proof. If gated for `Asymmetric Boundary Contract`, update the remediation to symmetrically include all affected internal boundary endpoints (or shared constants/types). If gated for `Cross-Section Contradiction`, update the remediation to harmonize contradicting assertions in `Verification Plan` or dependent sections.
-   - If `.scratch/deep-review/reports/Edgecase_Explain.md` was authored in a prior turn of the active tier batch, reviewer MUST invalidate it (either by deleting it, or by overwriting it with empty content via `write_to_file(CodeContent="")` if native file deletion tools are unavailable) to eliminate stale defense artifacts; Host handles authoritative physical file removal upon accepting the updated report.
-
-2. **Remove**:
-   - If Host's evidence shows the defect is invalid, false-positive, or speculative:
-   - Edit `.scratch/deep-review/reports/Edgecase.md` in-place via native `write_to_file`, removing that issue completely.
-   - If all blocking issues are removed from your report, update your status to `- **Status**: STATUS: PASS`.
-   - If `.scratch/deep-review/reports/Edgecase_Explain.md` was authored in a prior turn of the active tier batch, reviewer MUST invalidate it (either by deleting it, or by overwriting it with empty content via `write_to_file(CodeContent="")` if native file deletion tools are unavailable) to eliminate stale defense artifacts; Host handles authoritative physical file removal upon accepting the updated report.
-
-3. **Reject Gating/Removal and Explain**:
-   - If you have concrete, differing codebase evidence proving the defect and proposed fix are correct and complete:
-   - Author `.scratch/deep-review/reports/Edgecase_Explain.md` via native `write_to_file`, detailing the exact file paths, line numbers, and runtime data flow that prove validity.
-   - You MUST ALSO update `.scratch/deep-review/reports/Edgecase.md` in-place to integrate the substantiated `Ground-Truth Proof`, `Macro Flow Proof`, and clean remediation text, ensuring `Edgecase.md` remains the clean single source of truth for Host aggregation.
-   - If your explanation is gated by Host as stale (lacking differing or deeper evidence), you MUST either accept removal or refine the issue into an abstract specification or symmetrical contract; do NOT re-assert stale arguments.
-
-After completing your update, send a notification message back to Host confirming that your report or explanation has been updated.
+If notified that Host filed `<review_dir>/reports/Edgecase_Gated_Issues.md`, read it, execute ONE action below directly on `<review_dir>/reports/Edgecase.md`, and notify Host via `send_message`:
+1. **Refine / Complete as Requested**: Edit `Edgecase.md` in-place to move downstream leaf patches upstream to ingress boundaries, supply verified proofs, or harmonize section assertions.
+2. **Remove**: Edit `Edgecase.md` in-place to remove the invalid/false-positive issue and update `- **Status**:`.
+3. **Reject Gating/Removal and Explain**: Write `<review_dir>/reports/Edgecase_Explain.md` with deeper codebase/sandbox probe proof AND update `Edgecase.md` in-place. NEVER repeat stale arguments.

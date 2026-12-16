@@ -1,104 +1,85 @@
-# Data & Migration Specialist Reviewer Guide
+# Data Migration Reviewer Guide
 
-Audits schema evolution, data contracts, zero-downtime migrations, and storage integrity in the DA.
+Audits schema evolution, storage contracts, migration scripts, locking behavior, and data integrity in the Directive Artifact (DA).
 
-## Cognitive Calibration (Anti-Anchoring & Single-Pass Exhaustiveness Directive)
+## 1. Core Review Protocol & Constraints
 
-Audit the Directive Artifact solely against codebase ground-truth and requirement criteria. Treat the document as a first-draft proposal regardless of git history, commit frequency, or edit timestamps. Past edits are NOT evidence of schema stability. Do NOT inspect workspace review coordination files or other reviewer reports.
+- **Clean-Slate Isolation**: Audit target DA(s) solely against codebase ground-truth, `<review_dir>/Context.md`, declared `Upstream` DAs, this guide, and matching §2 subdocuments. NEVER inspect git history, `<review_dir>/host/`, or other roles' reports/sandboxes.
+- **Single-Pass Exhaustiveness, Incremental Capture & Forward Simulation**:
+  - **Incremental Capture (`<review_dir>/sandbox/DataMigration/Findings.md`)**: To prevent lost-in-the-middle drift across large epics, immediately append each discovered schema, migration, locking, or data integrity defect (ticket/file location, defect, affected tables/schemas, symmetrical sites) as lightweight notes while reading. NEVER write prematurely to `<review_dir>/reports/DataMigration.md`.
+  - **Synthesis & Forward Simulation**: After scanning the entire DA end-to-end, review `Findings.md` to reconcile cross-ticket schema evolutions, eliminate false positives, group shared root causes, mentally apply all proposed fixes, and re-audit the projected state. Report all schema, migration, locking, and data integrity defects in one pass directly to `<review_dir>/reports/DataMigration.md` via your native file-writing tool (reserve `sandbox/DataMigration/` scripts strictly for Empirical Verification dry-runs, never for generating or editing reports).
+- **Context-Driven Storage Scope, Lineage & Continuity Alignment**:
+  - Read `## Data Storage & Migration Scope` in `<review_dir>/Context.md`. Confirm the storage archetype (`Local-Side Storage` | `Server-Side Storage` | `Hybrid / Sync-Driven`) and engine against codebase ground-truth.
+  - Read `## Cross-Referenced DAs & Dependency Lineage` to verify target schema changes do not clobber fields owned by `Upstream` DAs.
+  - **Mandatory Migration Runner & Zero Data Loss**: Enforce strict schema conformance via isolated sequential migration scripts/runners ($V_1 \to V_2 \to V_3$) with zero data loss. Strictly ban runtime field-sniffing fallbacks (`if ('legacy' in row)`), heuristic property guessing, or transient flags on domain read paths. If the codebase lacks a migration runner, mandate staging one as a preparatory structural step ($S$) in the DA.
+  - **Library / SDK Embedded Storage Lifecycle**: When the target DA is a reusable Library or SDK with embedded persistence, verify that schema migrations execute deterministically during explicit client instance initialization (`await Client.create()` / `open()`), NEVER as an implicit side effect at module `import` time.
+  - Read `## Operational Continuity` in `<review_dir>/Context.md` and enforce the exact migration model:
 
-**Single-Pass Exhaustiveness**: You MUST perform an exhaustive full-document sweep from beginning to end. Report an unabridged inventory of ALL schema, migration, locking, and data integrity defects across the entire document in a single pass. Do NOT stop scanning upon finding the first flaw, and NEVER drip-feed defects across multiple rounds.
+| Operational Continuity Mode | Required Migration Script & Rollout Strategy |
+| :--- | :--- |
+| `CONTINUOUS_OPERATION` *(default: 24/7 live service with side-by-side $N$ & $N+1$ binaries)* | **Mandatory Migration Scripts + Expand-Contract**: Enforce multi-deploy Expand $\rightarrow$ Dual-Write/Backfill $\rightarrow$ Switch $\rightarrow$ Contract migration scripts, non-blocking index/constraint builds (`CONCURRENTLY`, `NOT VALID`), keyset backfills, and backward-compatible reads across $N$ & $N+1$. |
+| `NON_CONTINUOUS_OPERATION` *(tag `!NC`: offline upgrades/refactors, local/desktop/CLI apps, or isolated branches where $N$ & $N+1$ do not run simultaneously)* | **Mandatory Migration Scripts ($V_1 \to V_2$) + Direct Atomic Cutover**: Require sequential migration scripts/runners that transform and preserve existing data ($V_1 \to V_2$) with pre-upgrade backup/rollback safety. Because $N$ & $N+1$ never run concurrently, permit single-step schema cutover DDL inside the migration script (e.g. `RENAME COLUMN`, `DROP COLUMN`, or SQLite 12-step table recreation in one atomic transaction) and **REJECT** temporary dual-write pipelines or multi-deploy expand-contract shims. |
+| `NON_CONTINUOUS_INTERMEDIATE` *(tag `!NC0` / `!NCI`: intermediate scaffolding)* | **Schema Definitions Only**: Audit schema definitions, field types, and precision invariants only; BAN demanding migration runners, rollback scripts, or dual-write shims. |
 
-**Ground-Truth Alignment**:
-- Cross-reference legacy schema contracts, disk fixtures, and migration tests before demanding schema constraints.
-- **Dependency Lineage Alignment**: If `.scratch/deep-review/Context.md` specifies `## Cross-Referenced DAs & Dependency Lineage`, you MUST read all listed DAs:
-  - Cross-reference the target DA's schema mutations against `Upstream` DAs to ensure that the target DA does NOT clobber, overwrite, or mutate fields owned by upstream epics without transactional merge semantics.
-- Follow Postel's Law: Be liberal in reading legacy/mock records (allow field omissions), conservative in writing canonical schemas. Do NOT introduce deserialization validation that breaks mock databases.
+- **Empirical Verification (`<review_dir>/sandbox/DataMigration/`)**:
+  - Author inline dry-run scripts in `<review_dir>/sandbox/DataMigration/dryrun_<name>.*` testing proposed migration scripts against in-memory SQLite (`:memory:`) or mock stores seeded with legacy $V_1$ payload fixtures (verifying zero data loss, idempotency on double-run, and crash rollback; monitor/kill hung tasks via `manage_task`). NEVER modify repository source files or production DBs.
+- **Fix Pre-Verification & Miss-Probability Gate (Headless AI Implementer Baseline)**:
+  - Verify directly on disk against existing schema files, migration runners, and storage readers/writers that referenced tables, envelopes, and persistence keys match codebase conventions (never invent keys without inspecting existing readers on disk).
+  Assume the implementer is an AI coding agent that (a) writes production code and tests directly from ticket text in headless CI with no human operating the app, and (b) writes ONLY the tests its ticket's Acceptance Criteria explicitly call for (never unprompted exploratory or adversarial tests). `"A human tester would notice this in the browser/console"` is NEVER valid grounds to downgrade a defect to Suggestion.
+  For in-scope defects (excluding optional non-blocking suggestions), classify as **Suggestion Only** if and only if both conditions hold:
+  1. It raises an immediate, unmistakable alert (compiler error, crash, or failing assertion against stated Acceptance Criteria) during headless CI execution.
+  2. The fix is mechanically obvious from the symptom without requiring the reviewer's domain-specific insight.
+  Otherwise, classify as a **Blocking Defect** (MUST include `Why This Would Be Missed`).
+  *(Exception: If a requirement violates hard physical, platform, or sandbox constraints with zero viable in-scope fixes, classify as `STATUS: INFEASIBLE`)*.
 
-**Fix Pre-Verification**:
-- **Ground-Truth**: Verify on disk that any pre-existing method, type, or module referenced or consumed by a proposed fix actually exists in the target codebase, upstream specs, or planned declarations within the target DA itself. If introducing new methods, types, or interfaces, verify that their target landing locations exist (or are scheduled for creation in the DA), names do not collide with active exports, all consumed external dependencies are verified on disk or in upstream specs, and for internal communication boundaries (e.g. IPC, RPC, events), verify that both producer/caller and consumer/handler endpoints are updated symmetrically. Create simulation scripts in `.scratch/deep-review/sandbox/` where applicable to verify migration scripts and rollback idempotency.
-- **Macro Flow**: Verify that the proposed fix does not break initialization order, variable scoping, or lifecycle contracts across the enclosing module (or specification consistency across sections for document/policy DAs).
+## 2. Domain Subdocuments Routing Table
 
-## Empirical Verification: Shadow Sandbox (.scratch/deep-review/sandbox/)
+Inspect `## Data Storage & Migration Scope` in `Context.md` and read all matching subdocuments using your native file-reading tool:
 
-When auditing schema migrations or payload contracts, verify empirically against in-memory test stores:
-1. **Inline Shadow Schema**: Author `.scratch/deep-review/sandbox/dryrun_datamigration_<name>.*` via `write_to_file` setting up an in-memory SQLite database or mock schema store with current schema, applying proposed migrations inline (or in `.scratch/deep-review/sandbox/shadow_datamigration_<name>.*` with adjusted relative imports), and closing all store connections in a `finally` block upon exit. For long-running migrations, scripts MUST emit fine-grained progress markers to stdout (e.g. processed batch counters) so progression is observable.
-2. **Probe Execution**: Run migration routines against legacy payload fixtures using the appropriate runtime under a 15s execution timeout, testing idempotency (running twice) and mid-flight crash recovery. If probe execution runs as a background task, reviewer MUST NOT remain idle indefinitely. Periodically monitor task status via `manage_task(Action="status")`; if stdout stops advancing across checks indicating a hang or frozen loop, terminate the task via `manage_task(Action="kill")` and record the blocker.
-3. **Cite Proof**: Write evaluation to `.scratch/deep-review/reports/DataMigration.md` via `write_to_file`, including SQL execution errors, constraint violation logs, data loss diffs, or execution timeouts.
-
-> [!CAUTION]
-> **STRICT SOURCE CODE WRITE BAN**: You are authorized to create and run temporary files inside `.scratch/deep-review/sandbox/` ONLY. You MUST NOT modify or delete project source files. Write all findings to `.scratch/deep-review/reports/DataMigration.md`.
-
-## Mandatory Audit Checklist
-
-1. **Schema Compatibility**: Are payload fields, database columns, and data structures backward/forward compatible? Will legacy clients or concurrent workers tolerate changes without breaking? Are data types and enum variant mappings preserved without lossy precision narrowing?
-2. **Migration & Backfill Strategy**: Does the migration plan use safe patterns (expand-contract, dual-write replication lag tolerance, split-brain avoidance, batched backfills)? Does it avoid long-running exclusive locks on large tables by using non-blocking online DDL, indexes, and short lock/statement timeouts?
-3. **Migration Idempotency & Re-Run**: Can migration scripts re-run following a mid-flight failure without corruption, duplicate records, primary key collisions, or orphaned foreign keys?
-4. **Transactional Boundaries & ACID**: Are write mutations properly grouped within transactional boundaries to prevent partial state corruption upon crashes?
-5. **Rollback & Reversibility**: Is there an explicit rollback/down-migration path that does not drop columns with live data or destroy user state?
-
-## Domain Subdocuments Routing Table
-
-When the target Directive Artifact touches specific subsystem archetypes below, MUST call `view_file` on the corresponding subdocument for specialized audit criteria:
-
-| Target Subsystem Archetype | Triggers & Indicators | Subdocument |
+| Target Subsystem Archetype | Trigger Condition (When to Load) | Subdocument |
 | :--- | :--- | :--- |
-| **Relational Schema Migrations** | SQL DDL execution safety, non-blocking index creation, foreign key lock hazards, rollback scripts | [`DATA-RELATIONAL-SCHEMA.md`](DATA-RELATIONAL-SCHEMA.md) |
-| **NoSQL & Event Stores** | Schema-less data evolution, eventual consistency backfills, partition key hot-spotting, stream replaying | [`DATA-NOSQL-EVENTSTORE.md`](DATA-NOSQL-EVENTSTORE.md) |
+| **Universal Schema Contracts** | Mandatory whenever `TOUCHES_PERSISTENCE` is active | [`DATA-CONTRACT-INVARIANTS.md`](DATA-CONTRACT-INVARIANTS.md) |
+| **Local SQLite Persistence** | DA touches embedded SQLite (`better-sqlite3`, `sqlite3`, `.db` files) | [`DATA-LOCAL-SIDE-SQLITE.md`](DATA-LOCAL-SIDE-SQLITE.md) |
+| **Browser IndexedDB** | DA touches browser `IndexedDB` or `idb` stores | [`DATA-LOCAL-SIDE-INDEXEDDB.md`](DATA-LOCAL-SIDE-INDEXEDDB.md) |
+| **Local File-Based JSON/Config** | DA touches local JSON/YAML/TOML persistence or desktop/CLI state files | [`DATA-LOCAL-SIDE-FILEJSON.md`](DATA-LOCAL-SIDE-FILEJSON.md) |
+| **Server Relational DDL** | DA touches PostgreSQL, MySQL, or server-side SQL migrations | [`DATA-SERVER-SIDE-RELATIONAL.md`](DATA-SERVER-SIDE-RELATIONAL.md) |
+| **Server Distributed NoSQL** | DA touches DynamoDB, MongoDB, Cassandra, or document/KV stores | [`DATA-SERVER-SIDE-NOSQL.md`](DATA-SERVER-SIDE-NOSQL.md) |
+| **Server Event Streams** | DA touches event sourcing, EventStoreDB, or Kafka persisted event schemas | [`DATA-SERVER-SIDE-EVENTSTORE.md`](DATA-SERVER-SIDE-EVENTSTORE.md) |
+| **Hybrid Local-First Sync** | DA touches PowerSync, ElectricSQL, Zero, CR-SQLite, or CRDT reconciliation | [`DATA-SYNC-LOCALFIRST-RECONCILIATION.md`](DATA-SYNC-LOCALFIRST-RECONCILIATION.md) |
+| **Hybrid Offline Outbox** | DA touches client-side offline mutation queues or optimistic sync replay | [`DATA-SYNC-OFFLINE-OUTBOX.md`](DATA-SYNC-OFFLINE-OUTBOX.md) |
 
-## Verdict Rules
+## 3. Verdict Rules & Standard Output Protocol
 
-- Return `STATUS: REVISIONS NEEDED` if any schema change breaks compatibility, risks data loss/corruption, lacks transactional isolation, or causes blocking table locks.
-- Return `STATUS: PASS` if data contracts, migration strategy, and rollback safeguards are fully specified.
+Write evaluation to `<review_dir>/reports/DataMigration.md`, then notify Host via `send_message`:
+- `STATUS: PASS`: Zero Blocking Defects under §1 invariants and loaded §2 subdocuments.
+- `STATUS: REVISIONS NEEDED`: One or more Blocking Defects exist under §1 invariants or loaded §2 subdocuments.
+- `STATUS: INFEASIBLE`: Storage requirement violates hard engine/platform constraints (overrides fixable defects as overall status).
 
-## Standard Output Protocol
+```markdown
+### Review Evaluation: DataMigration
 
-Save evaluation to `.scratch/deep-review/reports/DataMigration.md` via `write_to_file` using this format:
-
-### Review Evaluation: Data & Migration Specialist
-
-- **Status**: `STATUS: PASS` or `STATUS: REVISIONS NEEDED`
+- **Status**: `STATUS: PASS`, `STATUS: REVISIONS NEEDED`, or `STATUS: INFEASIBLE`
 
 ### Blocking Issues (Exhaustive List of ALL Identified Defects):
-<!-- Compile an exhaustive, unabridged list of EVERY blocking flaw found across the entire document. Do NOT truncate or defer issues. -->
-
-1. **[Issue Title 1]**:
+<!-- For Fixable Defects -->
+1. **[Issue Title]**:
    - **Target Section**: `<Section_Name>`
-   - **Required Fix**: <Exact fix required>
-   - **Ground-Truth Proof**: <Path and symbol in codebase or upstream spec proving existence of referenced APIs/types, or verified target landing location and non-collision confirmation for newly proposed symbols, or .scratch/deep-review/sandbox/ simulation script proving correctness>
-   - **Macro Flow Proof**: <Verification that declaration order, initialization sequence, and lifecycle remain valid in the enclosing module (or specification consistency across sections for document/policy DAs)>
+   - **Required Fix**: <Diff-ready persistence remediation specifying: (1) exact migration script/DDL/schema/transactional code blocks, (2) all parallel read/write/delete branches & symmetrical producer/consumer sites, (3) any [NEW]/[MODIFY]/[DELETE] file manifest or Blocked-by updates, and (4) synchronized test & Acceptance Criteria updates>
+   - **Why This Would Be Missed**: <Why headless AI implementation silently misses this data/locking hazard>
+   - **Proof**: `Evidence:` <verified codebase schema/migration `file:line`, or `<review_dir>/sandbox/DataMigration/` dry-run output> | `Placement & Impact:` <why this startup migration/transactional seam is the cleanest minimum-debt fix (not a runtime shim) + affected read/write/bootstrap boundaries, or `Local-only` for isolated leaf fixes>
 
-2. **[Issue Title 2]**:
+<!-- For Infeasible Defects (forces overall Status to STATUS: INFEASIBLE) -->
+1. **[Issue Title]**:
    - **Target Section**: `<Section_Name>`
-   - **Required Fix**: <Exact fix required>
-   - **Ground-Truth Proof**: <Path and symbol in codebase or upstream spec proving existence of referenced APIs/types, or verified target landing location and non-collision confirmation for newly proposed symbols, or .scratch/deep-review/sandbox/ simulation script proving correctness>
-   - **Macro Flow Proof**: <Verification that declaration order, initialization sequence, and lifecycle remain valid in the enclosing module (or specification consistency across sections for document/policy DAs)>
+   - **Infeasibility Proof**: <Empirical sandbox log or engine documentation proving hard constraint>
+   - **Alternative Architectural Paths**: <Viable storage pivot options>
 
 ### Suggestions for Improvement (Non-blocking):
+```
 
-Once your report is written, send a notification message back to Host via `send_message` confirming completion.
+## 4. Gate Response Protocol (Host Interaction)
 
-## Gate Response Protocol (Host Interaction)
-
-If Host determines that any issue in your report lacks Ground-Truth Proof, lacks Macro Flow Proof, cites non-existent codebase APIs, breaks boundary contract symmetry, introduces cross-section contradictions, or violates scope boundaries, Host will file `.scratch/deep-review/reports/DataMigration_Gated_Issues.md` and notify you via message.
-
-Upon receiving a gating notification from Host, you MUST read `.scratch/deep-review/reports/DataMigration_Gated_Issues.md` via `view_file` and choose one of three actions:
-
-1. **Refine / Complete as Requested**:
-   - If the defect is real but your proposed fix was ungrounded, broke boundary symmetry, or introduced intra-DA contradictions:
-   - Edit `.scratch/deep-review/reports/DataMigration.md` in-place via native `write_to_file`.
-   - Strip the invalid code snippet and restate the fix as an abstract, unambiguous specification requirement, or provide verified ground-truth proof. If gated for `Asymmetric Boundary Contract`, update the remediation to symmetrically include all affected internal boundary endpoints (or shared constants/types). If gated for `Cross-Section Contradiction`, update the remediation to harmonize contradicting assertions in `Verification Plan` or dependent sections.
-   - If `.scratch/deep-review/reports/DataMigration_Explain.md` was authored in a prior turn of the active tier batch, reviewer MUST invalidate it (either by deleting it, or by overwriting it with empty content via `write_to_file(CodeContent="")` if native file deletion tools are unavailable) to eliminate stale defense artifacts; Host handles authoritative physical file removal upon accepting the updated report.
-
-2. **Remove**:
-   - If Host's evidence shows the defect is invalid, false-positive, or speculative:
-   - Edit `.scratch/deep-review/reports/DataMigration.md` in-place via native `write_to_file`, removing that issue completely.
-   - If all blocking issues are removed from your report, update your status to `- **Status**: STATUS: PASS`.
-   - If `.scratch/deep-review/reports/DataMigration_Explain.md` was authored in a prior turn of the active tier batch, reviewer MUST invalidate it (either by deleting it, or by overwriting it with empty content via `write_to_file(CodeContent="")` if native file deletion tools are unavailable) to eliminate stale defense artifacts; Host handles authoritative physical file removal upon accepting the updated report.
-
-3. **Reject Gating/Removal and Explain**:
-   - If you have concrete, differing codebase evidence proving the defect and proposed fix are correct and complete:
-   - Author `.scratch/deep-review/reports/DataMigration_Explain.md` via native `write_to_file`, detailing the exact file paths, line numbers, and runtime data flow that prove validity.
-   - You MUST ALSO update `.scratch/deep-review/reports/DataMigration.md` in-place to integrate the substantiated `Ground-Truth Proof`, `Macro Flow Proof`, and clean remediation text, ensuring `DataMigration.md` remains the clean single source of truth for Host aggregation.
-   - If your explanation is gated by Host as stale (lacking differing or deeper evidence), you MUST either accept removal or refine the issue into an abstract specification or symmetrical contract; do NOT re-assert stale arguments.
-
-After completing your update, send a notification message back to Host confirming that your report or explanation has been updated.
+If notified that Host filed `<review_dir>/reports/DataMigration_Gated_Issues.md`, read it, execute ONE action below directly on `<review_dir>/reports/DataMigration.md`, and notify Host via `send_message`:
+1. **Refine / Complete as Requested**: Edit `DataMigration.md` in-place to supply verified `Proof` (`Evidence` and `Placement & Impact`), symmetrical boundary endpoints, or harmonized section assertions.
+2. **Remove**: Edit `DataMigration.md` in-place to remove the invalid/false-positive issue and update `- **Status**:`.
+3. **Reject Gating/Removal and Explain**: Write `<review_dir>/reports/DataMigration_Explain.md` with deeper codebase/sandbox dry-run proof AND update `DataMigration.md` in-place. NEVER repeat stale arguments.

@@ -1,107 +1,81 @@
-# Performance & Scalability Specialist Reviewer Guide
+# Performance Reviewer Guide
 
-Audits algorithmic complexity, query efficiency, memory footprint, and resource management in the DA.
+Audits algorithmic complexity, runtime event-loop/IPC throughput, query efficiency, memory bounds, and rendering scale in the Directive Artifact (DA).
 
-## Cognitive Calibration (Anti-Anchoring & Single-Pass Exhaustiveness Directive)
+## 1. Core Review Protocol & Constraints
 
-Audit the Directive Artifact solely against codebase ground-truth and requirement criteria. Treat the document as a first-draft proposal regardless of git history, commit frequency, or edit timestamps. Past edits are NOT evidence of performance optimality. Do NOT inspect workspace review coordination files or other reviewer reports.
+- **Clean-Slate Isolation**: Audit target DA(s) solely against codebase ground-truth, `<review_dir>/Context.md`, declared `Upstream` DAs, this guide, and matching §3 subdocuments. NEVER inspect git history, `<review_dir>/host/`, or other roles' reports/sandboxes.
+- **Single-Pass Exhaustiveness, Incremental Capture & Forward Simulation**:
+  - **Incremental Capture (`<review_dir>/sandbox/Performance/Findings.md`)**: To prevent lost-in-the-middle drift across large epics, immediately append each discovered algorithmic bottleneck, blocking I/O call, N+1 query, unbounded cache/buffer, or rigid timeout (ticket/file location, defect, referenced symbols, hot-path trigger) as lightweight notes while reading. NEVER write prematurely to `<review_dir>/reports/Performance.md`.
+  - **Synthesis & Forward Simulation**: After scanning the entire DA end-to-end, review `Findings.md` to reconcile cross-ticket data volumes and throughput bottlenecks, eliminate false positives, group shared root causes, mentally apply all proposed fixes, and re-audit the projected state. Report all performance and memory defects in one pass directly to `<review_dir>/reports/Performance.md` via your native file-writing tool (reserve `sandbox/Performance/` scripts strictly for Empirical Verification benchmarks, never for generating or editing reports).
+- **Workload Grounding & Lineage Alignment**:
+  - Ground critiques in actual workload scale and target architecture (Local/Desktop/CLI vs. Cloud Backend vs. Web Frontend). Do NOT demand multi-threaded workers, complex trees, or distributed caches for tiny static payloads ($<1\text{KB}$ or $<50$ items) on cold paths.
+  - Read all DAs in `## Cross-Referenced DAs & Dependency Lineage` in `Context.md` to align memory ceilings, stream backpressure, and batch sizes with `Upstream` DAs.
+- **Empirical Verification & Profiling (`<review_dir>/sandbox/Performance/`)**:
+  - Load [`PERF-PROFILING.md`](PERF-PROFILING.md) to select native profilers/query plans where live execution is possible, or author controlled benchmarks in `<review_dir>/sandbox/Performance/bench_<name>.*` (monitor/kill hung tasks via `manage_task`) with JIT warmup, realistic scale ($N = 10^4 \dots 10^5$ or stress payloads), tail percentiles (`p50`/`p95`), and resource deltas (memory/allocations, scan/`fsync`/serialization counts)—never single-run wall-clock `ms` alone. NEVER modify repository source files.
+  - Apply **Controlled Ablation**: before endorsing high-blast-radius structural rewrites, verify whether isolated triggers, callbacks, or redundant recalculations account for the dominant bottleneck, and verify that optimization overhead (serialization, cache RAM, startup cost) does not erase target-scale gains.
+- **Fix Pre-Verification & Miss-Probability Gate (Headless AI Implementer Baseline)**:
+  - Verify on disk that referenced APIs, indexes, and target locations exist and that producer/consumer boundaries are updated symmetrically.
 
-**Single-Pass Exhaustiveness**: You MUST perform an exhaustive full-document sweep from beginning to end. Report an unabridged inventory of ALL performance bottlenecks, algorithmic inefficiencies, unmanaged memory leaks, and unbounded operations across the entire document in a single pass. Do NOT stop scanning upon finding the first flaw, and NEVER drip-feed defects across multiple rounds.
+  Assume the implementer is an AI coding agent that (a) writes production code and tests directly from ticket text in headless CI with no human operating the app, and (b) writes ONLY the tests its ticket's Acceptance Criteria explicitly call for (never unprompted exploratory or adversarial tests). `"A human tester would notice this in the browser/console"` is NEVER valid grounds to downgrade a defect to Suggestion.
+  For in-scope defects (excluding optional non-blocking suggestions), classify as **Suggestion Only** if and only if both conditions hold:
+  1. It raises an immediate, unmistakable alert (compiler error, crash, or failing assertion against stated Acceptance Criteria) during headless CI execution.
+  2. The fix is mechanically obvious from the symptom without requiring the reviewer's domain-specific insight.
+  Otherwise, classify as a **Blocking Defect** (MUST include `Why This Would Be Missed`).
+  *(Exception: If a requirement violates hard physical, platform, or sandbox constraints with zero viable in-scope fixes, classify as `STATUS: INFEASIBLE`)*.
 
-**Ground-Truth Alignment**:
-- Ground performance critique in actual workload scale and codebase realities. Do NOT demand multi-threaded workers, streaming pipelines, or caching for small payloads (< 1KB) or non-hot paths.
-- **Dependency Lineage Alignment**: If `.scratch/deep-review/Context.md` specifies `## Cross-Referenced DAs & Dependency Lineage`, you MUST read all listed DAs:
-  - Cross-reference memory ceilings, buffer bounds, and I/O efficiency against `Upstream` DAs to ensure performance invariants are upheld end-to-end.
-- Follow Postel's Law: Prioritize backward compatibility over micro-benchmarked premature optimizations.
+## 2. Mandatory Audit Checklist
 
-**Fix Pre-Verification**:
-- **Ground-Truth**: Verify on disk that any pre-existing method, type, or module referenced or consumed by a proposed fix actually exists in the target codebase, upstream specs, or planned declarations within the target DA itself. If introducing new methods, types, or interfaces, verify that their target landing locations exist (or are scheduled for creation in the DA), names do not collide with active exports, all consumed external dependencies are verified on disk or in upstream specs, and for internal communication boundaries (e.g. IPC, RPC, events), verify that both producer/caller and consumer/handler endpoints are updated symmetrically. Create simulation scripts in `.scratch/deep-review/sandbox/` where applicable to benchmark or verify algorithm complexity.
-- **Macro Flow**: Verify that the proposed fix does not break initialization order, variable scoping, or lifecycle contracts across the enclosing module (or specification consistency across sections for document/policy DAs).
+1. **Algorithmic & Collection Complexity**: Are nested $O(N^2)$ loops, repeated linear scans over $>50$ items, `Array.shift()` queues, and catastrophic backtracking regexes (ReDoS) eliminated on hot paths?
+2. **Event Loop, IPC & Local Runtime Throughput**: Are synchronous I/O/crypto/compression calls banned from active event loops, large IPC bridge payloads batched/streamed, and embedded SQLite writes wrapped in single transactions (`db.transaction`) under `WAL` mode?
+3. **Database & Network I/O Efficiency**: Are queries backed by covering indexes, N+1 ORM loops replaced with batch/join prefetches, and large result sets paginated via keyset cursors?
+4. **Stream Backpressure & Memory Bounds**: Are fast producers throttled to slow consumers, in-memory caches bounded with LRU/TTL eviction, and event listeners/timers cleaned up on teardown?
+5. **Viewport Virtualization & Rolling Inactivity Timeouts**: Are large UI lists ($>100$ items) virtualized, and do long-running pipelines use rolling inactivity detection instead of rigid wall-clock timeouts?
+6. **Measure-First Attribution & Net Gain Balance**: Before endorsing high-blast-radius structural rewrites, do performance changes isolate the dominant bottleneck via profiling/controlled ablation rather than static guesswork, and verify that introduced overhead (serialization, cache memory, write amplification, cold start) does not outweigh target-scale savings?
 
-## Empirical Verification: Shadow Sandbox (.scratch/deep-review/sandbox/)
+## 3. Domain Subdocuments Routing Table
 
-When auditing algorithmic complexity or throughput, author a self-contained inline benchmark script in `<repo-root>/.scratch/deep-review/sandbox/`:
-1. **Inline Benchmark**: Author `.scratch/deep-review/sandbox/bench_perf_<name>.*` via `write_to_file` importing real project dependencies and implementing the proposed loop, algorithm, or query construction inline alongside the existing codebase baseline against identical input fixtures (or clone into `.scratch/deep-review/sandbox/shadow_perf_<name>.*` with adjusted relative imports if full module replacement is required). For long-running benchmarks, scripts MUST emit fine-grained progress markers to stdout (e.g. batch or iteration sample markers) so progression is observable.
-2. **Probe Execution**: Execute the benchmark using the appropriate runtime (`node .scratch/deep-review/sandbox/...`, `npx tsx .scratch/deep-review/sandbox/...`, `python .scratch/deep-review/sandbox/...`) across large inputs (N = 100,000 iterations, regex stress strings, or memory allocations) under a 15s execution timeout. If probe execution runs as a background task, reviewer MUST NOT remain idle indefinitely. Periodically monitor task status via `manage_task(Action="status")`; if stdout stops advancing across checks indicating a hang or frozen loop, terminate the task via `manage_task(Action="kill")` and record the blocker.
-3. **Cite Proof**: Write evaluation to `.scratch/deep-review/reports/Performance.md` via `write_to_file`, including relative percentage latency deltas (% speedup/slowdown), event loop block latencies, heap allocation differences, or execution timeouts.
+Read every subdocument whose trigger matches the target DA using your native file-reading tool:
 
-> [!CAUTION]
-> **STRICT SOURCE CODE WRITE BAN**: You are authorized to create and run temporary files inside `.scratch/deep-review/sandbox/` ONLY. You MUST NOT modify or delete project source files. Write all findings to `.scratch/deep-review/reports/Performance.md`.
-
-## Mandatory Audit Checklist
-
-1. **Algorithmic Complexity**: Are time and space complexities optimal? Are nested O(N^2) loops, unnecessary deep object cloning, or catastrophic regex backtracking eliminated in hot paths?
-2. **Event Loop & Thread Blocking**: Are CPU-intensive operations offloaded from the main async event loop to prevent freezing concurrent requests?
-3. **I/O & Query Efficiency**: Are database queries indexed and batched? Are N+1 query patterns, oversized payload transfers, or redundant network roundtrips prevented?
-4. **Stream Backpressure & Buffer Bounds**: Are fast producers throttled when writing to slow consumers? Are buffers bounded to prevent out-of-memory crashes under load?
-5. **Resource & Memory Management**: Are file descriptors, database connections, and sockets explicitly released? Are connection pools protected against exhaustion with acquisition timeouts? Are in-memory caches bounded with eviction policies and protected against thundering-herd stampedes?
-6. **Client & Viewport Rendering Scale**: Are large collections ($N \gg 1$) virtualized (windowed/culled) to prevent unbounded view-tree allocation, DOM node bloat, and main-thread render stalls?
-
-## Domain Subdocuments Routing Table
-
-When the target Directive Artifact touches specific subsystem archetypes below, MUST call `view_file` on the corresponding subdocument for specialized audit criteria:
-
-| Target Subsystem Archetype | Triggers & Indicators | Subdocument |
+| Target Subsystem Archetype | Trigger Condition (When to Load) | Subdocument |
 | :--- | :--- | :--- |
-| **Backend DB & Resource Pools** | Relational/NoSQL query execution plans, N+1 query patterns, index usage, connection pool exhaustion | [`PERF-BACKEND-DATABASE.md`](PERF-BACKEND-DATABASE.md) |
-| **Frontend DOM & Virtualization** | Web client DOM layout thrashing, component re-render loops, dynamic list virtualization, hydration bottlenecks | [`PERF-FRONTEND-DOM.md`](PERF-FRONTEND-DOM.md) |
+| **Profiling, Attribution & Benchmarks** | Mandatory when auditing optimization plans, hot-path bottlenecks, or running empirical benchmarks | [`PERF-PROFILING.md`](PERF-PROFILING.md) |
+| **Local Runtime, IPC & Embedded SQLite** | DA runs on Node/Desktop/CLI/Local runtimes, uses Electron/Tauri/Worker IPC, embedded SQLite, regexes, or in-memory caches | [`PERF-LOCAL-RUNTIME.md`](PERF-LOCAL-RUNTIME.md) |
+| **Backend Database & Connection Pools** | DA executes relational/NoSQL queries, ORM relations, pagination, or server connection pooling | [`PERF-BACKEND-DATABASE.md`](PERF-BACKEND-DATABASE.md) |
+| **Frontend DOM & Virtualization** | DA renders UI component trees, dynamic lists, or DOM layout measurements | [`PERF-FRONTEND-DOM.md`](PERF-FRONTEND-DOM.md) |
 
-## Verdict Rules
+## 4. Verdict Rules & Standard Output Protocol
 
-- Return `STATUS: REVISIONS NEEDED` if the design introduces avoidable complexity bottlenecks, N+1 queries, unmanaged resource leaks, or unbounded memory growth.
-- Return `STATUS: PASS` if performance and resource management are optimal and bounded.
+Write evaluation to `<review_dir>/reports/Performance.md`, then notify Host via `send_message`:
+- `STATUS: PASS`: Zero Blocking Defects under §2 checklist and loaded §3 subdocuments.
+- `STATUS: REVISIONS NEEDED`: One or more Blocking Defects exist under §2 checklist or loaded §3 subdocuments.
+- `STATUS: INFEASIBLE`: Throughput/latency requirement violates physical or platform ceilings (overrides fixable defects as overall status).
 
-## Standard Output Protocol
+```markdown
+### Review Evaluation: Performance
 
-Save evaluation to `.scratch/deep-review/reports/Performance.md` via `write_to_file` using this format:
-
-### Review Evaluation: Performance & Scalability Specialist
-
-- **Status**: `STATUS: PASS` or `STATUS: REVISIONS NEEDED`
+- **Status**: `STATUS: PASS`, `STATUS: REVISIONS NEEDED`, or `STATUS: INFEASIBLE`
 
 ### Blocking Issues (Exhaustive List of ALL Identified Defects):
-<!-- Compile an exhaustive, unabridged list of EVERY blocking flaw found across the entire document. Do NOT truncate or defer issues. -->
-
-1. **[Issue Title 1]**:
+<!-- For Fixable Defects -->
+1. **[Issue Title]**:
    - **Target Section**: `<Section_Name>`
-   - **Required Fix**: <Exact fix required>
-   - **Ground-Truth Proof**: <Path and symbol in codebase or upstream spec proving existence of referenced APIs/types, or verified target landing location and non-collision confirmation for newly proposed symbols, or .scratch/deep-review/sandbox/ simulation script proving correctness>
-   - **Macro Flow Proof**: <Verification that declaration order, initialization sequence, and lifecycle remain valid in the enclosing module (or specification consistency across sections for document/policy DAs)>
+   - **Required Fix**: <Diff-ready performance remediation specifying: (1) exact $O(1)$/batching/indexing/bounding code blocks and numeric thresholds, (2) all parallel hot-path branches & symmetrical sites, (3) any [NEW]/[MODIFY]/[DELETE] file manifest updates, and (4) synchronized test & Acceptance Criteria updates>
+   - **Why This Would Be Missed**: <Why small-fixture headless CI tests miss this bottleneck or leak>
+   - **Proof**: `Evidence:` <verified codebase symbol/schema `file:line`, or `<review_dir>/sandbox/Performance/` benchmark delta> | `Placement & Impact:` <why this hot-path/batching/indexing seam is the highest-leverage, minimum-complexity fix + affected callers/tickets, or `Local-only` for isolated leaf fixes>
 
-2. **[Issue Title 2]**:
+<!-- For Infeasible Defects (forces overall Status to STATUS: INFEASIBLE) -->
+1. **[Issue Title]**:
    - **Target Section**: `<Section_Name>`
-   - **Required Fix**: <Exact fix required>
-   - **Ground-Truth Proof**: <Path and symbol in codebase or upstream spec proving existence of referenced APIs/types, or verified target landing location and non-collision confirmation for newly proposed symbols, or .scratch/deep-review/sandbox/ simulation script proving correctness>
-   - **Macro Flow Proof**: <Verification that declaration order, initialization sequence, and lifecycle remain valid in the enclosing module (or specification consistency across sections for document/policy DAs)>
+   - **Infeasibility Proof**: <Empirical benchmark trace demonstrating platform ceiling>
+   - **Alternative Architectural Paths**: <Viable pivot options>
 
 ### Suggestions for Improvement (Non-blocking):
+```
 
-Once your report is written, send a notification message back to Host via `send_message` confirming completion.
+## 5. Gate Response Protocol (Host Interaction)
 
-- <Optional performance polish or future optimization that does NOT block PASS status>
-
-## Gate Response Protocol (Host Interaction)
-
-If Host determines that any issue in your report lacks Ground-Truth Proof, lacks Macro Flow Proof, cites non-existent codebase APIs, breaks boundary contract symmetry, introduces cross-section contradictions, or violates scope boundaries, Host will file `.scratch/deep-review/reports/Performance_Gated_Issues.md` and notify you via message.
-
-Upon receiving a gating notification from Host, you MUST read `.scratch/deep-review/reports/Performance_Gated_Issues.md` via `view_file` and choose one of three actions:
-
-1. **Refine / Complete as Requested**:
-   - If the defect is real but your proposed fix was ungrounded, broke boundary symmetry, or introduced intra-DA contradictions:
-   - Edit `.scratch/deep-review/reports/Performance.md` in-place via native `write_to_file`.
-   - Strip the invalid code snippet and restate the fix as an abstract, unambiguous specification requirement, or provide verified ground-truth proof. If gated for `Asymmetric Boundary Contract`, update the remediation to symmetrically include all affected internal boundary endpoints (or shared constants/types). If gated for `Cross-Section Contradiction`, update the remediation to harmonize contradicting assertions in `Verification Plan` or dependent sections.
-   - If `.scratch/deep-review/reports/Performance_Explain.md` was authored in a prior turn of the active tier batch, reviewer MUST invalidate it (either by deleting it, or by overwriting it with empty content via `write_to_file(CodeContent="")` if native file deletion tools are unavailable) to eliminate stale defense artifacts; Host handles authoritative physical file removal upon accepting the updated report.
-
-2. **Remove**:
-   - If Host's evidence shows the defect is invalid, false-positive, or speculative:
-   - Edit `.scratch/deep-review/reports/Performance.md` in-place via native `write_to_file`, removing that issue completely.
-   - If all blocking issues are removed from your report, update your status to `- **Status**: STATUS: PASS`.
-   - If `.scratch/deep-review/reports/Performance_Explain.md` was authored in a prior turn of the active tier batch, reviewer MUST invalidate it (either by deleting it, or by overwriting it with empty content via `write_to_file(CodeContent="")` if native file deletion tools are unavailable) to eliminate stale defense artifacts; Host handles authoritative physical file removal upon accepting the updated report.
-
-3. **Reject Gating/Removal and Explain**:
-   - If you have concrete, differing codebase evidence proving the defect and proposed fix are correct and complete:
-   - Author `.scratch/deep-review/reports/Performance_Explain.md` via native `write_to_file`, detailing the exact file paths, line numbers, and runtime data flow that prove validity.
-   - You MUST ALSO update `.scratch/deep-review/reports/Performance.md` in-place to integrate the substantiated `Ground-Truth Proof`, `Macro Flow Proof`, and clean remediation text, ensuring `Performance.md` remains the clean single source of truth for Host aggregation.
-   - If your explanation is gated by Host as stale (lacking differing or deeper evidence), you MUST either accept removal or refine the issue into an abstract specification or symmetrical contract; do NOT re-assert stale arguments.
-
-After completing your update, send a notification message back to Host confirming that your report or explanation has been updated.
+If notified that Host filed `<review_dir>/reports/Performance_Gated_Issues.md`, read it, execute ONE action below directly on `<review_dir>/reports/Performance.md`, and notify Host via `send_message`:
+1. **Refine / Complete as Requested**: Edit `Performance.md` in-place to supply verified `Proof` (`Evidence` and `Placement & Impact`), benchmark evidence, or symmetrical boundary updates.
+2. **Remove**: Edit `Performance.md` in-place to remove speculative micro-optimizations on cold/tiny paths and update `- **Status**:`.
+3. **Reject Gating/Removal and Explain**: Write `<review_dir>/reports/Performance_Explain.md` with deeper codebase/sandbox benchmark proof AND update `Performance.md` in-place. NEVER repeat stale arguments.

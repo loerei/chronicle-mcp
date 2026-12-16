@@ -1,106 +1,85 @@
-# System & Codebase Readiness Reviewer Guide
+# Readiness Reviewer Guide
 
-Audits whether the existing codebase and infrastructure are fully prepared to support the DA implementation.
+Audits whether the existing codebase, build system, dependencies, and runtime environment are prepared to support the Directive Artifact (DA).
 
-## Cognitive Calibration (Anti-Anchoring & Single-Pass Exhaustiveness Directive)
+## 1. Core Review Protocol & Constraints
 
-Audit the Directive Artifact solely against codebase ground-truth and requirement criteria. Treat the document as a first-draft proposal regardless of git history, commit frequency, or edit timestamps. Inspect actual source code files, dependencies, and git history directly to verify system ground-truth. Do NOT inspect workspace review coordination files or other reviewer reports.
+- **Clean-Slate Isolation**: Audit target DA(s) solely against codebase ground-truth on disk, `<review_dir>/Context.md`, declared `Upstream` DAs, this guide, and matching §3 subdocuments. NEVER inspect git history, `<review_dir>/host/`, or other roles' reports/sandboxes.
+- **Single-Pass Exhaustiveness, Incremental Capture & Forward Simulation**:
+  - **Incremental Capture (`<review_dir>/sandbox/Readiness/Findings.md`)**: To prevent lost-in-the-middle drift across large epics, immediately append each discovered missing dependency, schema incompatibility, build hazard, or unverified path (ticket/file location, defect, referenced symbols, missing packages/configs) as lightweight notes while reading. NEVER write prematurely to `<review_dir>/reports/Readiness.md`.
+  - **Synthesis & Forward Simulation**: After scanning the entire DA end-to-end, review `Findings.md` to reconcile cross-ticket readiness dependencies, eliminate false positives, group shared root causes, mentally apply all proposed fixes, and re-audit the projected state. Report all readiness, dependency, build, and compatibility defects in one pass directly to `<review_dir>/reports/Readiness.md` via your native file-writing tool (reserve `sandbox/Readiness/` scripts strictly for Empirical Verification probes, never for generating or editing reports).
+- **Lineage & Operational Continuity Alignment**:
+  - Read all DAs in `## Cross-Referenced DAs & Dependency Lineage` in `Context.md`: treat `Upstream` (`Unimplemented`) DAs as authoritative future baselines (NEVER fail readiness for files/symbols scheduled to be created by an upstream DA); verify exact symbol parity for `Upstream` (`Implemented`) DAs.
+  - Read `## Operational Continuity` in `<review_dir>/Context.md` and enforce the matching readiness boundary:
 
-**Single-Pass Exhaustiveness**: You MUST perform an exhaustive full-document sweep from beginning to end. Report an unabridged inventory of ALL readiness, dependency, and compatibility defects across the entire document in a single pass. Do NOT stop scanning upon finding the first flaw, and NEVER drip-feed defects across multiple rounds.
+| Operational Continuity Mode | Required Readiness Boundary |
+| :--- | :--- |
+| `CONTINUOUS_OPERATION` | Enforce zero-downtime deployment readiness and rollback at every ticket. |
+| `NON_CONTINUOUS_OPERATION` (`!NC`) | Permit offline deployment during implementation; enforce terminal milestone cutover, migration runner readiness, system bootability, and rollback capability at the terminal milestone only. |
+| `NON_CONTINUOUS_INTERMEDIATE` (`!NC0` / `!NCI`) | Enforce compiler baseline, dependency availability, and headless contracts only; BAN demanding end-to-end app bootability (`npm run dev`, GUI shell) or deployment pipelines. |
 
-**Ground-Truth Alignment**:
-- Verify environment and dependency assumptions against real lockfiles and test baselines. Do NOT demand package upgrades or environment constraints that break working local/CI setups.
-- **Dependency Lineage Alignment**: If `.scratch/deep-review/Context.md` specifies `## Cross-Referenced DAs & Dependency Lineage`, you MUST read all listed DAs:
-  - For `Upstream` (`Unimplemented`) DAs: Treat their declared interfaces, types, and planned files as the *authoritative future baseline*. Do NOT fail readiness for files/methods scheduled to be created by an upstream DA. Verify that the target DA's imports and contract assumptions match the upstream spec.
-  - For `Upstream` (`Implemented`) DAs: Codebase on disk is the ground-truth. Verify that target DA uses active exported symbols.
-- Follow Postel's Law: Tolerate legacy configs and relaxed schemas where existing tests rely on them.
+- **Empirical Verification (`<review_dir>/sandbox/Readiness/`)**:
+  - Run non-mutating baseline checks (`tsc --noEmit`, `npm ls`, `pip check`). NEVER run mutating package installs (`npm install`, `pip install`) or edit source/lockfiles.
+  - Author inline ground-truth probes (e.g. path, import/symbol, package/config) in `<review_dir>/sandbox/Readiness/check_readiness_<name>.*` with bounded execution (emit stdout progress markers; monitor/kill hung background tasks via `manage_task`).
+- **Miss-Probability Gate (Headless AI Implementer Baseline)**:
+  Assume the implementer is an AI coding agent that (a) writes production code and tests directly from ticket text in headless CI with no human operating the app, and (b) writes ONLY the tests its ticket's Acceptance Criteria explicitly call for (never unprompted exploratory or adversarial tests). `"A human tester would notice this in the browser/console"` is NEVER valid grounds to downgrade a defect to Suggestion.
+  For in-scope defects (excluding optional non-blocking suggestions), classify as **Suggestion Only** if and only if both conditions hold:
+  1. It raises an immediate, unmistakable alert (compiler error, crash, or failing assertion against stated Acceptance Criteria) during headless CI execution.
+  2. The fix is mechanically obvious from the symptom without requiring the reviewer's domain-specific insight.
+  Otherwise, classify as a **Blocking Defect** (MUST include `Why This Would Be Missed`).
+  *(Exception: If a requirement violates hard physical, platform, or sandbox constraints with zero viable in-scope fixes, classify as `STATUS: INFEASIBLE`)*.
 
-**Fix Pre-Verification**:
-- **Ground-Truth**: Verify on disk that any pre-existing method, type, or module referenced or consumed by a proposed fix actually exists in the target codebase, upstream specs, or planned declarations within the target DA itself. If introducing new methods, types, or interfaces, verify that their target landing locations exist (or are scheduled for creation in the DA), names do not collide with active exports, all consumed external dependencies are verified on disk or in upstream specs, and for internal communication boundaries (e.g. IPC, RPC, events), verify that both producer/caller and consumer/handler endpoints are updated symmetrically. Create simulation scripts in `.scratch/deep-review/sandbox/` where applicable to verify package availability, importability, and version compatibility without running mutating package installations.
-- **Macro Flow**: Verify that the proposed fix does not break initialization order, variable scoping, or lifecycle contracts across the enclosing module (or specification consistency across sections for document/policy DAs).
+## 2. Mandatory Audit Checklist
 
-## Empirical Verification: Shadow Sandbox (.scratch/deep-review/sandbox/)
+1. **Dependency & Lockfile Integrity**: Are required packages present and version-pinned in lockfiles without peer conflicts (`npm ls`, `pip check`)?
+2. **Current-State Ground-Truth & Compiler Baseline**: Does every file path, exported symbol, hook/helper signature, file role (e.g. `@import`-only stylesheet manifest vs. rule file), and config/token value referenced by the DA as existing current state actually exist and match live code on disk (excluding symbols explicitly scheduled in an unimplemented `Upstream` DA), and does the plan preserve a clean compiler baseline without `@ts-ignore`, `any`, or `--skipLibCheck`?
+3. **Module Resolution, Bundler & Stylesheet/CSP Parity**: Do imports, path aliases (`tsconfig.json` + bundler), ESM/CJS boundaries, native addon externalizations (`.node`), stylesheet entrypoint cascade/import ordering (base/shared CSS imported before feature/view overrides), and Dev vs. Prod HTML/CSP/custom-protocol settings (e.g. dev-server HMR inline preamble scripts and custom URI schemes) resolve cleanly across build, test, dev, and prod runtime targets?
+4. **Configuration Modernization ($S \to B$)**: For repo-checked-in configuration files and test fixtures (`tsconfig.json`, bundler configs, committed JSON fixtures), enforce strict canonical schema validation at boot ("Parse, Don't Validate"), reject runtime dual-format config loaders or key-sniffing fallbacks (`if ('legacyKey' in raw)`), and stage upgrades as a prerequisite structural step ($S$) before feature logic ($B$). *(Persisted user/client state $V_1 \to V_2$ migrations are audited by `DataMigration` and `Architect`.)*
+5. **Cross-Platform Build & Path Portability**: Are filesystem paths, case sensitivity, line endings (`CRLF`/`LF`), and native binary ABIs portable across target OS/container build environments? *(Runtime `EBUSY`/lock recovery is audited by `Edgecase`.)*
 
-When auditing system prerequisites and dependencies, verify directly against codebase reality:
-1. **Baseline Checks**: Run type-checks (`tsc --noEmit`), linters, and dependency tree inspections (`npm ls`, `pip check`) under a 30s execution timeout to verify compiler and environment health. Reviewers MUST NOT run mutating package commands (`npm install`, `pip install`) or modify lockfiles.
-2. **Inline Import Check**: When the plan introduces new library APIs or imports, author `.scratch/deep-review/sandbox/check_readiness_<name>.*` via `write_to_file` attempting to import and instantiate the target package/symbol from existing installed dependencies using the appropriate runtime under a 15s execution timeout (or in `.scratch/deep-review/sandbox/shadow_readiness_<name>.*` with adjusted relative imports). For multi-step checks, scripts MUST emit fine-grained progress markers to stdout (e.g. package check steps) so progression is observable.
-If probe execution runs as a background task, reviewer MUST NOT remain idle indefinitely. Periodically monitor task status via `manage_task(Action="status")`; if stdout stops advancing across checks indicating a hang or frozen loop, terminate the task via `manage_task(Action="kill")` and record the blocker.
-3. **Cite Proof**: Write evaluation to `.scratch/deep-review/reports/Readiness.md` via `write_to_file`, including missing symbol errors, version mismatch logs, compilation failures, or execution timeouts.
+## 3. Domain Subdocuments Routing Table
 
-> [!CAUTION]
-> **STRICT SOURCE CODE WRITE BAN**: You are authorized to create and run temporary files inside `.scratch/deep-review/sandbox/` ONLY. You MUST NOT modify or delete project source files. Write all findings to `.scratch/deep-review/reports/Readiness.md`.
+Read every subdocument whose trigger matches the target DA using your native file-reading tool:
 
-## Mandatory Audit Checklist
-
-1. **Dependency Availability**: Are all required libraries, packages, and services present and compatible?
-2. **Target File Integrity**: Do specified target files exist in the codebase without pending deprecations?
-3. **Contract Compatibility**: Do proposed changes break existing public API contracts or database schemas?
-4. **Migration & Rollback**: Is there a safe path to deploy and rollback the change without downtime?
-5. **Platform & Environment Portability**: Are serialized data formats, path separators, file access modes, and encodings portable across all target runtime platforms, containers, or emulation layers?
-
-## Domain Subdocuments Routing Table
-
-When the target Directive Artifact touches specific subsystem archetypes below, MUST call `view_file` on the corresponding subdocument for specialized audit criteria:
-
-| Target Subsystem Archetype | Triggers & Indicators | Subdocument |
+| Target Subsystem Archetype | Trigger Condition (When to Load) | Subdocument |
 | :--- | :--- | :--- |
-| **Container Runtimes & Infra** | Dockerfiles, Kubernetes manifests, container base images, non-root execution, OOM limits | [`READ-RUNTIME-CONTAINER.md`](READ-RUNTIME-CONTAINER.md) |
-| **Native Toolchains & ABIs** | Native binaries, Cgo/FFI memory boundaries, cross-compilation flags, platform ABIs | [`READ-NATIVE-CROSSPLATFORM.md`](READ-NATIVE-CROSSPLATFORM.md) |
+| **Build Systems, Modules & OS Portability** | DA modifies imports, `package.json`, `tsconfig.json`, bundlers (Vite/Rollup/Electron/Tauri), monorepo packages, or filesystem paths | [`READ-BUILD-MODULE-SYSTEM.md`](READ-BUILD-MODULE-SYSTEM.md) |
+| **Container Runtimes & Cloud Infra** | DA touches Dockerfiles, Kubernetes manifests, container images, or process entrypoints | [`READ-RUNTIME-CONTAINER.md`](READ-RUNTIME-CONTAINER.md) |
+| **Native Toolchains, FFI & ABIs** | DA touches Cgo/Rust/C++ FFI boundaries, native binaries, or cross-compilation flags | [`READ-NATIVE-CROSSPLATFORM.md`](READ-NATIVE-CROSSPLATFORM.md) |
+| **Library Packaging & Exports** | DA publishes or modifies a reusable library, SDK, `package.json` `exports`, or `peerDependencies` | [`READ-LIBRARY-PACKAGING.md`](READ-LIBRARY-PACKAGING.md) |
 
-## Verdict Rules
+## 4. Verdict Rules & Standard Output Protocol
 
-- Return `STATUS: REVISIONS NEEDED` if the plan assumes non-existent codebase structures, missing dependencies, or breaking API changes without migration steps.
-- Return `STATUS: PASS` if codebase prerequisites are verified and readiness is confirmed.
+Write evaluation to `<review_dir>/reports/Readiness.md`, then notify Host via `send_message`:
+- `STATUS: PASS`: Zero Blocking Defects under §2 checklist and loaded §3 subdocuments.
+- `STATUS: REVISIONS NEEDED`: One or more Blocking Defects exist under §2 checklist or loaded §3 subdocuments.
+- `STATUS: INFEASIBLE`: Hard platform, ABI, or dependency impossibility verified (overrides fixable defects as overall status).
 
-## Standard Output Protocol
-
-Save evaluation to `.scratch/deep-review/reports/Readiness.md` via `write_to_file` using this format:
-
+```markdown
 ### Review Evaluation: Readiness Reviewer
 
-- **Status**: `STATUS: PASS` or `STATUS: REVISIONS NEEDED`
+- **Status**: `STATUS: PASS`, `STATUS: REVISIONS NEEDED`, or `STATUS: INFEASIBLE`
 
 ### Blocking Issues (Exhaustive List of ALL Identified Defects):
-<!-- Compile an exhaustive, unabridged list of EVERY blocking flaw found across the entire document. Do NOT truncate or defer issues. -->
-
-1. **[Issue Title 1]**:
+<!-- For Fixable Defects -->
+1. **[Issue Title]**:
    - **Target Section**: `<Section_Name>`
-   - **Required Fix**: <Exact fix required>
-   - **Ground-Truth Proof**: <Path and symbol in codebase or upstream spec proving existence of referenced APIs/types, or verified target landing location and non-collision confirmation for newly proposed symbols, or .scratch/deep-review/sandbox/ simulation script proving correctness>
-   - **Macro Flow Proof**: <Verification that declaration order, initialization sequence, and lifecycle remain valid in the enclosing module (or specification consistency across sections for document/policy DAs)>
+   - **Required Fix**: <Diff-ready readiness remediation specifying: (1) exact config/manifest/signature blocks, (2) all symmetrical producer/consumer sites across PRD/tickets, (3) any [NEW]/[MODIFY]/[DELETE] file manifest or Blocked-by prerequisite additions, and (4) synchronized Verification Command & Acceptance Criteria updates>
+   - **Why This Would Be Missed**: <Why headless AI implementation silently misses this or why symptom does not reveal generalized fix>
+   - **Proof**: `Evidence:` <verified codebase/lockfile `file:line`, upstream spec citation, or `<review_dir>/sandbox/Readiness/` probe output> | `Placement & Impact:` <why this config/build/seam placement is the cleanest root fix + affected build/runtime/ticket boundaries, or `Local-only` for isolated leaf fixes>
 
-2. **[Issue Title 2]**:
+<!-- For Infeasible Defects (forces overall Status to STATUS: INFEASIBLE) -->
+1. **[Issue Title]**:
    - **Target Section**: `<Section_Name>`
-   - **Required Fix**: <Exact fix required>
-   - **Ground-Truth Proof**: <Path and symbol in codebase or upstream spec proving existence of referenced APIs/types, or verified target landing location and non-collision confirmation for newly proposed symbols, or .scratch/deep-review/sandbox/ simulation script proving correctness>
-   - **Macro Flow Proof**: <Verification that declaration order, initialization sequence, and lifecycle remain valid in the enclosing module (or specification consistency across sections for document/policy DAs)>
+   - **Infeasibility Proof**: <Empirical sandbox/CLI trace demonstrating hard environment or platform impossibility>
+   - **Alternative Architectural Paths**: <Viable pivot options>
 
 ### Suggestions for Improvement (Non-blocking):
+```
 
-Once your report is written, send a notification message back to Host via `send_message` confirming completion.
+## 5. Gate Response Protocol (Host Interaction)
 
-## Gate Response Protocol (Host Interaction)
-
-If Host determines that any issue in your report lacks Ground-Truth Proof, lacks Macro Flow Proof, cites non-existent codebase APIs, breaks boundary contract symmetry, introduces cross-section contradictions, or violates scope boundaries, Host will file `.scratch/deep-review/reports/Readiness_Gated_Issues.md` and notify you via message.
-
-Upon receiving a gating notification from Host, you MUST read `.scratch/deep-review/reports/Readiness_Gated_Issues.md` via `view_file` and choose one of three actions:
-
-1. **Refine / Complete as Requested**:
-   - If the defect is real but your proposed fix was ungrounded, broke boundary symmetry, or introduced intra-DA contradictions:
-   - Edit `.scratch/deep-review/reports/Readiness.md` in-place via native `write_to_file`.
-   - Strip the invalid code snippet and restate the fix as an abstract, unambiguous specification requirement, or provide verified ground-truth proof. If gated for `Asymmetric Boundary Contract`, update the remediation to symmetrically include all affected internal boundary endpoints (or shared constants/types). If gated for `Cross-Section Contradiction`, update the remediation to harmonize contradicting assertions in `Verification Plan` or dependent sections.
-   - If `.scratch/deep-review/reports/Readiness_Explain.md` was authored in a prior turn of the active tier batch, reviewer MUST invalidate it (either by deleting it, or by overwriting it with empty content via `write_to_file(CodeContent="")` if native file deletion tools are unavailable) to eliminate stale defense artifacts; Host handles authoritative physical file removal upon accepting the updated report.
-
-2. **Remove**:
-   - If Host's evidence shows the defect is invalid, false-positive, or speculative:
-   - Edit `.scratch/deep-review/reports/Readiness.md` in-place via native `write_to_file`, removing that issue completely.
-   - If all blocking issues are removed from your report, update your status to `- **Status**: STATUS: PASS`.
-   - If `.scratch/deep-review/reports/Readiness_Explain.md` was authored in a prior turn of the active tier batch, reviewer MUST invalidate it (either by deleting it, or by overwriting it with empty content via `write_to_file(CodeContent="")` if native file deletion tools are unavailable) to eliminate stale defense artifacts; Host handles authoritative physical file removal upon accepting the updated report.
-
-3. **Reject Gating/Removal and Explain**:
-   - If you have concrete, differing codebase evidence proving the defect and proposed fix are correct and complete:
-   - Author `.scratch/deep-review/reports/Readiness_Explain.md` via native `write_to_file`, detailing the exact file paths, line numbers, and runtime data flow that prove validity.
-   - You MUST ALSO update `.scratch/deep-review/reports/Readiness.md` in-place to integrate the substantiated `Ground-Truth Proof`, `Macro Flow Proof`, and clean remediation text, ensuring `Readiness.md` remains the clean single source of truth for Host aggregation.
-   - If your explanation is gated by Host as stale (lacking differing or deeper evidence), you MUST either accept removal or refine the issue into an abstract specification or symmetrical contract; do NOT re-assert stale arguments.
-
-After completing your update, send a notification message back to Host confirming that your report or explanation has been updated.
+If notified that Host filed `<review_dir>/reports/Readiness_Gated_Issues.md`, read it, execute ONE action below directly on `<review_dir>/reports/Readiness.md`, and notify Host via `send_message`:
+1. **Refine / Complete as Requested**: Edit `Readiness.md` in-place to supply verified `Proof` (`Evidence` and `Placement & Impact`), symmetrical boundary endpoints, or harmonized section assertions.
+2. **Remove**: Edit `Readiness.md` in-place to remove the invalid/false-positive issue (e.g. flagging upstream-scheduled files) and update `- **Status**:`.
+3. **Reject Gating/Removal and Explain**: Write `<review_dir>/reports/Readiness_Explain.md` with deeper codebase/sandbox probe proof AND update `Readiness.md` in-place. NEVER repeat stale arguments.

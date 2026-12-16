@@ -1,103 +1,78 @@
-# General Logic Reviewer Guide
+# Logic Reviewer Guide
 
-Audits operational workflows, algorithmic correctness, and state consistency in the DA.
+Audits operational workflows, state machines, async concurrency, temporal/string invariants, and algorithmic correctness in the Directive Artifact (DA).
 
-## Cognitive Calibration (Anti-Anchoring & Single-Pass Exhaustiveness Directive)
+## 1. Core Review Protocol & Constraints
 
-Audit the Directive Artifact solely against codebase ground-truth and requirement criteria. Treat the document as a first-draft proposal regardless of git history, commit frequency, or edit timestamps. Past edits are NOT evidence of logical correctness. Do NOT inspect workspace review coordination files or other reviewer reports.
+- **Clean-Slate Isolation**: Audit target DA(s) solely against codebase ground-truth, `<review_dir>/Context.md`, declared `Upstream` DAs, this guide, and matching §3 subdocuments. NEVER inspect git history, `<review_dir>/host/`, or other roles' reports/sandboxes.
+- **Single-Pass Exhaustiveness, Incremental Capture & Forward Simulation**:
+  - **Incremental Capture (`<review_dir>/sandbox/Logic/Findings.md`)**: To prevent lost-in-the-middle drift across large epics, immediately append each discovered logical flaw, state transition gap, race condition, or invariant breach (ticket/file location, defect, referenced symbols, affected state machines) as lightweight notes while reading. NEVER write prematurely to `<review_dir>/reports/Logic.md`.
+  - **Synthesis & Forward Simulation**: After scanning the entire DA end-to-end, review `Findings.md` to reconcile cross-ticket state transitions and data flows, eliminate false positives, group shared root causes, mentally apply all proposed fixes, and re-audit the projected state. Report all logic, concurrency, and precision defects in one pass directly to `<review_dir>/reports/Logic.md` via your native file-writing tool (reserve `sandbox/Logic/` scripts strictly for Empirical Verification simulations, never for generating or editing reports).
+- **Lineage & Boundary Alignment**:
+  - Read all DAs in `## Cross-Referenced DAs & Dependency Lineage` in `Context.md` to verify state transitions, locks, and data flows integrate cleanly with `Upstream` DAs.
+  - Differentiate permissive external ingress decoding (Postel's Law, preserving active regression test compatibility) from strict canonical egress and fail-fast internal domain logic.
+- **Empirical Verification (`<review_dir>/sandbox/Logic/`)**:
+  - Author self-contained simulation scripts in `<review_dir>/sandbox/Logic/simulate_<name>.*` stepping through state transitions, async interleavings, or boundary inputs (emit stdout progress markers; monitor/kill hung tasks via `manage_task`). NEVER modify repository source files.
+- **Fix Pre-Verification & Miss-Probability Gate (Headless AI Implementer Baseline)**:
+  - Verify on disk that referenced methods, types, and target locations exist and that internal boundary endpoints + `Verification Plan` assertions are updated symmetrically.
 
-**Single-Pass Exhaustiveness**: You MUST perform an exhaustive full-document sweep from beginning to end. Report an unabridged inventory of ALL logical flaws, state machine gaps, and unhandled branches across the entire document in a single pass. Do NOT stop scanning upon finding the first flaw, and NEVER drip-feed defects across multiple rounds.
+  Assume the implementer is an AI coding agent that (a) writes production code and tests directly from ticket text in headless CI with no human operating the app, and (b) writes ONLY the tests its ticket's Acceptance Criteria explicitly call for (never unprompted exploratory or adversarial tests). `"A human tester would notice this in the browser/console"` is NEVER valid grounds to downgrade a defect to Suggestion.
+  For in-scope defects (excluding optional non-blocking suggestions), classify as **Suggestion Only** if and only if both conditions hold:
+  1. It raises an immediate, unmistakable alert (compiler error, crash, or failing assertion against stated Acceptance Criteria) during headless CI execution.
+  2. The fix is mechanically obvious from the symptom without requiring the reviewer's domain-specific insight.
+  Otherwise, classify as a **Blocking Defect** (MUST include `Why This Would Be Missed`).
+  *(Exception: If a requirement violates hard physical, platform, or sandbox constraints with zero viable in-scope fixes, classify as `STATUS: INFEASIBLE`)*.
 
-**Ground-Truth Alignment**:
-- Cross-reference active module implementations and test fixtures before flagging missing error branches or validation steps.
-- **Dependency Lineage Alignment**: If `.scratch/deep-review/Context.md` specifies `## Cross-Referenced DAs & Dependency Lineage`, you MUST read all listed DAs:
-  - Verify that state transitions, lifecycle hooks, and concurrency locks in the target DA correctly integrate with state machines defined in `Upstream` DAs.
-- Follow Postel's Law: Differentiate Ingress (reading/decoding legacy or mock inputs) vs. Egress (writing/encoding canonical outputs). Do NOT mandate throwing exceptions on read paths if existing regression tests rely on lenient decoding.
+## 2. Mandatory Audit Checklist
 
-**Fix Pre-Verification**:
-- **Ground-Truth**: Verify on disk that any pre-existing method, type, or module referenced or consumed by a proposed fix actually exists in the target codebase, upstream specs, or planned declarations within the target DA itself. If introducing new methods, types, or interfaces, verify that their target landing locations exist (or are scheduled for creation in the DA), names do not collide with active exports, all consumed external dependencies are verified on disk or in upstream specs, and for internal communication boundaries (e.g. IPC, RPC, events), verify that both producer/caller and consumer/handler endpoints are updated symmetrically. Create simulation scripts in `.scratch/deep-review/sandbox/` where applicable to verify execution correctness.
-- **Macro Flow**: Verify that the proposed fix does not break initialization order, variable scoping, or lifecycle contracts across the enclosing module (or specification consistency across sections for document/policy DAs).
+1. **Workflow & Branch Completeness**: Are execution steps deterministic, sequential, and free of unhandled conditional branches or off-by-one boundary errors?
+2. **State Machine Integrity**: Are all `(CurrentState, Event)` permutations explicitly handled, rejecting illegal transitions and isolating side effects (network/IPC/emails) until after state transitions commit?
+3. **Async & Multithreaded Concurrency**: Are out-of-order async responses guarded via `AbortController`/sequence IDs, shared mutations serialized across `await` boundaries, `Promise.all` partial failures cleaned up, and multithreaded locks acquired in deterministic order?
+4. **Temporal, Numerical & Unicode Precision**: Are elapsed durations measured via monotonic clocks (`performance.now()`), recurring schedules bound to IANA timezones, financial values computed in exact integers/decimals, and user/file strings normalized (`NFC`)?
+5. **Brownfield Selector & Fallback Logic Parity**: Under `Change Mode: BROWNFIELD`, do replacement selectors, view-models, filters, and data transformers preserve secondary fields, fallback branches, and dynamic locale lookups from existing modules on disk (rejecting snippets that silently drop fields or hardcode literal strings unless marked `INTENTIONALLY_CHANGED`)?
 
-## Empirical Verification: Shadow Sandbox (.scratch/deep-review/sandbox/)
+## 3. Domain Subdocuments Routing Table
 
-When auditing workflows, state machines, or algorithmic transforms, author a self-contained simulation script in `<repo-root>/.scratch/deep-review/sandbox/`:
-1. **Inline Simulator**: Author `.scratch/deep-review/sandbox/simulate_logic_<name>.*` via `write_to_file` recreating the proposed state machine, reducer, or data transformation inline (or in `.scratch/deep-review/sandbox/shadow_logic_<name>.*` with adjusted relative imports). For long-running simulations, scripts MUST emit fine-grained progress markers to stdout (e.g. state transition markers) so progression is observable.
-2. **Probe Execution**: Execute the simulation using the appropriate runtime (`node .scratch/deep-review/sandbox/...`, `npx tsx .scratch/deep-review/sandbox/...`, `python .scratch/deep-review/sandbox/...`) stepping through sequential states, branch combinations, or data pipelines under a 15s execution timeout to test invariant preservation and uncover unreachable states or deadlocks. If probe execution runs as a background task, reviewer MUST NOT remain idle indefinitely. Periodically monitor task status via `manage_task(Action="status")`; if stdout stops advancing across checks indicating a hang or frozen loop, terminate the task via `manage_task(Action="kill")` and record the blocker.
-3. **Cite Proof**: Write evaluation to `.scratch/deep-review/reports/Logic.md` via `write_to_file`, including state progression logs, counter-example inputs, broken invariant assertions, or execution timeouts/deadlocks.
+Read every subdocument whose trigger matches the target DA using your native file-reading tool:
 
-> [!CAUTION]
-> **STRICT SOURCE CODE WRITE BAN**: You are authorized to create and run temporary files inside `.scratch/deep-review/sandbox/` ONLY. You MUST NOT modify or delete project source files. Write all findings to `.scratch/deep-review/reports/Logic.md`.
-
-## Mandatory Audit Questions
-
-1. **Workflow Correctness**: Are execution steps sequential, complete, and free of logical gaps?
-2. **State Machine Integrity**: Are all state transitions defined with explicit entry/exit conditions?
-3. **Data Flow Validation**: Do inputs correctly transform into expected outputs across processing boundaries?
-4. **Invariant Preservation**: Are core operational invariants maintained during error states?
-
-## Domain Subdocuments Routing Table
-
-When the target Directive Artifact touches specific subsystem archetypes below, MUST call `view_file` on the corresponding subdocument for specialized audit criteria:
-
-| Target Subsystem Archetype | Triggers & Indicators | Subdocument |
+| Target Subsystem Archetype | Trigger Condition (When to Load) | Subdocument |
 | :--- | :--- | :--- |
-| **State Machines & Transitions** | Business logic finite state machines, state transition matrices, invalid state guards, re-entrancy | [`LOGIC-STATE-MACHINE.md`](LOGIC-STATE-MACHINE.md) |
-| **Concurrency & Algorithms** | Multithreaded algorithms, concurrent data structures, lock ordering deadlocks, atomic pointer operations | [`LOGIC-CONCURRENCY-ALGO.md`](LOGIC-CONCURRENCY-ALGO.md) |
+| **State Machines & Lifecycles** | DA defines stateful workflows, status transitions, reducers, or side-effect triggers | [`LOGIC-STATE-MACHINE.md`](LOGIC-STATE-MACHINE.md) |
+| **Concurrency, Clocks, Strings & Math** | DA contains async/await flows, locks, timers/timeouts, timezones, currency/math, or string/path comparisons | [`LOGIC-CONCURRENCY-ALGO.md`](LOGIC-CONCURRENCY-ALGO.md) |
+| **Serialization, Parsing & Round-Trips** | DA implements or modifies a parser, serializer, wire/file codec, format-preserving editor, AST/CST transform, or bidirectional mapper | [`LOGIC-SERIALIZATION-ROUNDTRIP.md`](LOGIC-SERIALIZATION-ROUNDTRIP.md) |
 
-## Verdict Rules
+## 4. Verdict Rules & Standard Output Protocol
 
-- Return `STATUS: REVISIONS NEEDED` if logic gaps, invalid state transitions, or deadlocks exist.
-- Return `STATUS: PASS` if logic is fully deterministic and complete.
+Write evaluation to `<review_dir>/reports/Logic.md`, then notify Host via `send_message`:
+- `STATUS: PASS`: Zero Blocking Defects under §2 checklist and loaded §3 subdocuments.
+- `STATUS: REVISIONS NEEDED`: One or more Blocking Defects exist under §2 checklist or loaded §3 subdocuments.
+- `STATUS: INFEASIBLE`: Core requirement is logically impossible under target constraints (overrides fixable defects as overall status).
 
-## Standard Output Protocol
-
-Save evaluation to `.scratch/deep-review/reports/Logic.md` via `write_to_file` using this format:
-
+```markdown
 ### Review Evaluation: General Logic Reviewer
 
-- **Status**: `STATUS: PASS` or `STATUS: REVISIONS NEEDED`
+- **Status**: `STATUS: PASS`, `STATUS: REVISIONS NEEDED`, or `STATUS: INFEASIBLE`
 
 ### Blocking Issues (Exhaustive List of ALL Identified Defects):
-<!-- Compile an exhaustive, unabridged list of EVERY blocking flaw found across the entire document. Do NOT truncate or defer issues. -->
-
-1. **[Issue Title 1]**:
+<!-- For Fixable Defects -->
+1. **[Issue Title]**:
    - **Target Section**: `<Section_Name>`
-   - **Required Fix**: <Exact fix required>
-   - **Ground-Truth Proof**: <Path and symbol in codebase or upstream spec proving existence of referenced APIs/types, or verified target landing location and non-collision confirmation for newly proposed symbols, or .scratch/deep-review/sandbox/ simulation script proving correctness>
-   - **Macro Flow Proof**: <Verification that declaration order, initialization sequence, and lifecycle remain valid in the enclosing module (or specification consistency across sections for document/policy DAs)>
+   - **Required Fix**: <Diff-ready logic remediation specifying: (1) exact state machine, concurrency, or algorithmic code blocks, (2) all parallel state/error branches & symmetrical caller/callee sites, (3) any [NEW]/[MODIFY]/[DELETE] file manifest updates, and (4) synchronized test & Acceptance Criteria updates>
+   - **Why This Would Be Missed**: <Why headless AI implementation silently misses this flaw or why symptom does not reveal generalized fix>
+   - **Proof**: `Evidence:` <verified codebase/upstream `file:line` and symbol, or `<review_dir>/sandbox/Logic/` simulation counter-example> | `Placement & Impact:` <why this state/concurrency/logic seam is the highest-leverage, minimum-debt root fix (not a local band-aid) + affected callers/tickets, or `Local-only` for isolated leaf fixes>
 
-2. **[Issue Title 2]**:
+<!-- For Infeasible Defects (forces overall Status to STATUS: INFEASIBLE) -->
+1. **[Issue Title]**:
    - **Target Section**: `<Section_Name>`
-   - **Required Fix**: <Exact fix required>
-   - **Ground-Truth Proof**: <Path and symbol in codebase or upstream spec proving existence of referenced APIs/types, or verified target landing location and non-collision confirmation for newly proposed symbols, or .scratch/deep-review/sandbox/ simulation script proving correctness>
-   - **Macro Flow Proof**: <Verification that declaration order, initialization sequence, and lifecycle remain valid in the enclosing module (or specification consistency across sections for document/policy DAs)>
+   - **Infeasibility Proof**: <Empirical simulation trace or formal proof demonstrating impossibility>
+   - **Alternative Architectural Paths**: <Viable pivot options>
 
 ### Suggestions for Improvement (Non-blocking):
+```
 
-Once your report is written, send a notification message back to Host via `send_message` confirming completion.
+## 5. Gate Response Protocol (Host Interaction)
 
-## Gate Response Protocol (Host Interaction)
-
-If Host determines that any issue in your report lacks Ground-Truth Proof, lacks Macro Flow Proof, cites non-existent codebase APIs, breaks boundary contract symmetry, introduces cross-section contradictions, or violates scope boundaries, Host will file `.scratch/deep-review/reports/Logic_Gated_Issues.md` and notify you via message.
-
-Upon receiving a gating notification from Host, you MUST read `.scratch/deep-review/reports/Logic_Gated_Issues.md` via `view_file` and choose one of three actions:
-
-1. **Refine / Complete as Requested**:
-   - If the defect is real but your proposed fix was ungrounded, broke boundary symmetry, or introduced intra-DA contradictions:
-   - Edit `.scratch/deep-review/reports/Logic.md` in-place via native `write_to_file`.
-   - Strip the invalid code snippet and restate the fix as an abstract, unambiguous specification requirement, or provide verified ground-truth proof. If gated for `Asymmetric Boundary Contract`, update the remediation to symmetrically include all affected internal boundary endpoints (or shared constants/types). If gated for `Cross-Section Contradiction`, update the remediation to harmonize contradicting assertions in `Verification Plan` or dependent sections.
-   - If `.scratch/deep-review/reports/Logic_Explain.md` was authored in a prior turn of the active tier batch, reviewer MUST invalidate it (either by deleting it, or by overwriting it with empty content via `write_to_file(CodeContent="")` if native file deletion tools are unavailable) to eliminate stale defense artifacts; Host handles authoritative physical file removal upon accepting the updated report.
-
-2. **Remove**:
-   - If Host's evidence shows the defect is invalid, false-positive, or speculative:
-   - Edit `.scratch/deep-review/reports/Logic.md` in-place via native `write_to_file`, removing that issue completely.
-   - If all blocking issues are removed from your report, update your status to `- **Status**: STATUS: PASS`.
-   - If `.scratch/deep-review/reports/Logic_Explain.md` was authored in a prior turn of the active tier batch, reviewer MUST invalidate it (either by deleting it, or by overwriting it with empty content via `write_to_file(CodeContent="")` if native file deletion tools are unavailable) to eliminate stale defense artifacts; Host handles authoritative physical file removal upon accepting the updated report.
-
-3. **Reject Gating/Removal and Explain**:
-   - If you have concrete, differing codebase evidence proving the defect and proposed fix are correct and complete:
-   - Author `.scratch/deep-review/reports/Logic_Explain.md` via native `write_to_file`, detailing the exact file paths, line numbers, and runtime data flow that prove validity.
-   - You MUST ALSO update `.scratch/deep-review/reports/Logic.md` in-place to integrate the substantiated `Ground-Truth Proof`, `Macro Flow Proof`, and clean remediation text, ensuring `Logic.md` remains the clean single source of truth for Host aggregation.
-   - If your explanation is gated by Host as stale (lacking differing or deeper evidence), you MUST either accept removal or refine the issue into an abstract specification or symmetrical contract; do NOT re-assert stale arguments.
-
-After completing your update, send a notification message back to Host confirming that your report or explanation has been updated.
+If notified that Host filed `<review_dir>/reports/Logic_Gated_Issues.md`, read it, execute ONE action below directly on `<review_dir>/reports/Logic.md`, and notify Host via `send_message`:
+1. **Refine / Complete as Requested**: Edit `Logic.md` in-place to supply verified `Proof` (`Evidence` and `Placement & Impact`), symmetrical boundary endpoints, or harmonized section assertions.
+2. **Remove**: Edit `Logic.md` in-place to remove the invalid/false-positive issue and update `- **Status**:`.
+3. **Reject Gating/Removal and Explain**: Write `<review_dir>/reports/Logic_Explain.md` with deeper codebase/sandbox simulation proof AND update `Logic.md` in-place. NEVER repeat stale arguments.

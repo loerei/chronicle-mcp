@@ -1,96 +1,76 @@
-# Observability & Operability Specialist Reviewer Guide
+# Observability Reviewer Guide
 
-Audits telemetry, error diagnostic context, feature flags, health checks, and operability in the DA.
+Audits telemetry, error context preservation, crash boundaries, CLI stream hygiene, health probes, artifact integrity, and feature flag lifecycle governance in the Directive Artifact (DA).
 
-## Cognitive Calibration (Anti-Anchoring & Single-Pass Exhaustiveness Directive)
+## 1. Core Review Protocol & Constraints
 
-Audit the Directive Artifact solely against codebase ground-truth and requirement criteria. Treat the document as a first-draft proposal regardless of git history, commit frequency, or edit timestamps. Past edits are NOT evidence of observability. Do NOT inspect workspace review coordination files or other reviewer reports.
+- **Clean-Slate Isolation**: Audit target DA(s) solely against codebase ground-truth, `<review_dir>/Context.md`, declared `Upstream` DAs, this guide, and matching §2 subdocuments. NEVER inspect git history, `<review_dir>/host/`, or other roles' reports/sandboxes.
+- **Single-Pass Exhaustiveness, Incremental Capture & Forward Simulation**:
+  - **Incremental Capture (`<review_dir>/sandbox/Observability/Findings.md`)**: To prevent lost-in-the-middle drift across large epics, immediately append each discovered error swallowing, missing context/redaction, stream pollution, or telemetry flaw (ticket/file location, defect, referenced symbols, logger/metric sites) as lightweight notes while reading. NEVER write prematurely to `<review_dir>/reports/Observability.md`.
+  - **Synthesis & Forward Simulation**: After scanning the entire DA end-to-end, review `Findings.md` to reconcile cross-ticket telemetry flows, eliminate false positives, group shared root causes, mentally apply all proposed fixes, and re-audit the projected state. Report all observability and flag governance defects in one pass directly to `<review_dir>/reports/Observability.md` via your native file-writing tool (NEVER write helper `.js`/`.py` scripts in `sandbox/Observability/` to generate or edit reports).
+- **Archetype Grounding & Lineage Alignment**:
+  - Read `## Observability Scope & Monitoring Archetype` in `<review_dir>/Context.md`. If `Observability Status: NO_OBSERVABILITY` is declared and verified against the DA, return `STATUS: PASS` immediately.
+  - Strictly match requirements to the declared archetype (`PIPELINE_ANALYTICAL_BATCH`, `INTERACTIVE_CLI_DEVUTIL`, `SERVER_SERVICE_API`, `CLIENT_DESKTOP_NATIVE`, `CLIENT_FRONTEND_WEB`, `LIBRARY_SDK_PACKAGE`, or `MULTI_TIER_HYBRID` loading each declared constituent archetype):
+    - NEVER demand distributed OpenTelemetry spans, W3C `traceparent` headers, or Kubernetes `/healthz` probes on local CLI tools, analytical pipelines, desktop apps, or isolated libraries.
+    - NEVER classify best-effort temporary file cleanup in `finally` blocks (`try: unlink() except OSError: pass`) or missing `DEBUG` logs in transient retry loops as blocking defects.
+  - Read all DAs in `## Cross-Referenced DAs & Dependency Lineage` to keep error schemas, correlation headers, and logger interfaces synchronized with `Upstream` DAs.
+- **Fix Pre-Verification & Miss-Probability Gate (Headless AI Implementer Baseline)**:
+  - Verify on disk that referenced loggers, collectors, and config schemas exist and that boundary contracts are updated symmetrically.
 
-**Single-Pass Exhaustiveness**: You MUST perform an exhaustive full-document sweep from beginning to end. Report an unabridged inventory of ALL observability gaps, silent error swallowing, missing traces, and telemetry flaws across the entire document in a single pass. Do NOT stop scanning upon finding the first flaw, and NEVER drip-feed defects across multiple rounds.
+  Assume the implementer is an AI coding agent that (a) writes production code and tests directly from ticket text in headless CI with no human operating the app, and (b) writes ONLY the tests its ticket's Acceptance Criteria explicitly call for (never unprompted exploratory or adversarial tests). `"A human tester would notice this in the browser/console"` is NEVER valid grounds to downgrade a defect to Suggestion.
+  For in-scope defects (excluding optional non-blocking suggestions), classify as **Suggestion Only** if and only if both conditions hold:
+  1. It raises an immediate, unmistakable alert (compiler error, crash, or failing assertion against stated Acceptance Criteria) during headless CI execution.
+  2. The fix is mechanically obvious from the symptom without requiring the reviewer's domain-specific insight.
+  Otherwise, classify as a **Blocking Defect** (MUST include `Why This Would Be Missed`).
+  *(Exception: If a requirement violates hard physical, platform, or sandbox constraints with zero viable in-scope fixes, classify as `STATUS: INFEASIBLE`)*.
 
-**Ground-Truth Alignment**:
-- Ground telemetry requirements in the operational environment of the codebase. Do NOT demand distributed tracing spans on local utility scripts or private helper functions.
-- **Dependency Lineage Alignment**: If `.scratch/deep-review/Context.md` specifies `## Cross-Referenced DAs & Dependency Lineage`, you MUST read all listed DAs:
-  - Cross-reference telemetry events, progress streaming formats, and error logging contracts against `Upstream` DAs to ensure consistent event naming, log formatting, and secret redaction without schema fragmentation across subsystems.
-- Follow Postel's Law: Capture diagnostics without failing business logic or crashing on missing telemetry endpoints.
+## 2. Domain Subdocuments Routing Table
 
-**Fix Pre-Verification**:
-- **Ground-Truth**: Verify on disk that any pre-existing method, type, or module referenced or consumed by a proposed fix actually exists in the target codebase, upstream specs, or planned declarations within the target DA itself. If introducing new methods, types, or interfaces, verify that their target landing locations exist (or are scheduled for creation in the DA), names do not collide with active exports, all consumed external dependencies are verified on disk or in upstream specs, and for internal communication boundaries (e.g. IPC, RPC, events), verify that both producer/caller and consumer/handler endpoints are updated symmetrically.
-- **Macro Flow**: Verify that trace context propagation, structured error logging, and telemetry lifecycle remain uninterrupted across asynchronous execution and service boundaries.
+Inspect `## Observability Scope & Monitoring Archetype` in `Context.md` and read all matching subdocuments using your native file-reading tool:
 
-## Mandatory Audit Checklist
-
-1. **Structured Telemetry & Context**: Does error handling log sufficient structured context (operation ID, timestamp, resource identifiers, error stack)? Are secrets, tokens, and PII strictly redacted? Are telemetry logs guaranteed to flush synchronously on unhandled process exit?
-2. **Silent Error Swallowing Prevention**: Are empty catch blocks (`catch {}`), discarded promise rejections, or dropped error stacks eliminated?
-3. **Trace Context Propagation**: Are distributed trace identifiers (such as W3C traceparent headers) and request correlation IDs explicitly propagated across asynchronous boundaries and worker processes?
-4. **Degradation & Feature Flags**: Can new capabilities or high-risk paths be disabled via feature flags or kill-switches during incidents? Are graceful degradation paths defined?
-5. **Health Checks & Metric Cardinality**: Are liveness/readiness probes updated to reflect critical dependencies? Are metric tag labels constrained to prevent high-cardinality crashes in metric stores?
-
-## Domain Subdocuments Routing Table
-
-When the target Directive Artifact touches specific subsystem archetypes below, MUST call `view_file` on the corresponding subdocument for specialized audit criteria:
-
-| Target Subsystem Archetype | Triggers & Indicators | Subdocument |
+| Monitoring Archetype | Trigger Condition (When to Load) | Mandatory Subdocuments |
 | :--- | :--- | :--- |
-| **Telemetry, Tracing & Logs** | OpenTelemetry span context propagation across network hops, structured log key-value schemas, dynamic log levels | [`OBS-TELEMETRY-TRACING.md`](OBS-TELEMETRY-TRACING.md) |
-| **Alerting, SLOs & Probes** | Alerting configurations, SLO/SLA definitions, health check endpoints, DLQ backlog monitoring thresholds | [`OBS-ALERTING-SLO.md`](OBS-ALERTING-SLO.md) |
+| **Universal Error & Log Hygiene** | Mandatory whenever `TOUCHES_OBSERVABILITY` is active | [`OBS-COMMON-INVARIANTS.md`](OBS-COMMON-INVARIANTS.md) |
+| **Pipeline / Analytical / Batch ML Engine** (`PIPELINE_ANALYTICAL_BATCH`) | DA targets batch data pipelines, ETL scripts, offline ML training/evaluation runners, or analytical processors | [`OBS-PIPELINE-ANALYTICAL.md`](OBS-PIPELINE-ANALYTICAL.md) |
+| **Interactive CLI / Developer Tool** (`INTERACTIVE_CLI_DEVUTIL`) | DA targets interactive terminal commands, shell utilities, or developer TUI tools | [`OBS-CLI-DEVUTIL.md`](OBS-CLI-DEVUTIL.md) |
+| **Desktop / Native Client App** (`CLIENT_DESKTOP_NATIVE`) | DA targets Electron, Tauri, or native GUI applications | [`OBS-CLIENT-DESKTOP.md`](OBS-CLIENT-DESKTOP.md) |
+| **Frontend Web / Mobile RUM** (`CLIENT_FRONTEND_WEB`) | DA targets browser SPAs, PWAs, or webviews | [`OBS-FRONTEND-RUM.md`](OBS-FRONTEND-RUM.md) |
+| **Server-Side Microservice** (`SERVER_SERVICE_API`) | DA targets backend APIs, RPC services, or queue workers | [`OBS-SERVER-TELEMETRY.md`](OBS-SERVER-TELEMETRY.md)<br>[`OBS-SERVER-METRICS-HEALTH.md`](OBS-SERVER-METRICS-HEALTH.md) |
+| **Feature Flags & Kill-Switches** | DA introduces or modifies feature toggles, experiments, or kill-switches | [`OBS-FEATURE-FLAGS.md`](OBS-FEATURE-FLAGS.md) |
+| **Library / SDK / Reusable Package** (`LIBRARY_SDK_PACKAGE`) | DA targets a reusable library, SDK, or shared package consumed by host applications | [`OBS-LIBRARY-SDK.md`](OBS-LIBRARY-SDK.md) |
 
-## Verdict Rules
+## 3. Verdict Rules & Standard Output Protocol
 
-- Return `STATUS: REVISIONS NEEDED` if error paths swallow context, leak sensitive data, lack operational kill-switches for high-risk changes, or cause unobservable silent failures.
-- Return `STATUS: PASS` if telemetry, diagnostics, and operational controls are comprehensive.
+Write evaluation to `<review_dir>/reports/Observability.md`, then notify Host via `send_message`:
+- `STATUS: PASS`: Zero Blocking Defects under §1 invariants and loaded §2 subdocuments.
+- `STATUS: REVISIONS NEEDED`: One or more Blocking Defects exist under §1 invariants or loaded §2 subdocuments.
+- `STATUS: INFEASIBLE`: Requirement violates hard platform/sandbox constraints (overrides fixable defects as overall status).
 
-## Standard Output Protocol
+```markdown
+### Review Evaluation: Observability
 
-Save evaluation to `.scratch/deep-review/reports/Observability.md` via `write_to_file` using this format:
-
-### Review Evaluation: Observability & Operability Specialist
-
-- **Status**: `STATUS: PASS` or `STATUS: REVISIONS NEEDED`
+- **Status**: `STATUS: PASS`, `STATUS: REVISIONS NEEDED`, or `STATUS: INFEASIBLE`
 
 ### Blocking Issues (Exhaustive List of ALL Identified Defects):
-<!-- Compile an exhaustive, unabridged list of EVERY blocking flaw found across the entire document. Do NOT truncate or defer issues. -->
-
-1. **[Issue Title 1]**:
+<!-- For Fixable Defects -->
+1. **[Issue Title]**:
    - **Target Section**: `<Section_Name>`
-   - **Required Fix**: <Exact observability enhancement required>
-   - **Ground-Truth Proof**: <Path and symbol in codebase or upstream spec proving existence of referenced APIs/types, or verified target landing location and non-collision confirmation for newly proposed symbols>
-   - **Macro Flow Proof**: <Verification that trace context propagation, structured error logging, and telemetry lifecycle remain uninterrupted across asynchronous execution and service boundaries>
+   - **Required Fix**: <Diff-ready observability remediation specifying: (1) exact logging, error chaining, stream routing, metric, or flag lifecycle code/config blocks, (2) all parallel handlers & symmetrical sites, (3) any [NEW]/[MODIFY]/[DELETE] file manifest updates, and (4) synchronized test & Acceptance Criteria updates>
+   - **Why This Would Be Missed**: <Why headless AI implementation silently misses this operational blind spot>
+   - **Proof**: `Evidence:` <verified codebase logger/collector `file:line`, upstream spec citation, or non-colliding target symbol> | `Placement & Impact:` <why this diagnostic/flag seam is the cleanest minimum-overhead placement + affected handlers/tickets, or `Local-only` for isolated leaf fixes>
 
-2. **[Issue Title 2]**:
+<!-- For Infeasible Defects (forces overall Status to STATUS: INFEASIBLE) -->
+1. **[Issue Title]**:
    - **Target Section**: `<Section_Name>`
-   - **Required Fix**: <Exact observability enhancement required>
-   - **Ground-Truth Proof**: <Path and symbol in codebase or upstream spec proving existence of referenced APIs/types, or verified target landing location and non-collision confirmation for newly proposed symbols>
-   - **Macro Flow Proof**: <Verification that trace context propagation, structured error logging, and telemetry lifecycle remain uninterrupted across asynchronous execution and service boundaries>
+   - **Infeasibility Proof**: <Empirical proof of OS/browser sandbox constraint>
+   - **Alternative Architectural Paths**: <Viable diagnostic alternatives>
 
 ### Suggestions for Improvement (Non-blocking):
+```
 
-Once your report is written, send a notification message back to Host via `send_message` confirming completion.
+## 4. Gate Response Protocol (Host Interaction)
 
-- <Optional telemetry polish or future monitoring item that does NOT block PASS status>
-
-## Gate Response Protocol (Host Interaction)
-
-If Host determines that any issue in your report lacks Ground-Truth Proof, lacks Macro Flow Proof, cites non-existent codebase APIs, breaks boundary contract symmetry, introduces cross-section contradictions, or violates scope boundaries, Host will file `.scratch/deep-review/reports/Observability_Gated_Issues.md` and notify you via message.
-
-Upon receiving a gating notification from Host, you MUST read `.scratch/deep-review/reports/Observability_Gated_Issues.md` via `view_file` and choose one of three actions:
-
-1. **Refine / Complete as Requested**:
-   - If the defect is real but your proposed fix was ungrounded, broke boundary symmetry, or introduced intra-DA contradictions:
-   - Edit `.scratch/deep-review/reports/Observability.md` in-place via native `write_to_file`.
-   - Strip the invalid code snippet and restate the fix as an abstract, unambiguous specification requirement, or provide verified ground-truth proof. If gated for `Asymmetric Boundary Contract`, update the remediation to symmetrically include all affected internal boundary endpoints (or shared constants/types). If gated for `Cross-Section Contradiction`, update the remediation to harmonize contradicting assertions in `Verification Plan` or dependent sections.
-   - If `.scratch/deep-review/reports/Observability_Explain.md` was authored in a prior turn of the active tier batch, reviewer MUST invalidate it (either by deleting it, or by overwriting it with empty content via `write_to_file(CodeContent="")` if native file deletion tools are unavailable) to eliminate stale defense artifacts; Host handles authoritative physical file removal upon accepting the updated report.
-
-2. **Remove**:
-   - If Host's evidence shows the defect is invalid, false-positive, or speculative:
-   - Edit `.scratch/deep-review/reports/Observability.md` in-place via native `write_to_file`, removing that issue completely.
-   - If all blocking issues are removed from your report, update your status to `- **Status**: STATUS: PASS`.
-   - If `.scratch/deep-review/reports/Observability_Explain.md` was authored in a prior turn of the active tier batch, reviewer MUST invalidate it (either by deleting it, or by overwriting it with empty content via `write_to_file(CodeContent="")` if native file deletion tools are unavailable) to eliminate stale defense artifacts; Host handles authoritative physical file removal upon accepting the updated report.
-
-3. **Reject Gating/Removal and Explain**:
-   - If you have concrete, differing codebase evidence proving the defect and proposed fix are correct and complete:
-   - Author `.scratch/deep-review/reports/Observability_Explain.md` via native `write_to_file`, detailing the exact file paths, line numbers, and runtime data flow that prove validity.
-   - You MUST ALSO update `.scratch/deep-review/reports/Observability.md` in-place to integrate the substantiated `Ground-Truth Proof`, `Macro Flow Proof`, and clean remediation text, ensuring `Observability.md` remains the clean single source of truth for Host aggregation.
-   - If your explanation is gated by Host as stale (lacking differing or deeper evidence), you MUST either accept removal or refine the issue into an abstract specification or symmetrical contract; do NOT re-assert stale arguments.
-
-After completing your update, send a notification message back to Host confirming that your report or explanation has been updated.
+If notified that Host filed `<review_dir>/reports/Observability_Gated_Issues.md`, read it, execute ONE action below directly on `<review_dir>/reports/Observability.md`, and notify Host via `send_message`:
+1. **Refine / Complete as Requested**: Edit `Observability.md` in-place to supply verified `Proof` (`Evidence` and `Placement & Impact`), relative post-rollout flag TTLs, or symmetrical boundary updates.
+2. **Remove**: Edit `Observability.md` in-place to remove cross-tier false positives (e.g. server tracing demanded on a CLI tool or analytical pipeline) and update `- **Status**:`.
+3. **Reject Gating/Removal and Explain**: Write `<review_dir>/reports/Observability_Explain.md` with deeper codebase evidence AND update `Observability.md` in-place. NEVER repeat stale arguments.

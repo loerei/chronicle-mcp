@@ -1,112 +1,89 @@
-# UX/UI Reviewer Guide
+# UXUI Reviewer Guide
 
-Audits interface components, user flows, visual clarity, and interaction friction in the DA.
+Audits target-audience interaction flows, physical focus retention, layout stability (CLS), front-end DX, and regime/form-factor-matched ergonomics in the Directive Artifact (DA).
 
-## Cognitive Calibration (Anti-Anchoring & Single-Pass Exhaustiveness Directive)
+## 1. Core Review Protocol & Constraints
 
-Audit the Directive Artifact solely against codebase ground-truth and requirement criteria. Treat the document as a first-draft proposal regardless of git history, commit frequency, or edit timestamps. Past edits are NOT evidence of interface clarity. Do NOT inspect workspace review coordination files or other reviewer reports.
+- **Clean-Slate Isolation**: Audit target DA(s) solely against codebase ground-truth, `<review_dir>/Context.md`, this guide, and ONLY the matching subdocuments loaded from §3. NEVER inspect git history, `<review_dir>/host/`, or other roles' reports/sandboxes.
+- **Single-Pass Exhaustiveness, Incremental Capture & Forward Simulation**:
+  - **Incremental Capture (`<review_dir>/sandbox/UXUI/Findings.md`)**: To prevent lost-in-the-middle drift across large epics, immediately append each discovered defect (ticket/file location, defect, referenced symbols, affected views) as lightweight notes while reading. NEVER write prematurely to `<review_dir>/reports/UXUI.md`.
+  - **Synthesis & Forward Simulation**: After scanning the entire DA end-to-end, review `Findings.md` to reconcile cross-ticket UX flows and component hierarchies, eliminate false positives, group shared root causes, mentally apply all proposed fixes, and re-audit the projected state. Report all defects in one pass directly to `<review_dir>/reports/UXUI.md` via your native file-writing tool (NEVER write helper `.js`/`.py` scripts in `sandbox/UXUI/` to generate or edit reports).
+- **Grounded Code Remediations & Atomic Acceptance Criteria**:
+  - Deliver every `Required Fix` with **concrete, grounded code** — JSX/TSX/HTML markup, TypeScript event/focus/state handlers (`event.target.closest(...)`, synchronous unmount focus handoff, optimistic rollback, staleness watchdogs), and structural/tokenized CSS (`isolation: isolate`, `min-width: 0`, `text-overflow: ellipsis`, `@media (prefers-reduced-motion: no-preference)`, `aspect-ratio`, `scrollbar-gutter: stable`, and verified theme/elevation tokens preserving existing stacking order on existing products) — paired with single-responsibility **Acceptance Criteria (Given/When/Then)**.
+  - **Tokens, Selectors, Surface Context & Tag/Glyph Parity**: Because `UXUI` operates without a live visual viewport, NEVER fabricate design token names or CSS class names absent from existing stylesheets (`Evidence` citing `file:line`) unless you supply the paired CSS rule and verify stylesheet cascade/import order. NEVER hardcode raw hex/pixel literals where codebase tokens exist or guess arbitrary pixel coordinates/magic offsets (`margin-top: -13px`, `width: calc(100% - 247px)`). On fixed dark/media surfaces, allow surface-scoped high-contrast tokens rather than forcing root light-theme tokens. Any semantic tag or glyph swap (`div`/`span` to `<button>`, text glyph to `<svg>`) MUST verify UA resets (`color`, `background`, `border`, `padding`), explicit SVG `width`/`height`/`viewBox`, and `fill`/`stroke` (`currentColor`) inheritance against existing CSS.
+- **Miss-Probability Gate (Headless AI Implementer Baseline)**:
+  Assume the implementer is an AI coding agent that (a) writes production code and tests directly from ticket text in headless CI with no human operating the app, and (b) writes ONLY the tests its ticket's Acceptance Criteria explicitly call for (never unprompted exploratory or adversarial tests). `"A human tester would notice this in the browser/console"` is NEVER valid grounds to downgrade a defect to Suggestion.
+  For in-scope defects (excluding non-blocking Suggestions such as out-of-precedence style modernizations and non-misleading micro-copy), classify as **Suggestion Only** if and only if both conditions hold:
+  1. It raises an immediate, unmistakable alert (compiler error, crash, or failing assertion against stated Acceptance Criteria) during headless CI execution.
+  2. The fix is mechanically obvious from the symptom without requiring the reviewer's domain-specific insight.
+  Otherwise, classify as a **Blocking Defect** (MUST include `Why This Would Be Missed`).
+  *(Exception: If a requirement violates hard physical, platform, or sandbox constraints with zero viable in-scope fixes, classify as `STATUS: INFEASIBLE`)*.
 
-**Single-Pass Exhaustiveness**: You MUST perform an exhaustive full-document sweep from beginning to end. Report an unabridged inventory of ALL UI friction, missing states, layout issues, and accessibility flaws across the entire document in a single pass. Do NOT stop scanning upon finding the first flaw, and NEVER drip-feed defects across multiple rounds.
+## 2. Mandatory Audit Checklist (Universal GUI & Front-End DX Invariants)
 
-**Ground-Truth Alignment**:
-- Ground interface critiques in active UI design systems and user workflow patterns. Do NOT demand design overhauls that break established user muscle memory or existing component contracts.
-- **Dependency Lineage Alignment**: If `.scratch/deep-review/Context.md` specifies `## Cross-Referenced DAs & Dependency Lineage`, you MUST read all listed DAs:
-  - Cross-reference UI component mount points, navigation hierarchies, modal flows, and design tokens against `Upstream` DAs to guarantee harmonious UI integration without designing detached or clashing interaction patterns.
-- **Context-Aware Postel's Law**: Reviewers MUST evaluate: *"Does this input field require high tolerance with user input?"* For search inputs, query filters, and freeform human text, mandate high tolerance (normalizing whitespace, case-insensitivity, fuzzy matching, dirty paste cleanup). For technical fields, identifiers, usernames, hexadecimal codes, or exact file paths, mandate strict literal preservation and explicit syntax validation; strictly BAN auto-casing, silent mutations, or fuzzy alterations that corrupt precision technical data.
+1. **Product-First Precedence & Convergence-Only Fixes**: Under `Change Mode: BROWNFIELD` (refactors, upgrades, and new windows/views inside an existing product), enforce strict precedence:
 
-**Fix Pre-Verification (Universal GUI Ground-Truth Invariants)**:
-- **Design Tokens & Surface-Scoped Context**: You MUST verify on disk and cite the exact token or variable definition from the design system/theme catalog (`theme.css`, `colors.xml`, asset catalog). Strictly BAN hallucinating or inventing token names (e.g. `--danger-color`, `--text-primary`) without verifying their declaration on disk. For containers with fixed invariant backgrounds (e.g. dark modal panels `#121212` or fixed media overlays), surface-scoped theme tokens or contextual high-contrast colors are permitted; do NOT force binding to root Light Theme variables that invert and cause invisible zero-contrast text on dark surfaces.
-- **View Lifecycle & State Anchor (Focus Preservation)**: When demanding focus or state restoration across async boundaries (e.g. after data fetch, save, or reload), you MUST verify that the target element is not detached, destroyed, or re-rendered during the pipeline (e.g. via `innerHTML = ''`, list recreation). If re-rendered, you MUST prescribe anchoring focus to a stable parent container or re-querying post-render, NOT calling `.focus()` on a detached node. For in-flight async actions, mandate `aria-disabled="true"` with interaction blocking (CSS `pointer-events: none` or in-flight state flags) rather than native HTML `disabled` on active focused controls, preventing Chromium from synchronously evicting focus to `document.body`.
-- **Layering & Z-Order (Stacking Context)**: When prescribing overlays, toasts, modals, tooltips, or popovers, you MUST verify their stacking context, window level, and `z-index` relative to all active containers and backdrops to prevent occlusion behind parent overlays.
-- **Universal 3-Tier Precedence Hierarchy**: When auditing interface patterns, loading states, layout transitions, and error handling, apply the 3-tier precedence:
-  1. Priority 1 (Highest): Explicit user directive in `.scratch/deep-review/Context.md`.
-  2. Priority 2: Established codebase conventions and existing patterns (reviewer MUST inspect codebase first).
-  3. Priority 3 (Default): System default standards codified in these guides (e.g. smooth animated accordion transitions for empty dynamic slots, top progress lines/inline spinners over heavy skeleton blocks to avoid local load flashing, and ephemeral Toast-based Undo rather than in-place layout-stalling slots).
-- **Visual Layout Stability & Empty Container Hierarchy (CLS)**: You MUST NOT prescribe abrupt non-animated display toggles (`display: none` <-> `display: flex/block`) on dynamic in-flow containers. When resolving empty containers (e.g. empty toolbars, action slots without items) against ARIA landmarks, apply the 3-tier precedence:
-  1. Priority 1 (Highest): Explicit user directive in `.scratch/deep-review/Context.md`.
-  2. Priority 2: Established codebase conventions and existing patterns (reviewer MUST inspect codebase first).
-  3. Priority 3 (Default): Smooth animated accordion transitions (e.g. CSS grid `grid-template-rows: 0fr -> 1fr`, `opacity`, and easing curves) rather than static persistent slots or sudden non-animated collapse, strictly preserving error recovery controls in `catch` blocks.
-- **Optimistic UI Scope Boundary**: Optimistic UI updates MUST be strictly bounded to non-destructive, idempotently reversible actions (e.g. toggles, likes, bookmarks, local view filtering). You MUST NOT demand optimistic UI for destructive operations (e.g. file deletions, binary overwrites, schema migrations, or unrecoverable database writes) where rollback cannot guarantee transactional consistency.
-- **Progress Revealing & Staleness Timeout**: When prescribing timeouts on long-running operations, you MUST NOT mandate arbitrary wall-clock timers that kill in-progress jobs. You MUST specify staleness-based inactivity detection (zero delta over an inactivity window) coupled with quantitative progress feedback and user cancellation agency.
-- **Mandatory Abstract Behavioral Specification (Strict Code Ban)**: Because UXUI is an analytical role without a browser runtime sandbox to verify CSS cascade, specificity, or DOM side effects, you **MUST NOT** prescribe concrete CSS or DOM code snippets in your reports. You MUST state all remediations as Abstract Behavioral Specifications describing expected visual and interaction behavior alongside explicit Acceptance Criteria, enabling the authoring agent to implement verified code cleanly.
-- **Macro Flow**: Verify that proposed UI changes preserve layout consistency, interaction responsiveness, and state progression across the enclosing view.
+   | Priority | Source | Rule |
+   | :--- | :--- | :--- |
+   | **1** | **User / PRD Directive** | Explicit requirements and `INTENTIONALLY_CHANGED` deltas in `Context.md` / DA. |
+   | **2** | **Existing Product Patterns & `initial intended UXUI`** | Authoritative on existing apps (visible controls, empty-state visibility, icon styles, CSS selectors, z-index stacking order). Implementation layers (DOM to VDOM, file moves, state stores) may change per plan; bug/tech-debt fixes on preserved elements are valid ONLY when converging closer to `initial intended UXUI`, never drifting from it. |
+   | **3** | **Guide Defaults** | Apply ONLY on true `GREENFIELD` products or where neither (1) nor (2) establishes a pattern (emoji-to-SVG swaps, `CLS = 0` disabled placeholders, icon-button text labels, `--zIndex-*` rewrites, accordion transitions for empty dynamic slots, slim top progress lines / inline spinners on `<200ms` loads, one-click soft-delete with ephemeral Toast Undo). Report unrequested style modernizations as non-blocking Suggestions only. |
 
-## Mandatory Audit Checklist
+2. **Vector SVG Icons vs. Raw Emojis** *(governed by Priority 1–3 above)*: Reject raw emoji characters (`📁`, `⚙️`, `🗑️`, `⭐`); require vector SVGs bound to `currentColor` with explicit dimensions (`aria-hidden="true"` when paired with text). Allow icon-only buttons ONLY for canonical actions (close, trash delete, settings gear, copy, search) with both `aria-label` and a keyboard/touch-accessible tooltip (`popover="hint"` or accessible tooltip primitive — NEVER `title` alone); require visible text labels on non-canonical domain actions.
+3. **Pragmatic Unmount & Async Focus Retention (No Drop to `document.body`)**:
+   - *(a) Modals & Overlays*: Prefer native `<dialog>` with `showModal()` for **new blocking modal dialogs** (and `popover` for light-dismiss non-modal overlays) over hand-rolled `<div role="dialog">` traps; for non-modal drawers, custom/existing primitives, or unmounted triggers, return focus deterministically to the invoking trigger (or designated surviving fallback) on close.
+   - *(b) Dynamic List Deletion*: Synchronously transfer focus from a deleted active item to the adjacent surviving item (`index + 1` or `index - 1`) or empty-state fallback container via a lightweight ref lookup.
+   - *(c) Focused Async Buttons*: Guard in-flight clicks via state + `aria-disabled="true"` rather than native HTML `disabled` when preserving active focus matters. Ban post-render `setTimeout` DOM query (`document.querySelector`) focus hacks.
+4. **Browser-Safe Event Coordination (Ban on `stopPropagation()`)**: Ban `event.stopPropagation()` and `event.stopImmediatePropagation()`. Coordinate nested controls inside clickable rows/cards via: (a) **Parent Target Filtering** (parent ignores events from `button, a, input, select, textarea, [role="button"], [data-interactive]` — mandatory when children include native checkboxes, radio inputs, links, or submit buttons), OR (b) **Preventable Event Contracts** (`event.preventDefault()` + parent `event.defaultPrevented` check) strictly on custom non-native `type="button"` actions.
+5. **Front-End DX & DOM Hygiene**: Require immutable domain entity keys (`key={entity.id}`, banning `key={index}`), avoid redundant mirror state or fragile ref-map boilerplate when native `<button>`/`Tab` suffices, require `ref` forwarding on shared UI primitives, and enforce deterministic cleanup of UI timers, observers, and listeners on unmount. *(Component slot/composition architecture is audited by `Architect`.)*
+6. **Stacking, Error Recovery & Optimistic Boundaries**: Require tokenized elevation (`--zIndex-*`) or `isolation: isolate` over new arbitrary magic-number z-indices while preserving verified existing stacking order on existing products. Preserve error recovery controls in `catch` states, and restrict optimistic UI strictly to non-destructive reversible actions.
+7. **Quantitative Progress & Cancel Affordance ($>2\text{s}$)**: Require quantitative progress display (`processed / total`, percentage) + visible Cancel control for user-facing operations $>2\text{s}$. *(Underlying inactivity/staleness watchdog policy is audited by `Performance`.)*
+8. **Context-Aware Input Handling & Micro-Copy**: Require whitespace/case tolerance on human search queries, but strict literal preservation on technical identifiers/paths/hex codes. Default micro-copy/wording critiques to non-blocking Suggestions unless factually misleading or inducing destructive data loss.
 
-1. **Interface Friction & Reversible Actions**: Are there unnecessary confirmation dialogs, redundant inputs, or extra clicks? *Undo vs Confirmation Rule: For non-destructive / reversible item removals, prioritize one-click deletion paired with an ephemeral Toast-based Undo action (preserving immediate list/sidebar layout collapse without leaving pending in-place placeholder slots). For irreversible destructive operations where data cannot be recovered, explicit confirmation popovers remain mandatory.*
-2. **Clarity & Micro-Copy**: Are labels, error messages, and state indicators clear and unambiguous? *Micro-Copy Rule: Phrasing, terminology, and wording suggestions MUST default to `### Suggestions for Improvement (Non-blocking)`. Do NOT report micro-copy as a blocking defect unless the phrasing is factually misleading or induces dangerous actions/destructive data loss.*
-3. **Redundancy Elimination**: Are there visual elements or layouts that add zero value to the user?
-4. **Feedback Consistency & Progress Revealing**:
-   - Are loading, success, error, and empty states explicitly specified?
-   - For operations taking $>2\text{s}$, is quantitative progress (`processed / total`, percentage, item steps) and a user cancellation/abort action provided instead of an opaque, indefinite spinner?
-   - Are timeouts designed around progress staleness (inactivity over a threshold window) rather than arbitrary total elapsed wall-clock duration that penalizes active, healthy progression?
-5. **High-Volume Interaction Responsiveness**: Are complex interactions (e.g. drag-and-drop, multi-selection, tree expansion) responsive without frame drops or input lag when manipulating dense or deeply nested data collections?
+## 3. Domain Subdocuments Routing Table (Strict Context Isolation)
 
-## Domain Subdocuments Routing Table
+Read `## UX/UI & Accessibility Regime` in `<review_dir>/Context.md` (`UX/UI Regime` and `Form Factor`) and inspect the target DA for text-input triggers. To prevent cross-regime context contamination, use your native file-reading tool to load **ONLY** the **1 matching Interaction subdocument**, the **1 matching Layout/Form-Factor subdocument**, and (conditionally) the **IME subdocument** only when its trigger matches — **NEVER read non-matching subdocuments**:
 
-When the target Directive Artifact touches specific subsystem archetypes below, MUST call `view_file` on the corresponding subdocument for specialized audit criteria:
-
-| Target Subsystem Archetype | Triggers & Indicators | Subdocument |
+| Axis / Scope | Trigger Condition (When to Load) | Subdocument to Load |
 | :--- | :--- | :--- |
-| **Interactive Flows & A11y** | User interface forms, input validation states, screen reader accessibility attributes (WCAG), visual hierarchy clarity | [`UX-INTERACTION-FLOW.md`](UX-INTERACTION-FLOW.md) |
-| **Layout Shifts & Latency Feedback** | Cumulative layout shift (CLS) prevention, immediate touch feedback (<100ms), optimistic UI rollbacks, skeleton states | [`UX-RESPONSIVE-PERFORMANCE.md`](UX-RESPONSIVE-PERFORMANCE.md) |
+| **1. Interaction & DX Regime** *(Pick 1)* | `UX/UI Regime: PRAGMATIC_PRODUCT_UX` *(Default)* | [`UX-PRAGMATIC-INTERACTION-DX.md`](UX-PRAGMATIC-INTERACTION-DX.md) |
+| **1. Interaction & DX Regime** *(Pick 1)* | `UX/UI Regime: STRICT_ACCESSIBILITY_COMPLIANCE` (`!A11Y` / `!WCAG`) | [`UX-STRICT-ACCESSIBILITY-WCAG.md`](UX-STRICT-ACCESSIBILITY-WCAG.md) |
+| **2. Layout & Form Factor** *(Pick 1)* | `Form Factor: DESKTOP_ONLY` *(Default for Desktop/Electron/Tauri)* | [`UX-DESKTOP-LAYOUT-PERFORMANCE.md`](UX-DESKTOP-LAYOUT-PERFORMANCE.md) |
+| **2. Layout & Form Factor** *(Pick 1)* | `Form Factor: CROSS_DEVICE_RESPONSIVE` (`!MOBILE` / `!RESPONSIVE`) | [`UX-MOBILE-RESPONSIVE-PERFORMANCE.md`](UX-MOBILE-RESPONSIVE-PERFORMANCE.md) |
+| **3. Text Input & IME** *(Conditional)* | DA adds or modifies text `<input>`, `<textarea>`, search/filter inputs, multi-slot/OTP inputs, `[contenteditable]` editors, or keyboard shortcuts on text inputs | [`UX-INPUT-IME-SAFETY.md`](UX-INPUT-IME-SAFETY.md) |
 
-## Verdict Rules
+## 4. Verdict Rules & Standard Output Protocol
 
-- Return `STATUS: REVISIONS NEEDED` if UI/UX specifications contain redundant elements, confusing interaction flows, or missing state indicators. Do NOT return `STATUS: REVISIONS NEEDED` solely for stylistic micro-copy or phrasing preferences unless phrasing induces destructive data loss or factually contradicts system operations.
-- Return `STATUS: PASS` if interface design is clean, minimal, and fully specified.
+Write evaluation to `<review_dir>/reports/UXUI.md`, then notify Host via `send_message`:
+- `STATUS: PASS`: Zero Blocking Defects under §2 checklist and all loaded §3 subdocuments.
+- `STATUS: REVISIONS NEEDED`: One or more Blocking Defects exist under §2 checklist or loaded §3 subdocuments.
+- `STATUS: INFEASIBLE`: UI requirement violates hard platform/browser constraints (overrides fixable defects as overall status).
 
-## Standard Output Protocol
+```markdown
+### Review Evaluation: UXUI
 
-Save evaluation to `.scratch/deep-review/reports/UXUI.md` via `write_to_file` using this format:
-
-### Review Evaluation: UX/UI Reviewer
-
-- **Status**: `STATUS: PASS` or `STATUS: REVISIONS NEEDED`
+- **Status**: `STATUS: PASS`, `STATUS: REVISIONS NEEDED`, or `STATUS: INFEASIBLE`
 
 ### Blocking Issues (Exhaustive List of ALL Identified Defects):
-<!-- Compile an exhaustive, unabridged list of EVERY blocking flaw found across the entire document. Do NOT truncate or defer issues. -->
-
-1. **[Issue Title 1]**:
+<!-- For Fixable Defects -->
+1. **[Issue Title]**:
    - **Target Section**: `<Section_Name>`
-   - **Required Fix**: <Abstract Behavioral Specification describing expected visual/interaction behavior and acceptance criteria. Strictly BAN concrete CSS or DOM code snippets>
-   - **Ground-Truth Proof**: <Exact file path and line number proving: (1) token declaration in theme/design system or surface-scoped context, (2) attached view lifecycle and non-evicting in-flight focus anchor, or (3) z-index stacking hierarchy for overlays>
-   - **Macro Flow Proof**: <Verification that proposed UI changes preserve layout consistency, interaction responsiveness, and state progression across the enclosing view without introducing CLS or removing error recovery controls>
+   - **Required Fix**: <Diff-ready UI remediation specifying: (1) grounded JSX/TSX/event-handler/tokenized-CSS code blocks aligned strictly with the loaded subdocuments (zero invented tokens/CSS classes, verified tag/glyph swap CSS parity, and zero magic-pixel offsets), (2) all parallel UI state branches & symmetrical parent/child component props, (3) any [NEW]/[MODIFY]/[DELETE] stylesheet/component file manifest updates in What to Build / Proposed Changes, and (4) synchronized test descriptions & atomic Given/When/Then Acceptance Criteria>
+   - **Why This Would Be Missed**: <Why a headless AI implementer without eyes or manual browser testing silently misses this UX/focus/DX defect>
+   - **Proof**: `Evidence:` <exact `file:line` verifying theme/elevation tokens, CSS selectors, or component lifecycle on disk> | `Placement & Impact:` <why this component/CSS placement is the cleanest root fix (respecting Product-First Precedence, focus continuity, and error recovery) + affected sibling views/tickets, or `Local-only` for isolated leaf fixes>
 
-2. **[Issue Title 2]**:
+<!-- For Infeasible Defects (forces overall Status to STATUS: INFEASIBLE) -->
+1. **[Issue Title]**:
    - **Target Section**: `<Section_Name>`
-   - **Required Fix**: <Abstract Behavioral Specification describing expected visual/interaction behavior and acceptance criteria. Strictly BAN concrete CSS or DOM code snippets>
-   - **Ground-Truth Proof**: <Exact file path and line number proving: (1) token declaration in theme/design system or surface-scoped context, (2) attached view lifecycle and non-evicting in-flight focus anchor, or (3) z-index stacking hierarchy for overlays>
-   - **Macro Flow Proof**: <Verification that proposed UI changes preserve layout consistency, interaction responsiveness, and state progression across the enclosing view without introducing CLS or removing error recovery controls>
+   - **Infeasibility Proof**: <Empirical proof of browser/OS platform constraint>
+   - **Alternative Architectural Paths**: <Viable interaction alternatives>
 
 ### Suggestions for Improvement (Non-blocking):
+```
 
-Once your report is written, send a notification message back to Host via `send_message` confirming completion.
+## 5. Gate Response Protocol (Host Interaction)
 
-- <Optional UX polish, stylistic localization, or micro-copy phrasing suggestions that do NOT block PASS status>
-
-## Gate Response Protocol (Host Interaction)
-
-If Host determines that any issue in your report lacks Ground-Truth Proof, lacks Macro Flow Proof, cites non-existent codebase APIs, breaks boundary contract symmetry, introduces cross-section contradictions, or violates scope boundaries, Host will file `.scratch/deep-review/reports/UXUI_Gated_Issues.md` and notify you via message.
-
-Upon receiving a gating notification from Host, you MUST read `.scratch/deep-review/reports/UXUI_Gated_Issues.md` via `view_file` and choose one of three actions:
-
-1. **Refine / Complete as Requested**:
-   - If the defect is real but your proposed fix was ungrounded, broke boundary symmetry, or introduced intra-DA contradictions:
-   - Edit `.scratch/deep-review/reports/UXUI.md` in-place via native `write_to_file`.
-   - Strip the invalid code snippet and restate the fix as an abstract, unambiguous specification requirement, or provide verified ground-truth proof. If gated for `Asymmetric Boundary Contract`, update the remediation to symmetrically include all affected internal boundary endpoints (or shared constants/types). If gated for `Cross-Section Contradiction`, update the remediation to harmonize contradicting assertions in `Verification Plan` or dependent sections.
-   - If `.scratch/deep-review/reports/UXUI_Explain.md` was authored in a prior turn of the active tier batch, reviewer MUST invalidate it (either by deleting it, or by overwriting it with empty content via `write_to_file(CodeContent="")` if native file deletion tools are unavailable) to eliminate stale defense artifacts; Host handles authoritative physical file removal upon accepting the updated report.
-
-2. **Remove**:
-   - If Host's evidence shows the defect is invalid, false-positive, or speculative:
-   - Edit `.scratch/deep-review/reports/UXUI.md` in-place via native `write_to_file`, removing that issue completely.
-   - If all blocking issues are removed from your report, update your status to `- **Status**: STATUS: PASS`.
-   - If `.scratch/deep-review/reports/UXUI_Explain.md` was authored in a prior turn of the active tier batch, reviewer MUST invalidate it (either by deleting it, or by overwriting it with empty content via `write_to_file(CodeContent="")` if native file deletion tools are unavailable) to eliminate stale defense artifacts; Host handles authoritative physical file removal upon accepting the updated report.
-
-3. **Reject Gating/Removal and Explain**:
-   - If you have concrete, differing codebase evidence proving the defect and proposed fix are correct and complete:
-   - Author `.scratch/deep-review/reports/UXUI_Explain.md` via native `write_to_file`, detailing the exact file paths, line numbers, and runtime data flow that prove validity.
-   - You MUST ALSO update `.scratch/deep-review/reports/UXUI.md` in-place to integrate the substantiated `Ground-Truth Proof`, `Macro Flow Proof`, and clean remediation text, ensuring `UXUI.md` remains the clean single source of truth for Host aggregation.
-   - If your explanation is gated by Host as stale (lacking differing or deeper evidence), you MUST either accept removal or refine the issue into an abstract specification or symmetrical contract; do NOT re-assert stale arguments.
-
-After completing your update, send a notification message back to Host confirming that your report or explanation has been updated.
+If notified that Host filed `<review_dir>/reports/UXUI_Gated_Issues.md`, read it, execute ONE action below directly on `<review_dir>/reports/UXUI.md`, and notify Host via `send_message`:
+1. **Refine / Complete as Requested**: Edit `UXUI.md` in-place to replace unverified magic-pixel geometry, invented tokens, or unmatched CSS selectors with grounded codebase contracts, verify tag/glyph-swap CSS parity, supply component proofs on disk, decompose compound criteria, or replace unsafe `preventDefault()` demands on native controls with parent target filtering.
+2. **Remove**: Edit `UXUI.md` in-place to remove the invalid/false-positive issue (e.g. out-of-regime/form-factor demands, unrequested drift from `initial intended UXUI`, or optimistic UI on destructive writes) and update `- **Status**:`.
+3. **Reject Gating/Removal and Explain**: Write `<review_dir>/reports/UXUI_Explain.md` with deeper codebase evidence AND update `UXUI.md` in-place. NEVER repeat stale arguments.

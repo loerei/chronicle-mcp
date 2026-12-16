@@ -5,72 +5,55 @@ description: Use when asked to review, edit, or deslop AI-facing text (prompts, 
 
 # Write for AI
 
-Text written for AI must directly drive decisions, constraints, or routing. It should never market, reassure, speculate, or over-explain.
-
-## The Two Deslop Vectors
-
-### Vector 1: De-fluffing (Jargon Elimination)
-Strip pompous phrasing, marketing fluff, and pseudo-technical vocabulary. Replace with direct, plain English.
-- **Cut marketing adjectives & adverbs:** `robust`, `seamless`, `powerful`, `smart`, `intelligent`, `best-in-class`, `safely`.
-- **Cut pseudo-technical buzzwords:** `orchestrate`, `leverage`, `facilitate`, `paradigm`, `synergy`.
-- **Cut self-important titles:** Replace grandiose section headers with simple nouns (*"Workflow"*).
-- **Use simple, active verbs:** Prefer `get`, `set`, `run`, `check`, `edit`, `delete` over Latinate verbs.
-
-### Vector 2: De-overexplaining (Redundancy Elimination)
-Strip information the AI already knows, cannot act upon, or that duplicates existing definitions. Target the 6 universal forms of redundancy:
-- **Schema & Location Duplication:** Repeating types, default values, enums, or layout rules already defined in parameter schemas or global configs.
-- **Tautology / Circular Naming:** Explaining what the identifier, tool name, or section title already makes obvious (e.g., `# Tool delete_user` -> `"This tool deletes a user"`).
-- **Conversational Chaff & Hedging:** Polite filler, introductory padding, and weak modals (`"Please note that you should try to..."`). Replace with direct imperatives (`MUST`, `NEVER`).
-- **Motivational & Historical Justification:** Explaining why a feature was built, its architectural history, or how much time/tokens it saves.
-- **Synonym Stacking:** Chaining redundant synonyms and qualifiers (`"strict, absolute, mandatory, and non-negotiable boundary"`).
-- **Reference Over-Specification:** Explaining, summarizing, or itemizing the sub-topics, case studies, or internal contents of a referenced document inside the link sentence (e.g., write `see [REFERENCE.md](REFERENCE.md)` instead of `see [REFERENCE.md](REFERENCE.md) (Topic A, Topic B, Topic C)`).
+For human-facing documentation (READMEs, API docs, release notes), use the `deslop` skill instead. For reference tables, case studies, and the Noise Checklist, see [REFERENCE.md](REFERENCE.md).
 
 ## Core Rules
 
-1. **One sentence = one decision signal.** Every sentence must help the AI choose a tool, set a parameter, or enforce a constraint. If removing a sentence changes nothing in AI execution, cut it.
-2. **Use plain English, no fluff.** Say things simply. Avoid pompous, pseudo-technical, or corporate jargon.
-3. **Preserve domain terms.** Keep exact code symbols, API names, and domain terms intact. Do not substitute synonyms for established domain concepts.
-4. **State failure modes and recovery actions.** Tell the AI *when* an action fails and *what to do next*.
-5. **Use tables for lookups & decision matrices; Mermaid for multi-step workflows.** Use 2-column tables (`| Condition | Action |`) for rule branching, mappings, and enums. Use Mermaid diagrams ONLY for sequential state machines, multi-step execution loops, and cross-agent handoffs.
-6. **Preserve rule-strength imperatives.** Words like `MUST`, `NEVER`, `ALWAYS`, and `do NOT` carry critical constraint weight. Keep them sharp and unambiguous.
-7. **Keep "e.g." on non-exhaustive lists.** Removing "e.g." signals that a list is complete when it may only be representative.
-8. **Only add information to resolve ambiguity.** Add context only if two tools or rules could be confused. Do not explain what a tool name or parameter name already makes obvious.
-9. **Delete the trigger, do not ban the artifact (No Phantom Bans).** When removing an unwanted behavior created by a previous prompt or revision, delete the trigger instruction. Do not add negative constraints (`"NEVER do X"`) against artifacts that the AI has no natural baseline tendency to generate. Reserve `NEVER` and `MUST NOT` for overriding default LLM biases (e.g., sycophancy, conversational filler, hallucinating code).
-10. **Frontmatter description = Trigger condition only (Use when...).** Answer ONLY "When to choose this skill?" in 10–15 words. Never summarize features (What), explain benefits (Why), or include slash command mentions.
-11. **Cut noise, never signal (The Zero-Info-Drop Invariant).** Deslopping means stripping conversational fluff, marketing adjectives, and tautology — NEVER dropping domain mechanics, failure recovery procedures, parameter contracts, or operational constraints. If removing a detail deprives the agent of a recovery action or a decision branch, it MUST be preserved.
-12. **Universal, Self-Contained Examples (The 'Hello World' Invariant).** NEVER write examples, lookup tables, or case studies that depend on specific context from a random repository or proprietary domain that an LLM does not always have. All examples MUST be universally understandable from first principles — "Hello World examples" (e.g. canonical scenarios like adding avatars to comments, simple user auth, or basic CRUD pagination) that any LLM can understand and generalize instantly are always better than "A problem in a random repo A".
+1. **Instruction equivalence & generative compression (Occam's Instruction Law):** If an instruction or instruction set can be reproduced by another instruction or instruction set that is more generalized or more concise with similar or better quality, the old instruction or instruction set MUST be replaced by that simpler instruction or instruction set. To decide, look strictly at the ultimate objective the instruction or instruction set is aiming for.
+2. **Never sacrifice logical precision for stylistic brevity (No lossy compression):** Do NOT rewrite or shorten an instruction if doing so narrows its scope, drops a condition (`more generalized OR more concise`), weakens an imperative (`MUST`), or alters set mappings (`1-to-1` vs. `N-to-M`). Repeating an exact noun phrase across clauses to maintain strict variable binding is execution signal, NOT stylistic noise. **Checklists vs. Policies:** Compress *gating/routing policies* into general invariants so sub-case lists do not create loopholes, but preserve explicit *audit checklists, concrete defect signatures, and minimal `BAD`/`GOOD` contrasts* as inspection recall anchors instead of collapsing them into vague umbrella directives.
+3. **Abstract beyond the triggering incident (No domain/layer lock-in):** Before keeping domain-, role-, context-, or technology-specific nouns in a rule, test whether the constraint holds outside that context; if yes, state the general relation or decision criterion instead. When updating a rule after a specific incident, NEVER patch by appending the incident's layer or technology alongside existing examples; lift the rule to the underlying invariant that subsumes both.
+4. **Apply the Drop Test:** Every sentence or detail must change AI execution or judgment (e.g., tool/parameter selection, failure recovery, edge-case handling, output constraints, or defect recall). If removing it changes nothing, delete it.
+5. **State failure modes and recovery actions:** Explicitly state *when* an action fails and *what* the AI must do next.
+6. **Delete triggers instead of banning artifacts:** To stop unwanted behavior caused by an existing prompt, delete the instruction triggering it. Use `NEVER` or `MUST NOT` only to override default LLM biases (e.g., sycophancy, filler, hallucination, domain-default bleed) or enforce hard safety/isolation boundaries where no trigger exists to remove.
+7. **Write with zero ambient context (Portability):** Assume the AI has no prior knowledge of local environment state (paths, private data quirks, prior-session context, or host-specific built-in tool names). Use universal examples, relative/parameterized paths, and capability wording instead of host-locked identifiers in reusable instructions.
+8. **Format for fast parsing:**
+   - **Frontmatter `description`:** 10–15 words in `SKILL.md` stating ONLY *when* to trigger the skill (no features, benefits, or slash commands). NEVER add YAML frontmatter to internal subdocuments or guides.
+   - **Compact decision tables:** Use 2-column (`| Condition | Action |`) or small truth tables for rule branching, mappings, and enums.
+   - **Mermaid diagrams:** Use ONLY for sequential state machines, multi-step loops, and cross-agent handoffs.
+   - **Headers & bullet titles:** Never create headers for 1–2 sentences (merge into parent text). Title bullets in plain English ONLY when needed for cross-referencing.
+
+| Keep (Execution Signal) | Cut (Zero-Execution Noise) |
+| :--- | :--- |
+| Exact code symbols, domain terms, and contract-pinned API/tool names | Synonym substitutions, or host-locked built-in tool names in reusable instructions |
+| Repeated exact terms that bind variables or preserve scope (`instruction or instruction set`) | Stylistic paraphrasing that drops quantifiers, conditions, or edge-case coverage |
+| Hard imperatives (`MUST`, `NEVER`, `ALWAYS`, `do NOT`) | Hedging and conversational padding (`Please note`, `Make sure to`) |
+| `e.g.` on non-exhaustive lists; concrete failure signatures in audit checklists | Exhaustive sub-case lists in routing/gating policies where a general rule suffices; incident-specific layer patches bolted onto general rules |
+| Disambiguation between easily confused tools or rules | Explanations of self-evident tool or parameter names |
+| Operational rationale required to resolve ambiguity, prevent edge-case errors, or override LLM biases | Creation history, author preferences, motivational and business justifications |
+| Simple active verbs (`get`, `set`, `run`, `check`, `edit`, `delete`) | Buzzwords and marketing adjectives (`orchestrate`, `leverage`, `robust`, `seamless`) |
 
 ## Workflows
 
-### 1. Deslop & Optimize Existing Text
-1. **Read as the AI:** Put yourself in the model's context.
-2. **Jargon Pass:** Strip buzzwords and marketing claims. Replace with concrete verbs.
-3. **Redundancy Pass:** Check against the 6 redundancy forms (Schema duplication, Tautology, Chaff/Hedging, Motivation, Synonym stacking, Reference over-specification).
-4. **Signal Test:** For each remaining sentence: *"Does this change what action the AI takes?"* If no, delete.
-5. **Present Output:** Show Original -> Deslopped with concise rationale for cuts.
+### Edit Existing Text
+1. Classify the target artifact first (`Tool/Param`, `Rule/Workflow`, `Skill`, or `Audit Checklist` per [REFERENCE.md](REFERENCE.md)): verify whether enumerations are *decision gates* (compress to invariants) or *defect-recall anchors* (preserve).
+2. In multi-file specs or skills, repair protocol parity and portability before editing prose: align status enums, caller/callee templates, prerequisite registration steps, dynamic/relative script paths, and strip spurious YAML frontmatter from non-skill subdocs.
+3. **When adding or changing an instruction:** run the candidate through the Core Rules first (Occam's Law, incident abstraction, Drop Test, zero ambient context, trigger deletion vs. `NEVER`), then choose placement:
 
-### 2. Write New AI-Facing Text
-Answer only these 4 questions before writing:
-1. **What does this do?** (One concrete verb phrase)
-2. **When should AI choose this over alternatives?** (Unique trigger / differentiator)
-3. **What inputs are required vs. optional?** (Only add if not obvious from schema)
-4. **How does it fail and what is the recovery step?** (Actionable error signal)
+| Condition | Action |
+| :--- | :--- |
+| Already covered by existing rules (Drop Test fails) | Add nothing |
+| Shares scope with existing instruction(s) | Extend or generalize the existing instruction(s) in-place |
+| Orthogonal scope with no existing anchor | Add a new rule or section using the matching structure below |
 
-## Noise Checklist (What to Cut)
+4. **Deslop:** apply the Core Rules and Keep/Cut table to strip noise and compress redundant rules.
+5. Output `Original -> Edited` with a brief rationale for each edit, addition, or cut.
 
-- [ ] **Fluff adjectives:** `robust`, `seamless`, `powerful`, `atomic`, `crash-resilient`, `intelligent`
-- [ ] **Pompous verbs:** `utilize`, `leverage`, `orchestrate`, `facilitate`, `operationalize`
-- [ ] **Schema duplicates:** Restating type, required status, or default values present in schema
-- [ ] **Tautology / Circular naming:** Rephrasing the tool/parameter identifier without adding new decision criteria
-- [ ] **Conversational chaff & hedging:** `Please note`, `You should try to`, `Keep in mind that`, `Make sure to`
-- [ ] **Motivational & historical justification:** Explaining why a feature exists or what tokens/speed it saves
-- [ ] **Synonym stacking:** Chaining multiple near-identical descriptors (`strict, mandatory, non-negotiable`)
-- [ ] **Reference over-specification:** Listing sub-topics, case study titles, or cataloging contents inside link references
-- [ ] **Phantom bans / Reactionary negative rules:** Forbidding custom artifacts introduced by previous iterations instead of deleting the original trigger prompt
-- [ ] **Implementation trivia:** Internal algorithms, memory caches, languages, or threading models
-
----
-
-## Reference
-
-For target matrices, transformation tables, and before/after case studies, see [REFERENCE.md](REFERENCE.md).
+### Write New AI-Facing Text
+Choose the structure matching the artifact type ([REFERENCE.md](REFERENCE.md) §2):
+- **Tool / Parameter docs** (include only answers to these 4 questions):
+  1. **Action:** What does this do? (One concrete verb phrase)
+  2. **Trigger:** When must the AI choose this over alternatives?
+  3. **Inputs:** Which parameters are required vs. optional? (Omit if obvious from schema)
+  4. **Recovery:** How does it fail and what is the exact recovery step?
+- **Agent Rules / Orchestration Skills:** Condition, invariant (`MUST`/`NEVER`), recovery step, and scope/isolation boundary.
+- **Audit / Reviewer Guides:** Scope isolation, conditional subdoc routing (`When to Load`), concrete defect signatures / `BAD` vs. `GOOD` contrasts, and exact verdict/output schema.

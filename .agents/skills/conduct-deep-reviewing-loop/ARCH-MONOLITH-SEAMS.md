@@ -1,41 +1,48 @@
-# Architectural Subdocument: Modular Monolith Seams & Domain Boundaries
+# Modular Monolith Seams, Governance Decoupling, and Domain Boundaries
+
+Audits package visibility, internal facade contracts, dependency DAG acyclicity, operational parameter seams, orthogonal governance placement, and bootstrap lifecycle isolation.
 
 ## Domain Audit Checklist
 
-### 1. Domain Boundary Isolation
-- [ ] Package Visibility: Ensure domain entities and internal repositories maintain module-private visibility (e.g., Go internal packages, Java package-private/modules, Rust crate privacy).
-- [ ] Direct Cross-Domain Imports: Reject imports that reach directly into foreign domain data access layers or private internal structs.
+### 1. Domain Boundary Isolation & Interface Contracts
+- [ ] **Package Visibility**: Ensure domain entities and internal repositories maintain module-private visibility (e.g. Go `internal/`, Java package-private, Rust crate privacy). Reject direct cross-domain imports reaching into foreign data access layers or private structs.
+- [ ] **API Abstraction & DTO Demarcation**: Verify inter-module communication occurs exclusively through explicit public Interfaces or Application Services using immutable Data Transfer Objects (DTOs). Reject shared in-memory mutable state across distinct modules.
+- [ ] **Third-Party SDK Anti-Corruption Layer (ACL)**: Reject importing third-party vendor SDK clients, raw response types, or vendor-specific exceptions (e.g. Stripe, OpenAI, AWS, Supabase SDKs) directly into core domain services or UI components. Encapsulate external vendor SDKs behind domain-owned Port/Adapter interfaces that translate vendor payloads and rate-limit headers (`Retry-After`) into canonical domain DTOs and typed domain errors.
+- [ ] **Module Cohesion & Secret-Based Decomposition**: Verify each module encapsulates one primary hidden design decision (secret) rather than accumulating disjoint mutable state, external I/O, or resource-lifecycle clusters (ignoring shared read-only plumbing such as `options`, `config`, `logger`, or DI containers). Isolate polymorphic variants (strategies, formats, codecs, drivers), independent axes of change (boundary parsing/routing, domain rules, external I/O clients, operational retry/concurrency governance, resource lifecycles), and extractable general-purpose mechanisms into dedicated modules. Reject directive artifacts that accumulate unrelated responsibilities in one file or inline domain/I/O logic into coordinating facades, boundary adapters, or package entrypoints. Entrypoints and boundary routers MUST remain thin dispatchers (parse ingress, delegate, map errors).
 
-### 2. Interface Contract Design
-- [ ] API Abstraction: Verify that inter-module communication occurs exclusively through explicit public Interfaces or Application Services using pure Data Transfer Objects (DTOs).
-- [ ] Shared Mutable State: Reject shared in-memory mutable data structures between distinct architectural modules.
+### 2. Dependency DAG Topology & Decomposition Thresholds
+- [ ] **Circular Dependency Analysis**: Verify module dependency graphs are strictly acyclic at both compile-time and runtime levels.
+- [ ] **Inversion of Control**: Confirm high-level policy modules depend on abstractions (interfaces), not low-level concrete infrastructure modules.
+- [ ] **Cross-Module Blast Radius & Single-File Accretion Gate**:
+  - **Cross-Module Coupling**: If a single behavioral change requires synchronized edits across multiple domain boundaries without an isolating seam or adapter (shotgun surgery), require phased preparatory refactoring ($S \to B$) to introduce a seam before behavior $B$.
+  - **Single-File Accretion**: If a change introduces an independent design decision, disjoint mutable state/I/O/lifecycle cluster, or extractable general-purpose mechanism into an existing file, require declaring a `[NEW]` module or prerequisite extraction ($S \to B$)—unless separating it would leak a shared secret or create a shallow pass-through wrapper.
+- [ ] **Redundant Endpoint Integration**: Reject new API endpoints or seam routes that introduce redundant data representations; require integration into existing domain interface schemas.
 
-### 3. Dependency DAG Topology
-- [ ] Circular Dependency Analysis: Verify that module dependency graphs are strictly acyclic. Reject circular package references at both compile-time and structural levels.
-- [ ] Inversion of Control: Confirm high-level policy modules depend on abstractions (interfaces), not low-level concrete infrastructure modules.
+### 3. Operational Context Flow & Governance Separation
+- [ ] **End-to-End Parameter Seams**: Verify operational constraints (timeouts, deadlines, `AbortSignal`, buffer limits, early-exit flags) are injected via parameters (`options` / constructor) across the entire call chain. Reject leaf primitives that hardcode internal constants (preventing fast unit testing) and intermediary layers that choke or override caller policies.
+- [ ] **Orthogonal Governance Decoupling & Placement Altitude**: Verify operational governance mechanisms (staleness watchdogs, retry engines, rate limiters) are extracted from domain logic and placed at common ancestor scope (`src/utils/`, `src/common/`), **explicitly authorizing the creation of new shared infrastructure directories when none exist on disk**. Domain components emit raw progress events (`{ current, total, unit }`); governance utilities handle timing and interruption.
+- [ ] **Scale Invariance**: Reject arbitrary hardcoded iteration ceilings derived from small sample test fixtures (*Fixture Bias*); require streaming, incremental yielding, or dynamic progress measurement.
+- [ ] **Inversion of Decision (Toggle Seam Isolation)**: Feature flags and operational toggles MUST NOT be scattered across core domain logic. Evaluate toggles at the outer application boundary and inject concrete behavioral strategies into domain modules.
 
-### 4. Architectural Decomposition & Seam Thresholds
-- [ ] Blast-Radius Scope Ceiling: If a proposed change touches 5+ existing architectural modules simultaneously, demand architectural decomposition into phased preparatory refactoring and isolated seam adapters before proceeding.
-- [ ] Redundant Endpoint Integration: Reject new API endpoints or seam routes that introduce redundant data representations; require integration into existing domain interface schemas.
+### 4. Storage & Configuration Lifecycle Isolation
+- [ ] **Startup Bootstrap Isolation**: Verify data schema migrations and configuration parsing execute exclusively within an isolated bootstrap phase at application startup. Reject directive artifacts where UI views, renderers, application loaders, or domain handlers contain transient migration flags, schema-sniffing conditionals, ad-hoc backfill logic, or dual-format configuration loaders.
+- [ ] **Multi-Tier Storage Segregation**: In multi-process or client-server systems, enforce strict separation between domain persistence (disk DB) and client view state (browser storage, transient caches). Reject pushing transient UI preferences into backend database files (causing I/O thrashing) or treating distinct persistence tiers as a single store.
 
-### 5. Operational Context Flow & Governance Separation
-- [ ] End-to-End Parameter Seams: Verify that operational constraints (timeouts, deadlines, cancellation signals, buffer limits, early-exit flags) are injected via parameters (`options` / constructor) across the entire call chain. Reject leaf primitives that hardcode internal constants (preventing fast unit testing) and intermediary layers that choke or override caller policies.
-- [ ] Orthogonal Governance Decoupling & Placement: Verify that operational governance mechanisms (stagnation watchdogs, retry engines, rate limiters) are extracted from domain logic and placed at the common ancestor scope (`src/utils/`, `src/common/`), authorizing the creation of new shared infrastructure directories when none exist on disk. Domain components emit raw progress events (`{ current, total, unit }`); governance utilities handle timing and interruption.
-- [ ] Scale Invariance: Reject arbitrary hardcoded iteration ceilings derived from small sample test fixtures (Fixture Bias); require designs that accommodate streaming, incremental yielding, or dynamic progress measurement.
+### 5. Ingress Boundaries & Error Classification
+- [ ] **Macro Boundary Enforcement**: Untrusted external data entering module seams must pass through typed facade boundaries and strict schema parsers before reaching domain services.
+- [ ] **Error Classification**: Explicitly separate recoverable operational errors (network timeouts, transient I/O faults) from unrecoverable programming bugs / contract breaches (assertion failures, invariant breaches). Operational errors use explicit domain error returns or typed exceptions; programming bugs fail fast.
 
 ## Concrete Anti-Patterns
 
-### Anti-Pattern 1: Cross-Domain Database Model Entanglement
+### Anti-Pattern 1: Cross-Domain Database Model Entanglement & Private Module Bypassing
 
 ```python
 # BAD: Billing module directly querying User ORM model from User module.
-# Creates deep physical coupling between database tables and domain logic.
 from src.user.models import UserModel
 
 class BillingService:
     def generate_invoice(self, user_id: str):
         user = UserModel.objects.get(id=user_id) # DIRECT CROSS-DOMAIN DATA ACCESS
-        ...
 
 # GOOD: Billing module calling explicit public application interface returning DTO.
 from src.user.public import UserFacade, UserDTO
@@ -46,15 +53,14 @@ class BillingService:
 
     def generate_invoice(self, user_id: str):
         user: UserDTO = self.user_facade.get_user_summary(user_id)
-        ...
 ```
 
 ### Anti-Pattern 2: Shared Persistence Entities Across Seams
 
 ```java
-// BAD: Domain A entity passed directly into Domain B API parameter.
+// BAD: Domain A entity passed directly into Domain B API parameter, leaking internals.
 public class OrderService {
-    public void processPayment(PaymentModule paymentModule, OrderEntity order) { // OrderEntity leaks internals
+    public void processPayment(PaymentModule paymentModule, OrderEntity order) {
         paymentModule.charge(order.getCustomer().getCardToken(), order.getTotal());
     }
 }
@@ -68,7 +74,7 @@ public class OrderService {
 }
 ```
 
-### Anti-Pattern 3: Hardcoding Operational Policies Across the Call Chain
+### Anti-Pattern 3: Hardcoding Operational Policies Across the Call Chain (Leaf Hardcoding & Intermediary Choking)
 
 ```typescript
 // BAD (Failure 1 - Leaf Hardcoding): Low-level utility hardcodes 10s internally,
@@ -76,7 +82,7 @@ public class OrderService {
 class StalenessWatchdog {
   private readonly thresholdMs = 10000; // Hardcoded leaf constant
   check(lastActive: number) {
-    if (Date.now() - lastActive > this.thresholdMs) throw new Error("Stale");
+    if (performance.now() - lastActive > this.thresholdMs) throw new Error("Stale");
   }
 }
 
@@ -84,7 +90,6 @@ class StalenessWatchdog {
 // choking caller options and blinding upstream callers to full capabilities.
 class ServiceFacade {
   constructor(private readonly decoder: DataDecoder) {}
-
   process(payload: Uint8Array) {
     const TIMEOUT_MS = 10000; // Hardcoded middle policy
     return this.decoder.parse(payload, { timeoutMs: TIMEOUT_MS, headerOnly: true }); // Chokes caller options
@@ -95,18 +100,18 @@ class ServiceFacade {
 class StalenessWatchdog {
   constructor(private readonly thresholdMs: number) {} // Injected parameter enables fast unit testing
   check(lastActive: number) {
-    if (Date.now() - lastActive > this.thresholdMs) throw new Error("Stale");
+    if (performance.now() - lastActive > this.thresholdMs) throw new Error("Stale");
   }
 }
 
 interface ExecutionOptions {
   timeoutMs?: number;
   headerOnly?: boolean;
+  signal?: AbortSignal;
 }
 
 class ServiceFacade {
   constructor(private readonly decoder: DataDecoder) {}
-
   process(payload: Uint8Array, options: ExecutionOptions = {}) {
     return this.decoder.parse(payload, options); // Propagates top-down caller policy cleanly
   }
@@ -116,29 +121,29 @@ class ServiceFacade {
 ### Anti-Pattern 4: Entangling Operational Governance into Domain Codecs
 
 ```typescript
-// BAD: Domain parser entangles a generic time-stagnation watchdog directly inside format decoding.
+// BAD: Domain parser entangles a time-stagnation watchdog directly inside format decoding.
 class PayloadParser {
-  private lastTime = Date.now();
+  private lastTime = performance.now();
   parse(stream: DataStream) {
     while (stream.hasData()) {
-      if (Date.now() - this.lastTime > 10000) throw new Error("Stale"); // Entangled governance
+      if (performance.now() - this.lastTime > 10000) throw new Error("Stale"); // Entangled governance
       this.decodeRecord(stream);
-      this.lastTime = Date.now();
+      this.lastTime = performance.now();
     }
   }
 }
 
-// GOOD: Domain parser emits domain metrics; composable governance utility tracks time.
+// GOOD: Domain parser emits raw progress metrics; composable governance utility tracks time.
 interface ProgressEvent {
   current: number;
   total: number;
-  unit: string; // Domain metadata (e.g. 'bytes', 'records')
+  unit: string; // e.g. 'bytes', 'records'
 }
 
 class PayloadParser {
   parse(stream: DataStream, onProgress?: (event: ProgressEvent) => void) {
     while (stream.hasData()) {
-      const record = this.decodeRecord(stream);
+      this.decodeRecord(stream);
       onProgress?.({ current: stream.position, total: stream.length, unit: "bytes" });
     }
   }
@@ -153,16 +158,94 @@ class PayloadParser {
 // it is forced to import from an unrelated domain, polluting architectural boundaries.
 import { StreamWatchdog } from "../codecs/stream-watchdog"; // Cross-domain coupling
 
-// GOOD: Domain-agnostic utilities are elevated to the common ancestor scope.
-// When `src/utils/` does not yet exist, schedule its creation as a shared directory.
-import { StreamWatchdog } from "../utils/stream-watchdog"; // Clean shared infrastructure
+// GOOD: Elevate domain-agnostic utilities to the common ancestor scope (`src/utils/` or `src/common/`).
+// When `src/utils/` does not yet exist on disk, schedule its creation as a shared directory.
+import { StreamWatchdog } from "../utils/stream-watchdog";
+```
+
+### Anti-Pattern 6: Scattering Feature Toggle Conditionals Across Domain Core
+
+```typescript
+// BAD: Feature flag evaluated directly inside core business logic
+class OrderProcessor {
+  process(order: Order) {
+    if (featureFlags.isEnabled("new_discount_engine")) {
+      return this.newDiscount(order);
+    }
+    return this.legacyDiscount(order);
+  }
+}
+
+// GOOD: Inversion of Decision - Toggle resolved at bootstrap/boundary and injected via strategy interface
+interface DiscountEngine {
+  calculate(order: Order): Discount;
+}
+
+class OrderProcessor {
+  constructor(private readonly discountEngine: DiscountEngine) {}
+  process(order: Order) {
+    return this.discountEngine.calculate(order);
+  }
+}
+```
+
+### Anti-Pattern 7: Monolithic Strategy Bundling & Heavy Entrypoint Barrels
+
+```typescript
+// BAD: Inlining all polymorphic strategy variants directly into the package entrypoint
+// src/codecs/schema/index.ts (400+ lines handling multiple format branches)
+export function extractSchema(strategy: string, data: unknown) {
+  if (strategy === 'format-a') { /* 100 lines of format-a logic */ }
+  if (strategy === 'format-b') { /* 100 lines of format-b logic */ }
+}
+
+// GOOD: Dedicated sibling modules coordinated by a thin dispatcher facade
+// src/codecs/schema/format-a.ts, src/codecs/schema/format-b.ts
+// src/codecs/schema/index.ts (thin router facade)
+import { extractFormatA } from './format-a.js';
+import { extractFormatB } from './format-b.js';
+
+const EXTRACTORS: Record<string, ExtractorFn> = { 'format-a': extractFormatA, 'format-b': extractFormatB };
+export function extractSchema(strategy: string, data: unknown) {
+  const fn = EXTRACTORS[strategy] ?? extractGeneric;
+  return fn(data);
+}
+```
+
+### Anti-Pattern 8: Multi-Concern File Accretion (Including the Hub-Field Trap)
+
+```typescript
+// BAD: Independent axes of change and disjoint state/I/O/lifecycle clusters glued into one file.
+// Note the hub-field trap: all methods read shared plumbing (`this.options`, `this.logger`),
+// which makes syntactic class-cohesion tools report one connected component even though
+// boundary dispatch, remote HTTP retry/pooling, and handle lifecycle share zero domain invariants.
+export class WorkspaceModule {
+  private readonly activeHandles = new Map<string, ResourceHandle>();
+  private readonly inflightJobs = new Map<string, AbortController>();
+  constructor(private readonly options: ModuleOptions, private readonly logger: Logger) {}
+
+  handleRequest(rawInput: unknown) { /* reads this.options + this.logger; parses ingress & dispatches */ }
+  async syncRemoteBatch(items: string[]) { /* uses this.inflightJobs + this.options; chunking, backoff retry, worker pool */ }
+  openManagedHandle(id: string) { /* uses this.activeHandles + this.logger; resource creation, crash recovery, teardown */ }
+}
+
+// GOOD: One hidden design decision per module; general-purpose machinery extracted behind narrow ports.
+// src/workspace/remote-sync-client.ts  -> hides external protocol, chunking, retry, concurrency pool
+// src/workspace/handle-lifecycle.ts    -> hides handle map, crash recovery, teardown
+// src/workspace/boundary-handler.ts    -> thin dispatcher (parse ingress, delegate, map errors)
+export class WorkspaceBoundaryHandler {
+  constructor(
+    private readonly syncClient: RemoteSyncClient,
+    private readonly lifecycle: HandleLifecycleManager
+  ) {}
+
+  handleRequest(rawInput: unknown) { /* parse ingress, delegate to syncClient/lifecycle, map errors */ }
+}
 ```
 
 ## Failure Modes & Mitigations
 
-- Cascading Module Refactoring: Enforce architectural fitness functions (e.g., ArchUnit, Go-check) in CI to block non-conforming cross-module imports.
-- Implicit State Corruption: Wrap module boundaries in immutability guarantees or deep-copy DTO transformations.
-- Inflexible Consumer Coupling: When lower-level modules hardcode upper-level timeouts or payload filters, extract operational flags into optional caller parameters (`options`).
-- Monolithic Utility Bloat: When domain parsers embed time, networking, or retry loops, extract them into orthogonal utility helpers.
-- Test-Resistant Hardcoded Constants: When leaf primitives embed magic numbers for timeouts or retry limits, refactor them to accept injected constructor options so unit tests can execute with microsecond thresholds.
-- Domain Smuggling via Proximity Placement: When generic utilities are buried inside specific domain folders, elevate them to package-root shared directories (`src/utils/`, `src/common/`).
+- **Cascading Module Refactoring**: Enforce module-private visibility on internal repositories and expose public DTO facades.
+- **Inflexible Consumer Coupling & Test-Resistant Constants**: Extract operational flags and timeouts into injected caller `options` and constructor parameters so unit tests can run with millisecond thresholds.
+- **Domain Smuggling via Proximity Placement**: Elevate generic utilities buried inside domain folders to package-root shared directories (`src/utils/`, `src/common/`).
+- **Strategy Monoliths & Multi-Concern File Accretion**: Decompose polymorphic variants (strategies, formats, drivers), disjoint mutable state/I/O/lifecycle clusters, and independent axes of change into dedicated sibling modules coordinated by thin facades; require `[NEW]` module extraction when a change embeds an unrelated design decision or general-purpose mechanism into an existing file.
