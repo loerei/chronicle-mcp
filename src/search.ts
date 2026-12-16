@@ -1,30 +1,23 @@
 import fs from "node:fs";
 import path from "node:path";
-import {
-  getStore,
-  SearchResult as DbSearchResult,
-  SearchHistoryFilter,
-} from "./db.js";
-import { getEmbeddingClient } from "./embeddings.js";
-import {
+import type {
+  GranularDetailLevel,
   SessionBenchmarkMetrics,
   StepData,
-  TurnData,
-  ToolUsageStatsOptions,
   ToolUsageReport,
-  TranscriptDetailLevel,
+  ToolUsageStatsOptions,
   TranscriptComponentDetailLevel,
-  GranularDetailLevel,
+  TranscriptDetailLevel,
+  TurnData,
 } from "./adapters/types.js";
+import { type SearchResult as DbSearchResult, getStore, SearchHistoryFilter } from "./db.js";
+import { getEmbeddingClient } from "./embeddings.js";
 
-export type {
-  TranscriptDetailLevel,
-  TranscriptComponentDetailLevel,
-  GranularDetailLevel,
-};
-import { formatSearchHistoryMarkdown, projectFields } from "./presentation.js";
+export type { GranularDetailLevel, TranscriptComponentDetailLevel, TranscriptDetailLevel };
+
 import { getEncoding } from "js-tiktoken";
 import { getAntigravityAdapter } from "./adapters/Antigravity.js";
+import { formatSearchHistoryMarkdown, projectFields } from "./presentation.js";
 
 const encoder = getEncoding("cl100k_base");
 
@@ -112,6 +105,7 @@ function tryFormatPayload(data: any, maxChars: number): string {
       text = JSON.stringify(parsed, null, 2);
     } catch {
       // Strip ANSI escape codes
+      // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional ANSI escape code stripping
       text = data.replace(/\x1b\[[0-9;]*m/g, "");
     }
   } else {
@@ -135,20 +129,13 @@ export async function searchHistory(
     projectPath?: string;
     scope?: "workspace" | "all";
     filter?: SearchHistoryFilter;
-  } = {}
+  } = {},
 ): Promise<any> {
   const store = getStore();
 
   // Handle legacy signature (queryVector, limit, options)
-  if (
-    Array.isArray(optionsOrQueryVector) ||
-    optionsOrQueryVector instanceof Float32Array
-  ) {
-    return store.search(
-      Array.from(optionsOrQueryVector as number[]),
-      legacyLimit,
-      legacyOptions
-    );
+  if (Array.isArray(optionsOrQueryVector) || optionsOrQueryVector instanceof Float32Array) {
+    return store.search(Array.from(optionsOrQueryVector as number[]), legacyLimit, legacyOptions);
   }
 
   const options: SearchHistoryOptions = optionsOrQueryVector || {};
@@ -229,10 +216,7 @@ export async function searchHistory(
         filter,
       });
     } catch (e: any) {
-      console.error(
-        "[Chronicle Search] Embedding generation fallback to keyword-only:",
-        e?.message || String(e)
-      );
+      console.error("[Chronicle Search] Embedding generation fallback to keyword-only:", e?.message || String(e));
     }
 
     const rrfScores = new Map<string, { item: any; rrfScore: number }>();
@@ -256,20 +240,18 @@ export async function searchHistory(
       }
     });
 
-    candidates = Array.from(rrfScores.values()).map(
-      ({ item, rrfScore }) => ({
-        sessionId: item.sessionId,
-        turnIndex: item.turnIndex,
-        title: item.title,
-        role: item.role,
-        projectPath: item.projectPath,
-        score: rrfScore,
-        matchedUserPrompt: item.userPrompt,
-        matchedAssistantSnippet: item.assistantSnippet,
-        createdAt: item.createdAt,
-        conversationLink: `conversation://${item.sessionId}`,
-      })
-    );
+    candidates = Array.from(rrfScores.values()).map(({ item, rrfScore }) => ({
+      sessionId: item.sessionId,
+      turnIndex: item.turnIndex,
+      title: item.title,
+      role: item.role,
+      projectPath: item.projectPath,
+      score: rrfScore,
+      matchedUserPrompt: item.userPrompt,
+      matchedAssistantSnippet: item.assistantSnippet,
+      createdAt: item.createdAt,
+      conversationLink: `conversation://${item.sessionId}`,
+    }));
   }
 
   // Deterministic tie-breaking
@@ -313,9 +295,7 @@ export interface ResolvedDetailLevels {
   system: TranscriptComponentDetailLevel;
 }
 
-export function normalizeDetailLevel(
-  options: TranscriptQueryOptions
-): ResolvedDetailLevels {
+export function normalizeDetailLevel(options: TranscriptQueryOptions): ResolvedDetailLevels {
   const base = options.detailLevel;
   let dialogue: TranscriptComponentDetailLevel = "compact";
   let executions: TranscriptComponentDetailLevel = "compact";
@@ -358,35 +338,23 @@ export function normalizeDetailLevel(
   return { dialogue, executions, thinking, system };
 }
 
-function formatUserPrompt(
-  prompt: string,
-  detailLevel: TranscriptComponentDetailLevel
-): string {
+function formatUserPrompt(prompt: string, detailLevel: TranscriptComponentDetailLevel): string {
   if (detailLevel === "compact") {
-    const promptPreview =
-      prompt.length > 200 ? prompt.slice(0, 200) + "..." : prompt;
+    const promptPreview = prompt.length > 200 ? prompt.slice(0, 200) + "..." : prompt;
     return `**User**: ${promptPreview}`;
   }
   return `**User**:\n${prompt}`;
 }
 
-function formatAssistantResponse(
-  response: string,
-  detailLevel: TranscriptComponentDetailLevel
-): string {
+function formatAssistantResponse(response: string, detailLevel: TranscriptComponentDetailLevel): string {
   if (detailLevel === "compact") {
-    const respPreview =
-      response.length > 200 ? response.slice(0, 200) + "..." : response;
+    const respPreview = response.length > 200 ? response.slice(0, 200) + "..." : response;
     return `**Assistant**: ${respPreview}`;
   }
   return `**Assistant**:\n${response}`;
 }
 
-function formatFullExecutionStep(
-  step: StepData,
-  maxResultChars: number,
-  store: any
-): string[] {
+function formatFullExecutionStep(step: StepData, maxResultChars: number, store: any): string[] {
   const sections: string[] = [];
   const sName = step.serverName ? `${step.serverName}/` : "";
   const tName = step.toolName || "tool";
@@ -395,24 +363,19 @@ function formatFullExecutionStep(
     sections.push(`**File**: \`${step.filePath}\``);
   }
   if (step.toolArgs) {
-    sections.push(
-      `**Arguments**:\n\`\`\`json\n${tryFormatPayload(step.toolArgs, maxResultChars)}\n\`\`\``
-    );
+    sections.push(`**Arguments**:\n\`\`\`json\n${tryFormatPayload(step.toolArgs, maxResultChars)}\n\`\`\``);
   }
   if (step.toolResult) {
-    sections.push(
-      `**Result**:\n\`\`\`\n${tryFormatPayload(step.toolResult, maxResultChars)}\n\`\`\``
-    );
+    sections.push(`**Result**:\n\`\`\`\n${tryFormatPayload(step.toolResult, maxResultChars)}\n\`\`\``);
   }
   if (step.toolName === "send_message" && step.toolArgs) {
     let recipientId = "";
     try {
-      const parsedArgs =
-        typeof step.toolArgs === "string"
-          ? JSON.parse(step.toolArgs)
-          : step.toolArgs;
+      const parsedArgs = typeof step.toolArgs === "string" ? JSON.parse(step.toolArgs) : step.toolArgs;
       recipientId = parsedArgs.Recipient || parsedArgs.recipient || "";
-      recipientId = String(recipientId).replace(/^["']|["']$/g, "").trim();
+      recipientId = String(recipientId)
+        .replace(/^["']|["']$/g, "")
+        .trim();
     } catch {}
 
     if (recipientId) {
@@ -428,9 +391,7 @@ function formatFullExecutionStep(
         recipientDetails = `\n- **Recipient State**: \`${lc.status.toUpperCase()}\` (turns: ${recipientSession.totalTurns ?? 0}${lc.lastToolExecuted ? `, last tool: ${lc.lastToolExecuted}` : ""}${!lc.hasTurnCompletion ? ", incomplete turn" : ""})`;
       }
 
-      sections.push(
-        `**Delivery Verification**:\n- **Status**: \`${deliveryBadge}\`${recipientDetails}`
-      );
+      sections.push(`**Delivery Verification**:\n- **Status**: \`${deliveryBadge}\`${recipientDetails}`);
     }
   }
   if (step.errorMessage) {
@@ -439,9 +400,7 @@ function formatFullExecutionStep(
   return sections;
 }
 
-export async function queryTranscript(
-  options: TranscriptQueryOptions = {}
-): Promise<QueryTranscriptResult> {
+export async function queryTranscript(options: TranscriptQueryOptions = {}): Promise<QueryTranscriptResult> {
   const store = getStore();
 
   let targetSessionId = options.sessionId;
@@ -578,10 +537,7 @@ export async function queryTranscript(
     } else {
       slicedTurns = allTurns.slice(-Math.min(T, options.lastTurns));
     }
-  } else if (
-    options.startTurn !== undefined ||
-    options.endTurn !== undefined
-  ) {
+  } else if (options.startTurn !== undefined || options.endTurn !== undefined) {
     let start = 1;
     if (options.startTurn !== undefined) {
       start = options.startTurn < 0 ? Math.max(1, T + 1 + options.startTurn) : Math.max(1, options.startTurn);
@@ -621,20 +577,14 @@ export async function queryTranscript(
   }
 
   const maxResultChars =
-    typeof options.maxResultChars === "number" && options.maxResultChars > 0
-      ? options.maxResultChars
-      : 2500;
+    typeof options.maxResultChars === "number" && options.maxResultChars > 0 ? options.maxResultChars : 2500;
 
   const hasDialogue = !options.include || options.include.includes("dialogue");
   const hasThinking = !options.include || options.include.includes("thinking");
-  const hasExecutions =
-    !options.include || options.include.includes("executions");
-  const hasSystem =
-    !options.include || options.include.includes("system_events");
+  const hasExecutions = !options.include || options.include.includes("executions");
+  const hasSystem = !options.include || options.include.includes("system_events");
 
-  const normalizedFilePath = options.filePath
-    ? options.filePath.replaceAll("\\", "/").toLowerCase()
-    : undefined;
+  const normalizedFilePath = options.filePath ? options.filePath.replaceAll("\\", "/").toLowerCase() : undefined;
 
   const toolFilter = options.toolFilter;
 
@@ -655,56 +605,46 @@ export async function queryTranscript(
     outputSections.push(header);
 
     if (hasDialogue && turn.userPrompt) {
-      outputSections.push(
-        formatUserPrompt(turn.userPrompt, resolvedDetail.dialogue)
-      );
+      outputSections.push(formatUserPrompt(turn.userPrompt, resolvedDetail.dialogue));
     }
 
     const sessionSteps = loadedStepsMap.get(turn.sessionId);
-    const turnSteps = (sessionSteps?.get(turn.localTurnIndex) || []).filter(
-      (step) => {
-        if (step.category === "execution" && !hasExecutions) return false;
-        if (step.category === "system" && !hasSystem) return false;
+    const turnSteps = (sessionSteps?.get(turn.localTurnIndex) || []).filter((step) => {
+      if (step.category === "execution" && !hasExecutions) return false;
+      if (step.category === "system" && !hasSystem) return false;
 
-        if (normalizedFilePath) {
-          if (!step.filePath) return false;
-          const stepFp = step.filePath.replaceAll("\\", "/").toLowerCase();
-          if (!stepFp.includes(normalizedFilePath)) return false;
-        }
-
-        if (toolFilter) {
-          if (toolFilter.name) {
-            if (!step.toolName) return false;
-            const targetNames = Array.isArray(toolFilter.name)
-              ? toolFilter.name.map((n) => n.toLowerCase())
-              : [toolFilter.name.toLowerCase()];
-            if (!targetNames.includes(step.toolName.toLowerCase())) return false;
-          }
-          if (toolFilter.server) {
-            if (
-              step.serverName?.toLowerCase() !== toolFilter.server.toLowerCase()
-            ) {
-              return false;
-            }
-          }
-          if (toolFilter.status) {
-            if (
-              step.status?.toLowerCase() !== toolFilter.status.toLowerCase()
-            ) {
-              return false;
-            }
-          }
-          if (toolFilter.kind) {
-            if (
-              step.kind?.toLowerCase() !== toolFilter.kind.toLowerCase()
-            ) {
-              return false;
-            }
-          }
-        }
-        return true;
+      if (normalizedFilePath) {
+        if (!step.filePath) return false;
+        const stepFp = step.filePath.replaceAll("\\", "/").toLowerCase();
+        if (!stepFp.includes(normalizedFilePath)) return false;
       }
-    );
+
+      if (toolFilter) {
+        if (toolFilter.name) {
+          if (!step.toolName) return false;
+          const targetNames = Array.isArray(toolFilter.name)
+            ? toolFilter.name.map((n) => n.toLowerCase())
+            : [toolFilter.name.toLowerCase()];
+          if (!targetNames.includes(step.toolName.toLowerCase())) return false;
+        }
+        if (toolFilter.server) {
+          if (step.serverName?.toLowerCase() !== toolFilter.server.toLowerCase()) {
+            return false;
+          }
+        }
+        if (toolFilter.status) {
+          if (step.status?.toLowerCase() !== toolFilter.status.toLowerCase()) {
+            return false;
+          }
+        }
+        if (toolFilter.kind) {
+          if (step.kind?.toLowerCase() !== toolFilter.kind.toLowerCase()) {
+            return false;
+          }
+        }
+      }
+      return true;
+    });
 
     // Render Executions / Thinking
     if (resolvedDetail.executions === "full") {
@@ -715,24 +655,18 @@ export async function queryTranscript(
           resolvedDetail.thinking !== "summary" &&
           resolvedDetail.thinking !== "compact"
         ) {
-          outputSections.push(
-            `> [!NOTE] Thinking\n> ${step.thinking.replaceAll("\n", "\n> ")}`
-          );
+          outputSections.push(`> [!NOTE] Thinking\n> ${step.thinking.replaceAll("\n", "\n> ")}`);
         }
 
         if (step.category === "execution") {
-          outputSections.push(
-            ...formatFullExecutionStep(step, maxResultChars, store)
-          );
+          outputSections.push(...formatFullExecutionStep(step, maxResultChars, store));
         }
       }
     } else if (resolvedDetail.executions === "compact") {
       if (hasThinking && resolvedDetail.thinking === "full") {
         for (const step of turnSteps) {
           if (step.thinking) {
-            outputSections.push(
-              `> [!NOTE] Thinking\n> ${step.thinking.replaceAll("\n", "\n> ")}`
-            );
+            outputSections.push(`> [!NOTE] Thinking\n> ${step.thinking.replaceAll("\n", "\n> ")}`);
           }
         }
       }
@@ -743,16 +677,9 @@ export async function queryTranscript(
           const sName = step.serverName ? `${step.serverName}/` : "";
           const tName = step.toolName || step.category;
           const target = step.filePath ? ` \`${step.filePath}\`` : "";
-          const dur =
-            step.toolDurationMs !== undefined
-              ? ` (${step.toolDurationMs}ms)`
-              : "";
-          const err = step.errorMessage
-            ? ` - ERROR: ${step.errorMessage.slice(0, 100)}`
-            : "";
-          outputSections.push(
-            `- [${sName}${tName}]${target} - ${step.status}${dur}${err}`
-          );
+          const dur = step.toolDurationMs !== undefined ? ` (${step.toolDurationMs}ms)` : "";
+          const err = step.errorMessage ? ` - ERROR: ${step.errorMessage.slice(0, 100)}` : "";
+          outputSections.push(`- [${sName}${tName}]${target} - ${step.status}${dur}${err}`);
         }
       }
     } else {
@@ -760,18 +687,14 @@ export async function queryTranscript(
       if (hasThinking && resolvedDetail.thinking === "full") {
         for (const step of turnSteps) {
           if (step.thinking) {
-            outputSections.push(
-              `> [!NOTE] Thinking\n> ${step.thinking.replaceAll("\n", "\n> ")}`
-            );
+            outputSections.push(`> [!NOTE] Thinking\n> ${step.thinking.replaceAll("\n", "\n> ")}`);
           }
         }
       }
     }
 
     if (hasDialogue && turn.assistantResponse) {
-      outputSections.push(
-        formatAssistantResponse(turn.assistantResponse, resolvedDetail.dialogue)
-      );
+      outputSections.push(formatAssistantResponse(turn.assistantResponse, resolvedDetail.dialogue));
     }
     outputSections.push("");
   }
@@ -784,21 +707,13 @@ export async function queryTranscript(
       const rawPath = options.output;
       let targetPath = path.resolve(rawPath);
 
-      const isDir =
-        (fs.existsSync(targetPath) && fs.statSync(targetPath).isDirectory()) ||
-        !path.extname(targetPath);
+      const isDir = (fs.existsSync(targetPath) && fs.statSync(targetPath).isDirectory()) || !path.extname(targetPath);
 
       if (isDir) {
-        const sanitizedId = (targetSessionId || "query").replace(
-          /[^a-zA-Z0-9_-]/g,
-          "_"
-        );
+        const sanitizedId = (targetSessionId || "query").replace(/[^a-zA-Z0-9_-]/g, "_");
         const ext = rawPath.endsWith(".json") ? ".json" : ".md";
         fs.mkdirSync(targetPath, { recursive: true });
-        targetPath = path.join(
-          targetPath,
-          `transcript_${sanitizedId}_${Date.now()}${ext}`
-        );
+        targetPath = path.join(targetPath, `transcript_${sanitizedId}_${Date.now()}${ext}`);
       } else {
         fs.mkdirSync(path.dirname(targetPath), { recursive: true });
       }
@@ -820,11 +735,7 @@ export async function queryTranscript(
             steps: loadedStepsMap.get(t.sessionId)?.get(t.localTurnIndex) || [],
           })),
         };
-        fs.writeFileSync(
-          targetPath,
-          JSON.stringify(exportData, null, 2),
-          "utf8"
-        );
+        fs.writeFileSync(targetPath, JSON.stringify(exportData, null, 2), "utf8");
       } else {
         fs.writeFileSync(targetPath, formattedText, "utf8");
       }
@@ -864,7 +775,7 @@ export async function getSessionDetailsFromDb(
     startConversationStep?: number;
     endConversationStep?: number;
     includeUndone?: boolean;
-  } = {}
+  } = {},
 ): Promise<any> {
   const store = getStore();
   const includeSteps = !!(options.includeToolCalls || options.includeCallResults || options.conversationStepsOnly);
@@ -878,15 +789,15 @@ export async function getSessionDetailsFromDb(
     reverseSteps: options.reverseSteps,
     startConversationStep: options.startConversationStep,
     endConversationStep: options.endConversationStep,
-    includeUndone: options.includeUndone
+    includeUndone: options.includeUndone,
   });
 
   const session = result.sessions[0];
   if (!session) return null;
 
-  const dbChunks = result.chunks.map(c => ({
+  const dbChunks = result.chunks.map((c) => ({
     step_index: c.stepIndex,
-    chunk_text: c.text
+    chunk_text: c.text,
   }));
 
   // Query all conversation steps for this session to build the absolute conversation_step_index mapping
@@ -894,7 +805,7 @@ export async function getSessionDetailsFromDb(
     sessionId,
     includeSteps: true,
     conversationStepsOnly: true,
-    includeUndone: options.includeUndone
+    includeUndone: options.includeUndone,
   });
   const sortedConvSteps = [...allConvResult.steps].sort((a, b) => a.stepIndex - b.stepIndex);
   const convStepIndexMap = new Map<number, number>();
@@ -902,7 +813,7 @@ export async function getSessionDetailsFromDb(
     convStepIndexMap.set(step.stepIndex, idx + 1);
   });
 
-  const dbSteps = result.steps.map(s => ({
+  const dbSteps = result.steps.map((s) => ({
     step_index: s.stepIndex,
     type: s.type,
     source: s.source,
@@ -912,7 +823,7 @@ export async function getSessionDetailsFromDb(
     tool_calls: s.toolCalls,
     created_at: s.createdAt,
     is_undone: Boolean(s.isUndone || (s as any).is_undone),
-    conversation_step_index: convStepIndexMap.get(s.stepIndex) ?? null
+    conversation_step_index: convStepIndexMap.get(s.stepIndex) ?? null,
   }));
 
   return {
@@ -925,7 +836,7 @@ export async function getSessionDetailsFromDb(
     second_prompt: session.secondPrompt,
     parent_id: session.parentId || null,
     chunks: dbChunks,
-    steps: dbSteps
+    steps: dbSteps,
   };
 }
 
@@ -985,7 +896,9 @@ function analyzeSteps(steps: StepData[]): StepAnalysis {
         step.toolArgs || "",
         step.toolResult || "",
         step.errorMessage || "",
-      ].filter(Boolean).join(" ");
+      ]
+        .filter(Boolean)
+        .join(" ");
     } else if (step.category === "system") {
       contextText = step.content || "";
     } else {
@@ -1084,7 +997,10 @@ function simulateCaching(steps: StepData[], stepContextTokens: number[], stepThi
     if (!isPlannerModelCall(step, i, steps)) continue;
 
     // The context size presented to the model at step i is all accumulated preceding active steps
-    const currentContextTokens = Math.max(stepContextTokens[activeStartIndex] || 0, sumTokens(stepContextTokens, activeStartIndex, i));
+    const currentContextTokens = Math.max(
+      stepContextTokens[activeStartIndex] || 0,
+      sumTokens(stepContextTokens, activeStartIndex, i),
+    );
 
     cumulativeInputTokens += currentContextTokens;
     if (currentContextTokens > peakContextSize) {
@@ -1097,7 +1013,10 @@ function simulateCaching(steps: StepData[], stepContextTokens: number[], stepThi
     if (lastModelCallIndex === -1 || lastModelCallIndex < activeStartIndex) {
       miss = currentContextTokens;
     } else {
-      const prevContextTokens = Math.max(stepContextTokens[activeStartIndex] || 0, sumTokens(stepContextTokens, activeStartIndex, lastModelCallIndex + 1));
+      const prevContextTokens = Math.max(
+        stepContextTokens[activeStartIndex] || 0,
+        sumTokens(stepContextTokens, activeStartIndex, lastModelCallIndex + 1),
+      );
       hit = Math.min(prevContextTokens, currentContextTokens);
       miss = Math.max(0, currentContextTokens - prevContextTokens);
     }
@@ -1111,7 +1030,16 @@ function simulateCaching(steps: StepData[], stepContextTokens: number[], stepThi
 
   const currentContextSize = sumTokens(stepContextTokens, activeStartIndex, steps.length);
 
-  return { cumulativeInputTokens, cacheHitTokens, cacheMissTokens, estimatedOutputTokens, lastModelCallIndex, peakContextSize, currentContextSize, checkpointsCount };
+  return {
+    cumulativeInputTokens,
+    cacheHitTokens,
+    cacheMissTokens,
+    estimatedOutputTokens,
+    lastModelCallIndex,
+    peakContextSize,
+    currentContextSize,
+    checkpointsCount,
+  };
 }
 
 function computeSingleSessionMetrics(sessionId: string, session: any, steps: StepData[]): SessionBenchmarkMetrics {
@@ -1198,13 +1126,11 @@ function computeSingleSessionMetrics(sessionId: string, session: any, steps: Ste
     checkpointsCount,
     estimatedOutputTokens,
     errorStepsCount,
-    hasDetailedSteps
+    hasDetailedSteps,
   };
 }
 
-export async function computeSessionBenchmarks(
-  sessionIds: string[]
-): Promise<SessionBenchmarkMetrics[]> {
+export async function computeSessionBenchmarks(sessionIds: string[]): Promise<SessionBenchmarkMetrics[]> {
   const store = getStore();
   const metricsList: SessionBenchmarkMetrics[] = [];
 
@@ -1227,17 +1153,17 @@ export async function computeSessionBenchmarks(
       let totalDur = 0;
 
       for (const turn of turns) {
-        cumOutput += (turn.outputTokens ?? 0);
-        cumThinking += (turn.thinkingTokens ?? 0);
-        toolCnt += (turn.toolCount ?? 0);
-        errCnt += (turn.errorCount ?? 0);
-        totalDur += (turn.durationMs ?? 0);
+        cumOutput += turn.outputTokens ?? 0;
+        cumThinking += turn.thinkingTokens ?? 0;
+        toolCnt += turn.toolCount ?? 0;
+        errCnt += turn.errorCount ?? 0;
+        totalDur += turn.durationMs ?? 0;
       }
 
       if (metrics.cumulativeInputTokens === 0) {
         let cumInput = 0;
         for (const turn of turns) {
-          cumInput += (turn.inputTokens ?? 0);
+          cumInput += turn.inputTokens ?? 0;
         }
         if (cumInput > 0) {
           metrics.cumulativeInputTokens = cumInput;
@@ -1246,7 +1172,8 @@ export async function computeSessionBenchmarks(
           metrics.cacheHitTokens = Math.max(0, cumInput - (turns[0].inputTokens ?? 0));
           metrics.cacheMissTokens = cumInput - metrics.cacheHitTokens;
           metrics.cacheHitRate = (metrics.cacheHitTokens / cumInput) * 100;
-          metrics.estimatedCostSavings = (1 - (metrics.cacheMissTokens + 0.1 * metrics.cacheHitTokens) / cumInput) * 100;
+          metrics.estimatedCostSavings =
+            (1 - (metrics.cacheMissTokens + 0.1 * metrics.cacheHitTokens) / cumInput) * 100;
         }
       }
 
@@ -1269,26 +1196,7 @@ export async function computeSessionBenchmarks(
   return metricsList;
 }
 
-function incrementToolStats(toolCallsStr: string, stats: Record<string, number>): void {
-  try {
-    const calls = JSON.parse(toolCallsStr);
-    if (!Array.isArray(calls)) return;
-    for (const call of calls) {
-      let name = call.name || "unknown";
-      if (name === "call_mcp_tool" && call.args) {
-        const server = call.args.ServerName || "unknown";
-        const tool = call.args.ToolName || "unknown";
-        name = `${server}/${tool}`;
-      }
-      name = name.replaceAll("\\", "").replaceAll('"', "").trim();
-      stats[name] = (stats[name] || 0) + 1;
-    }
-  } catch {}
-}
-
-export async function getToolUsageStats(
-  options: ToolUsageStatsOptions = {}
-): Promise<ToolUsageReport> {
+export async function getToolUsageStats(options: ToolUsageStatsOptions = {}): Promise<ToolUsageReport> {
   const store = getStore();
   return store.getToolUsageStats(options);
 }
@@ -1309,7 +1217,7 @@ export interface StepContextPoint {
 export function generateInteractiveContextChartHtml(
   sessionId: string,
   sessionTitle: string,
-  steps: StepData[]
+  steps: StepData[],
 ): string {
   if (!steps || steps.length === 0) {
     return `<!DOCTYPE html><html><body><h1>No steps recorded for session: ${sessionId}</h1></body></html>`;
@@ -1350,9 +1258,13 @@ export function generateInteractiveContextChartHtml(
     }
 
     const contentRaw = step.content || step.thinking || step.toolResult || step.toolArgs || "";
-    const previewStr = contentRaw.slice(0, 150).replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+    const previewStr = contentRaw
+      .slice(0, 150)
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;");
 
-    let tag = step.category ? step.category.toUpperCase() : (step.type || "STEP");
+    let tag = step.category ? step.category.toUpperCase() : step.type || "STEP";
     if (isCheckpoint) tag = "CHECKPOINT";
     if (isConversational) tag = "USER";
     if (step.category === "execution" && step.toolName) tag = `TOOL (${step.toolName})`;
@@ -1367,7 +1279,7 @@ export function generateInteractiveContextChartHtml(
       isConversational,
       isCheckpoint,
       contentPreview: previewStr,
-      createdAt: step.createdAt
+      createdAt: step.createdAt,
     });
   }
 
@@ -1435,8 +1347,12 @@ export function generateInteractiveContextChartHtml(
     }
   }
 
-  const polylineCoords = points.map((p, idx) => `${getX(idx).toFixed(1)},${getY(p.cumulativeContextSize).toFixed(1)}`).join(" ");
-  const outputPolylineCoords = points.map((p, idx) => `${getX(idx).toFixed(1)},${getY(p.cumulativeOutputTokens).toFixed(1)}`).join(" ");
+  const polylineCoords = points
+    .map((p, idx) => `${getX(idx).toFixed(1)},${getY(p.cumulativeContextSize).toFixed(1)}`)
+    .join(" ");
+  const outputPolylineCoords = points
+    .map((p, idx) => `${getX(idx).toFixed(1)},${getY(p.cumulativeOutputTokens).toFixed(1)}`)
+    .join(" ");
   const firstX = getX(0).toFixed(1);
   const lastX = getX(points.length - 1).toFixed(1);
   const baselineY = (chartHeight - paddingBottom).toFixed(1);
@@ -1516,7 +1432,9 @@ export function generateInteractiveContextChartHtml(
       parts.push(`File: ${step.filePath}`);
     }
     if (step.status) {
-      parts.push(`Status: ${step.status}${step.exitCode !== undefined && step.exitCode !== null ? ` (exit: ${step.exitCode})` : ""}`);
+      parts.push(
+        `Status: ${step.status}${step.exitCode !== undefined && step.exitCode !== null ? ` (exit: ${step.exitCode})` : ""}`,
+      );
     }
     if (step.toolDurationMs) {
       parts.push(`Duration: ${step.toolDurationMs}ms`);
@@ -1546,22 +1464,24 @@ export function generateInteractiveContextChartHtml(
     return "";
   }
 
-  const pointsDataJson = JSON.stringify(points.map((p, idx) => ({
-    idx,
-    cx: Number(getX(idx).toFixed(1)),
-    cy: Number(getY(p.cumulativeContextSize).toFixed(1)),
-    stepIndex: p.stepIndex,
-    type: p.type,
-    source: p.source,
-    tokens: p.tokens,
-    context: p.cumulativeContextSize,
-    outputContext: p.cumulativeOutputTokens,
-    isCkpt: p.isCheckpoint,
-    isConv: p.isConversational,
-    preview: p.contentPreview,
-    fullContent: formatStepFullContent(steps[idx]),
-    createdAt: p.createdAt ? new Date(p.createdAt).toLocaleString() : "N/A"
-  })));
+  const pointsDataJson = JSON.stringify(
+    points.map((p, idx) => ({
+      idx,
+      cx: Number(getX(idx).toFixed(1)),
+      cy: Number(getY(p.cumulativeContextSize).toFixed(1)),
+      stepIndex: p.stepIndex,
+      type: p.type,
+      source: p.source,
+      tokens: p.tokens,
+      context: p.cumulativeContextSize,
+      outputContext: p.cumulativeOutputTokens,
+      isCkpt: p.isCheckpoint,
+      isConv: p.isConversational,
+      preview: p.contentPreview,
+      fullContent: formatStepFullContent(steps[idx]),
+      createdAt: p.createdAt ? new Date(p.createdAt).toLocaleString() : "N/A",
+    })),
+  );
   const pointsDataB64 = Buffer.from(pointsDataJson, "utf-8").toString("base64");
 
   return `<!DOCTYPE html>

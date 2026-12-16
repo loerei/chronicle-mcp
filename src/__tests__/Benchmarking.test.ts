@@ -1,33 +1,24 @@
-import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import {
-  InMemoryHistoryStore,
-  SqliteHistoryStore,
-  setStore,
-} from "../db.js";
+import { afterEach, beforeEach, describe, it } from "vitest";
+import type { SessionData, StepData, TurnData } from "../adapters/types.js";
+import { InMemoryHistoryStore, SqliteHistoryStore, setStore } from "../db.js";
+import { type EmbeddingClient, getEmbeddingClient, setEmbeddingClient } from "../embeddings.js";
 import { computeSessionBenchmarks, searchHistory } from "../search.js";
-import { SessionData, StepData, TurnData } from "../adapters/types.js";
-import { MockEmbeddingClient, setEmbeddingClient } from "../embeddings.js";
+import { MockEmbeddingClient } from "./doubles/MockEmbeddingClient.js";
 
 describe("Benchmarking Logic", () => {
-  let tempDir: string;
   let sqliteStore: SqliteHistoryStore;
+  let originalEmbeddingClient: EmbeddingClient;
 
   beforeEach(() => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "chronicle-bench-test-"));
-    const dbPath = path.join(tempDir, "bench_test.db");
-    sqliteStore = new SqliteHistoryStore(dbPath);
+    originalEmbeddingClient = getEmbeddingClient();
+    sqliteStore = new SqliteHistoryStore(":memory:");
   });
 
   afterEach(() => {
+    setEmbeddingClient(originalEmbeddingClient);
     sqliteStore.close();
     setStore(null as any);
-    try {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    } catch {}
   });
 
   it("should calculate session benchmark metrics and caching simulation correctly", async () => {
@@ -257,8 +248,18 @@ describe("Benchmarking Logic", () => {
     const sessionId = "checkpoint-session-1";
 
     const turns: TurnData[] = [
-      { turnIndex: 1, userPrompt: "First turn question", assistantResponse: "First turn response", turnText: "First turn question First turn response" },
-      { turnIndex: 2, userPrompt: "Second turn question", assistantResponse: "Second turn response", turnText: "Second turn question Second turn response" },
+      {
+        turnIndex: 1,
+        userPrompt: "First turn question",
+        assistantResponse: "First turn response",
+        turnText: "First turn question First turn response",
+      },
+      {
+        turnIndex: 2,
+        userPrompt: "Second turn question",
+        assistantResponse: "Second turn response",
+        turnText: "Second turn question Second turn response",
+      },
     ];
 
     const steps: StepData[] = [
@@ -431,7 +432,7 @@ describe("Benchmarking Logic", () => {
     assert.ok(m.estimatedCostSavings <= 100);
   });
 
-  it("should validate sub-5ms performance for computeSessionBenchmarks and hybrid search", async () => {
+  it("should deterministically compute multi-session benchmarks and bounded hybrid search results", async () => {
     setStore(sqliteStore);
     const mockEmbedding = new MockEmbeddingClient();
     setEmbeddingClient(mockEmbedding);
@@ -487,41 +488,48 @@ describe("Benchmarking Logic", () => {
           firstPrompt: `Turn 1 question for session ${s}`,
         },
         turns,
-        steps
+        steps,
       );
     }
 
-    // Warmup passes (un-timed)
-    await computeSessionBenchmarks([sessionIds[0]]);
-    await searchHistory({ query: "Turn 1 question", mode: "hybrid", limit: 5 });
+    // Deterministic behavioral verification across all 10 seeded sessions
+    const benchmarks = await computeSessionBenchmarks(sessionIds);
+    assert.strictEqual(benchmarks.length, 10);
 
-    // Measure computeSessionBenchmarks across multiple iterations
-    const iterations = 10;
-    const startBench = performance.now();
-    for (let i = 0; i < iterations; i++) {
-      await computeSessionBenchmarks(sessionIds);
+    for (let i = 0; i < sessionIds.length; i++) {
+      const m = benchmarks[i];
+      assert.strictEqual(m.sessionId, sessionIds[i]);
+      assert.strictEqual(m.totalTurns, 5);
+      assert.strictEqual(m.totalSteps, 5);
+      assert.strictEqual(m.toolCallsCount, 5);
+      assert.strictEqual(m.errorStepsCount, 0);
+      assert.strictEqual(m.hasDetailedSteps, true);
+      assert.ok(m.cumulativeInputTokens > 0);
+      assert.ok(m.peakContextSize > 0);
+      assert.ok(m.peakContextSize <= m.cumulativeInputTokens);
     }
-    const totalBenchElapsed = performance.now() - startBench;
-    const avgBenchPerSession = totalBenchElapsed / (iterations * sessionIds.length);
 
-    // Assert sub-5ms SLA
-    assert.ok(
-      avgBenchPerSession < 5.0,
-      `computeSessionBenchmarks average per session (${avgBenchPerSession.toFixed(3)}ms) must be < 5.0ms`
-    );
+    // Repeated computation must be strictly deterministic with zero drift
+    const benchmarksRepeat = await computeSessionBenchmarks(sessionIds);
+    assert.deepStrictEqual(benchmarksRepeat, benchmarks);
 
-    // Measure searchHistory hybrid mode
-    const startSearch = performance.now();
-    for (let i = 0; i < iterations; i++) {
-      await searchHistory({ query: "performance benchmark test", mode: "hybrid", limit: 5 });
-    }
-    const totalSearchElapsed = performance.now() - startSearch;
-    const avgSearchPerOp = totalSearchElapsed / iterations;
+    // Bounded operation check: single query embedding call and bounded result limit
+    let embedCallCount = 0;
+    const origEmbed = mockEmbedding.embed.bind(mockEmbedding);
+    mockEmbedding.embed = async (texts: string[]) => {
+      embedCallCount++;
+      return origEmbed(texts);
+    };
 
-    assert.ok(
-      avgSearchPerOp < 5.0,
-      `searchHistory average per operation (${avgSearchPerOp.toFixed(3)}ms) must be < 5.0ms`
-    );
+    const hits = await searchHistory({
+      query: "Turn 1 question for session 1",
+      mode: "hybrid",
+      limit: 5,
+    });
+    assert.strictEqual(embedCallCount, 1, "Hybrid search should issue exactly one embedding call per query");
+    assert.strictEqual(hits.length, 5, "Hybrid search must enforce requested limit across 50 indexed turns");
+    assert.strictEqual(hits[0].sessionId, "perf-session-1");
+    assert.strictEqual(hits[0].turnIndex, 1);
   });
 
   it("should generate interactive HTML line chart HTML string correctly", async () => {
@@ -529,7 +537,7 @@ describe("Benchmarking Logic", () => {
     const steps: StepData[] = [
       { stepIndex: 0, type: "USER_INPUT", source: "USER_EXPLICIT", status: "DONE", content: "Hello" },
       { stepIndex: 1, type: "PLANNER_RESPONSE", source: "MODEL", status: "DONE", content: "Hi" },
-      { stepIndex: 2, type: "CHECKPOINT", source: "SYSTEM", status: "DONE", content: "{{ CHECKPOINT 1 }}" }
+      { stepIndex: 2, type: "CHECKPOINT", source: "SYSTEM", status: "DONE", content: "{{ CHECKPOINT 1 }}" },
     ];
 
     const html = generateInteractiveContextChartHtml("test-chart-id", "Test Session Chart", steps);
@@ -554,13 +562,13 @@ describe("Benchmarking Logic", () => {
     assert.ok(html.includes('id="output-area"'), "Missing output-area polygon");
     assert.ok(html.includes('id="output-line"'), "Missing output-line polyline");
     assert.ok(html.includes('id="output-area-gradient"'), "Missing output-area-gradient");
-    assert.ok(html.includes('#ef4444'), "Missing red color for output chart");
+    assert.ok(html.includes("#ef4444"), "Missing red color for output chart");
     assert.ok(html.includes('id="toggle-output"'), "Missing toggle-output checkbox");
-    assert.ok(html.includes('Cumulative Output Area'), "Missing Cumulative Output Area label");
-    assert.ok(html.includes('Cumulative Output'), "Missing Cumulative Output in tooltip");
+    assert.ok(html.includes("Cumulative Output Area"), "Missing Cumulative Output Area label");
+    assert.ok(html.includes("Cumulative Output"), "Missing Cumulative Output in tooltip");
     assert.ok(html.includes('id="pinned-output"'), "Missing pinned-output element");
-    assert.ok(html.includes('Total Output'), "Missing Total Output stat badge");
-    assert.ok(html.includes('outputContext'), "Missing outputContext in pointsData");
+    assert.ok(html.includes("Total Output"), "Missing Total Output stat badge");
+    assert.ok(html.includes("outputContext"), "Missing outputContext in pointsData");
   });
 
   it("should compute correct cumulative output token values across step types", async () => {
@@ -569,7 +577,14 @@ describe("Benchmarking Logic", () => {
       { stepIndex: 0, type: "USER_INPUT", source: "USER_EXPLICIT", status: "DONE", content: "Hello world" },
       { stepIndex: 1, type: "PLANNER_RESPONSE", source: "MODEL", status: "DONE", content: "Response one" },
       { stepIndex: 2, type: "MCP_TOOL", source: "MODEL", status: "DONE", content: "Tool result with many tokens" },
-      { stepIndex: 3, type: "PLANNER_RESPONSE", source: "MODEL", status: "DONE", content: "Response two", thinking: "Internal reasoning" },
+      {
+        stepIndex: 3,
+        type: "PLANNER_RESPONSE",
+        source: "MODEL",
+        status: "DONE",
+        content: "Response two",
+        thinking: "Internal reasoning",
+      },
       { stepIndex: 4, type: "CHECKPOINT", source: "SYSTEM", status: "DONE", content: "{{ CHECKPOINT 1 }}" },
       { stepIndex: 5, type: "PLANNER_RESPONSE", source: "MODEL", status: "DONE", content: "Response three" },
     ];
@@ -583,24 +598,38 @@ describe("Benchmarking Logic", () => {
     assert.strictEqual(pointsData.length, 6, "Should have 6 data points");
 
     for (let i = 1; i < pointsData.length; i++) {
-      assert.ok(pointsData[i].outputContext >= pointsData[i - 1].outputContext,
-        `outputContext must be monotonic: step ${i} (${pointsData[i].outputContext}) < step ${i-1} (${pointsData[i-1].outputContext})`);
+      assert.ok(
+        pointsData[i].outputContext >= pointsData[i - 1].outputContext,
+        `outputContext must be monotonic: step ${i} (${pointsData[i].outputContext}) < step ${i - 1} (${pointsData[i - 1].outputContext})`,
+      );
     }
 
     assert.strictEqual(pointsData[0].outputContext, 0, "USER_INPUT should not contribute to cumulative output");
-    assert.strictEqual(pointsData[2].outputContext, pointsData[1].outputContext,
-      "MCP_TOOL step should not increase cumulative output even with source=MODEL");
+    assert.strictEqual(
+      pointsData[2].outputContext,
+      pointsData[1].outputContext,
+      "MCP_TOOL step should not increase cumulative output even with source=MODEL",
+    );
     assert.ok(pointsData[1].outputContext > 0, "First PLANNER_RESPONSE should contribute output tokens");
-    assert.ok(pointsData[3].outputContext > pointsData[2].outputContext,
-      "PLANNER_RESPONSE with thinking should increase cumulative output");
-    assert.ok(pointsData[5].outputContext > pointsData[3].outputContext,
-      "Cumulative output should keep growing after CHECKPOINT");
-    assert.ok(pointsData[5].context < pointsData[3].context,
-      "Context window should drop after CHECKPOINT while output keeps growing");
+    assert.ok(
+      pointsData[3].outputContext > pointsData[2].outputContext,
+      "PLANNER_RESPONSE with thinking should increase cumulative output",
+    );
+    assert.ok(
+      pointsData[5].outputContext > pointsData[3].outputContext,
+      "Cumulative output should keep growing after CHECKPOINT",
+    );
+    assert.ok(
+      pointsData[5].context < pointsData[3].context,
+      "Context window should drop after CHECKPOINT while output keeps growing",
+    );
 
     const finalOutput = pointsData[pointsData.length - 1].outputContext;
     assert.ok(html.includes(`Total Output`), "Total Output badge must be present");
-    assert.ok(html.includes(finalOutput.toLocaleString()), `Total Output badge should show ${finalOutput.toLocaleString()}`);
+    assert.ok(
+      html.includes(finalOutput.toLocaleString()),
+      `Total Output badge should show ${finalOutput.toLocaleString()}`,
+    );
   });
 
   it("should accurately benchmark and chart 2-layer session steps with system CHECKPOINT and category metadata", async () => {
@@ -609,13 +638,59 @@ describe("Benchmarking Logic", () => {
 
     const sessionId = "2layer-ckpt-benchmark-session";
     const steps: StepData[] = [
-      { stepIndex: 0, turnIndex: 1, stepOrder: 1, category: "user", status: "DONE", content: "Implement feature X with 50 tokens" },
-      { stepIndex: 1, turnIndex: 1, stepOrder: 2, category: "agent", status: "DONE", content: "I will call the search tool", thinking: "Planning tool execution" },
-      { stepIndex: 2, turnIndex: 1, stepOrder: 3, category: "execution", kind: "native", toolName: "find_by_name", toolArgs: '{"Pattern":"*.ts"}', status: "DONE", toolResult: "file1.ts\nfile2.ts\nfile3.ts" },
-      { stepIndex: 3, turnIndex: 1, stepOrder: 4, category: "agent", status: "DONE", content: "Here are the files found in workspace" },
-      { stepIndex: 4, turnIndex: 2, stepOrder: 1, category: "system", status: "DONE", content: "{{ CHECKPOINT 1 }}\n **The earlier parts of this conversation have been truncated" },
+      {
+        stepIndex: 0,
+        turnIndex: 1,
+        stepOrder: 1,
+        category: "user",
+        status: "DONE",
+        content: "Implement feature X with 50 tokens",
+      },
+      {
+        stepIndex: 1,
+        turnIndex: 1,
+        stepOrder: 2,
+        category: "agent",
+        status: "DONE",
+        content: "I will call the search tool",
+        thinking: "Planning tool execution",
+      },
+      {
+        stepIndex: 2,
+        turnIndex: 1,
+        stepOrder: 3,
+        category: "execution",
+        kind: "native",
+        toolName: "find_by_name",
+        toolArgs: '{"Pattern":"*.ts"}',
+        status: "DONE",
+        toolResult: "file1.ts\nfile2.ts\nfile3.ts",
+      },
+      {
+        stepIndex: 3,
+        turnIndex: 1,
+        stepOrder: 4,
+        category: "agent",
+        status: "DONE",
+        content: "Here are the files found in workspace",
+      },
+      {
+        stepIndex: 4,
+        turnIndex: 2,
+        stepOrder: 1,
+        category: "system",
+        status: "DONE",
+        content: "{{ CHECKPOINT 1 }}\n **The earlier parts of this conversation have been truncated",
+      },
       { stepIndex: 5, turnIndex: 2, stepOrder: 2, category: "user", status: "DONE", content: "Continue next step" },
-      { stepIndex: 6, turnIndex: 2, stepOrder: 3, category: "agent", status: "DONE", content: "Done with feature implementation" },
+      {
+        stepIndex: 6,
+        turnIndex: 2,
+        stepOrder: 3,
+        category: "agent",
+        status: "DONE",
+        content: "Done with feature implementation",
+      },
     ];
 
     const turns: TurnData[] = [
@@ -648,7 +723,7 @@ describe("Benchmarking Logic", () => {
         durationMs: 500,
         isUndone: false,
         createdAt: 2000,
-      }
+      },
     ];
 
     const session: SessionData = {

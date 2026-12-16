@@ -32,3 +32,8 @@ When asked to read, query, summarize, or search past conversations, sessions, to
 - **Prefix Lookup**: Pass short hex session prefixes (minimum 6 chars, e.g. `105081dd`) to any tool accepting `sessionId`.
 - **Default to Compact Formats**: Use the default 1-line Markdown format or `detailLevel: "compact"` for initial exploration. Escalate to `detailLevel: "full"` only when inspecting exact tool inputs/outputs.
 - **Direct File Export**: Use `output: "<path>"` when writing or inspecting large transcripts or benchmark reports to avoid polluting conversation context tokens.
+
+## Releases & Changelog
+- Every PR modifying source code or `package.json` MUST add `.changes/<slug>.md` with frontmatter `bump: patch | minor | major` and a brief summary (skip only with `skip-changelog`; edit or delete an existing pending fragment if superseding or fixing an unreleased change).
+- Never manually bump `package.json` versions or edit `CHANGELOG.md` during feature PRs; run `pnpm run release:bump` and push tag `v<version>` to trigger CI publish.
+- See [docs/release-policy.md](docs/release-policy.md) for net-diff changelog rules and npm OIDC Trusted Publishing settings.

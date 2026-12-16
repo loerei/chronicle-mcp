@@ -3,13 +3,7 @@ export interface ChronicleGuideArgs {
   topics?: string | string[];
 }
 
-export type ChronicleGuideTopic =
-  | "general"
-  | "search"
-  | "artifacts"
-  | "subagents"
-  | "benchmarks"
-  | "debug_errors";
+export type ChronicleGuideTopic = "general" | "search" | "artifacts" | "subagents" | "benchmarks" | "debug_errors";
 
 export interface NormalizedTopicResult {
   validTopics: ChronicleGuideTopic[];
@@ -48,9 +42,7 @@ export function normalizeTopics(args?: ChronicleGuideArgs): NormalizedTopicResul
     extractTokens(args.topics);
   }
 
-  const sanitizedTokens = rawTokens
-    .map((t) => t.trim().toLowerCase())
-    .filter((t) => t.length > 0);
+  const sanitizedTokens = rawTokens.map((t) => t.trim().toLowerCase()).filter((t) => t.length > 0);
 
   // Expand "all" keyword
   const expandedTokens: string[] = [];
@@ -408,9 +400,7 @@ export function handleChronicleGuide(args?: ChronicleGuideArgs): any {
   if (invalidTopics.length > 0) {
     const invalidList = invalidTopics.join(", ");
     const isSingleGeneralDefault =
-      validTopics.length === 1 &&
-      validTopics[0] === "general" &&
-      !JSON.stringify(args || "").includes("general");
+      validTopics.length === 1 && validTopics[0] === "general" && !JSON.stringify(args || "").includes("general");
 
     if (isSingleGeneralDefault) {
       fullContent = `> [!NOTE]\n> Unrecognized topic(s): "${invalidList}". Defaulting to "general" overview. Available topics: general, search, artifacts, subagents, benchmarks, debug_errors, all.\n\n${fullContent}`;

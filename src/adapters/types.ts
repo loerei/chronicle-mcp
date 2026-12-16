@@ -98,9 +98,7 @@ export interface GranularDetailLevel {
   system?: TranscriptComponentDetailLevel;
 }
 
-export type TranscriptDetailLevel =
-  | TranscriptComponentDetailLevel
-  | GranularDetailLevel;
+export type TranscriptDetailLevel = TranscriptComponentDetailLevel | GranularDetailLevel;
 
 export interface ToolFilterOptions {
   name?: string | string[];
@@ -261,7 +259,6 @@ export interface SessionBenchmarkMetrics {
   errorStepsCount: number;
   hasDetailedSteps: boolean;
 }
-
 
 export interface ArtifactDescriptor {
   sessionId: string;

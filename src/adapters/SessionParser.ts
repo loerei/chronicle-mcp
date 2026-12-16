@@ -1,5 +1,5 @@
 import { getEncoding, type Tiktoken } from "js-tiktoken";
-import { SessionData, TurnData, StepData, ChunkData, SessionLifecycle } from "./types.js";
+import type { ChunkData, SessionData, SessionLifecycle, StepData, TurnData } from "./types.js";
 
 // Top-level pre-compiled regular expressions for prompt sanitization
 const RE_ADDITIONAL_METADATA = /<ADDITIONAL_METADATA\b[^>]*>[\s\S]*?<\/ADDITIONAL_METADATA>/gi;
@@ -70,14 +70,7 @@ const FILE_ARG_KEYS = [
   "TargetPath",
 ];
 
-const DIR_ARG_KEYS = [
-  "Cwd",
-  "cwd",
-  "DirectoryPath",
-  "directoryPath",
-  "SearchPath",
-  "search_path",
-];
+const DIR_ARG_KEYS = ["Cwd", "cwd", "DirectoryPath", "directoryPath", "SearchPath", "search_path"];
 
 function sanitizePath(raw: string): string | null {
   if (typeof raw !== "string") return null;
@@ -219,13 +212,32 @@ function inferToolKind(toolName: string, serverName?: string): ParserToolKind {
   const lowerTool = (toolName || "").toLowerCase();
   const lowerServer = (serverName || "").toLowerCase();
 
-  if (lowerServer === "github" || lowerServer === "google-workspace" || lowerServer === "patchitright" || lowerServer === "chronicle" || lowerServer === "jcodemunch" || lowerServer === "jdocmunch" || lowerServer === "sonarqube" || lowerServer === "chrome-devtools-mcp") {
+  if (
+    lowerServer === "github" ||
+    lowerServer === "google-workspace" ||
+    lowerServer === "patchitright" ||
+    lowerServer === "chronicle" ||
+    lowerServer === "jcodemunch" ||
+    lowerServer === "jdocmunch" ||
+    lowerServer === "sonarqube" ||
+    lowerServer === "chrome-devtools-mcp"
+  ) {
     return "mcp";
   }
-  if (lowerTool === "run_command" || lowerTool === "execute_command" || lowerTool === "bash" || lowerTool === "terminal") {
+  if (
+    lowerTool === "run_command" ||
+    lowerTool === "execute_command" ||
+    lowerTool === "bash" ||
+    lowerTool === "terminal"
+  ) {
     return "command";
   }
-  if (lowerTool === "invoke_subagent" || lowerTool === "send_message" || lowerTool === "spawn_subagent" || lowerTool === "manage_subagents") {
+  if (
+    lowerTool === "invoke_subagent" ||
+    lowerTool === "send_message" ||
+    lowerTool === "spawn_subagent" ||
+    lowerTool === "manage_subagents"
+  ) {
     return "subagent";
   }
   if (lowerServer || lowerTool.startsWith("mcp_")) {
@@ -247,7 +259,13 @@ const KNOWN_SERVERS = [
   "chrome_devtools_mcp",
 ];
 
-function parseToolCallMeta(call: any): { toolName: string; serverName?: string; kind: "mcp" | "command" | "native" | "subagent"; filePath?: string; toolArgs?: string } {
+function parseToolCallMeta(call: any): {
+  toolName: string;
+  serverName?: string;
+  kind: "mcp" | "command" | "native" | "subagent";
+  filePath?: string;
+  toolArgs?: string;
+} {
   let rawName: string = call.name || call.tool_name || call.ToolName || "";
   let serverName: string | undefined = call.server_name || call.ServerName || undefined;
   const args = call.args || call.arguments || call.Arguments || {};
@@ -304,7 +322,12 @@ export class SessionParser {
     return `Composer ${composerId.slice(0, 8)}`;
   }
 
-  private static parseSubagentMetadata(call: any, subagentIds: string[], currentSessionId?: string, parentId?: string): void {
+  private static parseSubagentMetadata(
+    call: any,
+    subagentIds: string[],
+    currentSessionId?: string,
+    parentId?: string,
+  ): void {
     const args = call.args || call.arguments || call.Arguments || {};
     const toolName = call.name || call.tool_name || call.ToolName || "";
 
@@ -312,7 +335,9 @@ export class SessionParser {
       if (Array.isArray(args.Subagents)) {
         for (const sub of args.Subagents) {
           if (sub?.conversationId) {
-            const cleanId = String(sub.conversationId).replace(/^["']|["']$/g, "").trim();
+            const cleanId = String(sub.conversationId)
+              .replace(/^["']|["']$/g, "")
+              .trim();
             if (cleanId && cleanId !== currentSessionId) {
               subagentIds.push(cleanId);
             }
@@ -473,8 +498,7 @@ export class SessionParser {
         stepType === "CHECKPOINT" ||
         (raw.content &&
           typeof raw.content === "string" &&
-          (raw.content.startsWith("{{ CHECKPOINT") ||
-            raw.content.startsWith("# Resuming from a compaction")))
+          (raw.content.startsWith("{{ CHECKPOINT") || raw.content.startsWith("# Resuming from a compaction")))
       ) {
         activeTurn.steps.push({
           stepIndex,
@@ -579,38 +603,60 @@ export class SessionParser {
         stepType === "COMMAND" ||
         stepType === "INVOKE_SUBAGENT" ||
         stepType === "TOOL_RESULT" ||
-        (activeTurn.pendingCalls.length > 0 && (stepType === "GENERIC" || !stepType) && raw.content && stepType !== "CHECKPOINT" && stepType !== "SYSTEM_MESSAGE") ||
+        (activeTurn.pendingCalls.length > 0 &&
+          (stepType === "GENERIC" || !stepType) &&
+          raw.content &&
+          stepType !== "CHECKPOINT" &&
+          stepType !== "SYSTEM_MESSAGE") ||
         (stepSource === "SYSTEM" && raw.content && stepType !== "CHECKPOINT" && stepType !== "SYSTEM_MESSAGE");
 
       if (isExecutionEvent) {
-        let matchedCall: PendingToolCall | undefined = undefined;
+        let matchedCall: PendingToolCall | undefined;
 
         // Try to match a pending tool call from activeTurn.pendingCalls
         const eventToolName = raw.tool_name || raw.name || undefined;
         let matchIdx = -1;
 
         if (eventToolName) {
-          matchIdx = activeTurn.pendingCalls.findIndex(c => c.toolName === eventToolName || eventToolName.endsWith(c.toolName));
+          matchIdx = activeTurn.pendingCalls.findIndex(
+            (c) => c.toolName === eventToolName || eventToolName.endsWith(c.toolName),
+          );
         } else if (stepType === "COMMAND") {
-          matchIdx = activeTurn.pendingCalls.findIndex(c => c.kind === "command" || c.toolName === "run_command" || c.toolName === "execute_command");
+          matchIdx = activeTurn.pendingCalls.findIndex(
+            (c) => c.kind === "command" || c.toolName === "run_command" || c.toolName === "execute_command",
+          );
         } else if (stepType === "MCP_TOOL") {
-          matchIdx = activeTurn.pendingCalls.findIndex(c => c.kind === "mcp" || c.kind === "native");
+          matchIdx = activeTurn.pendingCalls.findIndex((c) => c.kind === "mcp" || c.kind === "native");
         } else if (stepType === "INVOKE_SUBAGENT") {
-          matchIdx = activeTurn.pendingCalls.findIndex(c => c.kind === "subagent");
+          matchIdx = activeTurn.pendingCalls.findIndex((c) => c.kind === "subagent");
         } else if (stepType === "GENERIC" || !stepType) {
           // Heuristic matching based on content signatures for GENERIC events
           if (raw.content && typeof raw.content === "string") {
             if (raw.content.includes("File Path:")) {
-              const fileIdx = activeTurn.pendingCalls.findIndex(c => c.filePath && raw.content.includes(c.filePath));
-              matchIdx = fileIdx >= 0 ? fileIdx : activeTurn.pendingCalls.findIndex(c => c.toolName === "view_file" || c.toolName === "write_to_file" || c.toolName === "replace_file_content");
+              const fileIdx = activeTurn.pendingCalls.findIndex((c) => c.filePath && raw.content.includes(c.filePath));
+              matchIdx =
+                fileIdx >= 0
+                  ? fileIdx
+                  : activeTurn.pendingCalls.findIndex(
+                      (c) =>
+                        c.toolName === "view_file" ||
+                        c.toolName === "write_to_file" ||
+                        c.toolName === "replace_file_content",
+                    );
             } else if (raw.content.includes("Message sent to")) {
-              matchIdx = activeTurn.pendingCalls.findIndex(c => c.toolName === "send_message");
+              matchIdx = activeTurn.pendingCalls.findIndex((c) => c.toolName === "send_message");
             } else if (raw.content.includes("Tool is running as a background task") || raw.content.includes("Timer:")) {
-              matchIdx = activeTurn.pendingCalls.findIndex(c => c.toolName === "schedule" || c.kind === "command");
+              matchIdx = activeTurn.pendingCalls.findIndex((c) => c.toolName === "schedule" || c.kind === "command");
             } else if (raw.content.includes("active subagent(s)")) {
-              matchIdx = activeTurn.pendingCalls.findIndex(c => c.toolName === "manage_subagents");
-            } else if (raw.content.includes("Empty directory") || raw.content.includes("Total lines:") || raw.content.includes("Found ")) {
-              matchIdx = activeTurn.pendingCalls.findIndex(c => c.toolName === "list_dir" || c.toolName === "find_by_name" || c.toolName === "grep_search");
+              matchIdx = activeTurn.pendingCalls.findIndex((c) => c.toolName === "manage_subagents");
+            } else if (
+              raw.content.includes("Empty directory") ||
+              raw.content.includes("Total lines:") ||
+              raw.content.includes("Found ")
+            ) {
+              matchIdx = activeTurn.pendingCalls.findIndex(
+                (c) => c.toolName === "list_dir" || c.toolName === "find_by_name" || c.toolName === "grep_search",
+              );
             }
           }
           if (matchIdx < 0 && activeTurn.pendingCalls.length > 0) {
@@ -631,16 +677,16 @@ export class SessionParser {
           exitCode = 1;
         }
 
-        let errorMessage: string | undefined = undefined;
+        let errorMessage: string | undefined;
         if (stepStatus === "ERROR") {
-          errorMessage = raw.error || raw.error_message || (exitCode !== 0 ? `Process exited with code ${exitCode}` : undefined);
+          errorMessage =
+            raw.error || raw.error_message || (exitCode !== 0 ? `Process exited with code ${exitCode}` : undefined);
         }
 
-        let subagentSessionId: string | undefined = undefined;
+        let subagentSessionId: string | undefined;
         if (raw.content && typeof raw.content === "string") {
           const regex = /"conversationId"\s*:\s*"([^"]+)"/g;
-          let match: RegExpExecArray | null;
-          while ((match = regex.exec(raw.content)) !== null) {
+          for (const match of raw.content.matchAll(regex)) {
             const cleanId = match[1].replace(/^["']|["']$/g, "").trim();
             if (cleanId && cleanId !== sessionId) {
               subagentSessionId = cleanId;
@@ -649,13 +695,14 @@ export class SessionParser {
           }
         }
 
-        const toolName = matchedCall?.toolName || raw.tool_name || (stepType === "COMMAND" ? "run_command" : "mcp_tool");
+        const toolName =
+          matchedCall?.toolName || raw.tool_name || (stepType === "COMMAND" ? "run_command" : "mcp_tool");
         const serverName = matchedCall?.serverName || raw.server_name || undefined;
         const kind = matchedCall?.kind || inferToolKind(toolName, serverName);
         const filePath = matchedCall?.filePath || undefined;
         const toolArgs = matchedCall?.toolArgs || undefined;
 
-        let toolDurationMs: number | undefined = undefined;
+        let toolDurationMs: number | undefined;
         if (matchedCall?.createdAt && rawCreatedAt && rawCreatedAt >= matchedCall.createdAt) {
           toolDurationMs = rawCreatedAt - matchedCall.createdAt;
         }
@@ -730,7 +777,7 @@ export class SessionParser {
 
     for (const t of turns) {
       // Determine if turn is undone (if all steps in turn are undone)
-      const hasActiveSteps = t.steps.some(s => !s.isUndone);
+      const hasActiveSteps = t.steps.some((s) => !s.isUndone);
       const isTurnUndone = t.steps.length > 0 ? !hasActiveSteps : t.isUndone;
       t.isUndone = isTurnUndone;
 
@@ -741,12 +788,15 @@ export class SessionParser {
       const outputTokens = countTokens(assistantCombined);
       const thinkingTokens = countTokens(t.thinkingBlocks.join("\n"));
 
-      const executionSteps = t.steps.filter(s => s.category === "execution");
+      const executionSteps = t.steps.filter((s) => s.category === "execution");
       const toolCount = executionSteps.length;
-      const errorCount = executionSteps.filter(s => s.status === "ERROR" || (s.exitCode && s.exitCode !== 0)).length;
+      const errorCount = executionSteps.filter((s) => s.status === "ERROR" || (s.exitCode && s.exitCode !== 0)).length;
 
-      const stepTimestamps = t.steps.map(s => s.createdAt).filter((ts): ts is number => typeof ts === "number" && !Number.isNaN(ts));
-      const durationMs = stepTimestamps.length >= 2 ? Math.max(0, Math.max(...stepTimestamps) - Math.min(...stepTimestamps)) : 0;
+      const stepTimestamps = t.steps
+        .map((s) => s.createdAt)
+        .filter((ts): ts is number => typeof ts === "number" && !Number.isNaN(ts));
+      const durationMs =
+        stepTimestamps.length >= 2 ? Math.max(0, Math.max(...stepTimestamps) - Math.min(...stepTimestamps)) : 0;
 
       const turnObj: TurnData = {
         turnIndex: t.turnIndex,
@@ -777,19 +827,24 @@ export class SessionParser {
     }
 
     // Compute active metrics (strictly where !isUndone)
-    const activeTurns = finalTurns.filter(t => !t.isUndone);
-    const activeSteps = allStepsFlat.filter(s => !s.isUndone);
+    const activeTurns = finalTurns.filter((t) => !t.isUndone);
+    const activeSteps = allStepsFlat.filter((s) => !s.isUndone);
 
     const totalTurns = activeTurns.length;
     const totalSteps = activeSteps.length;
-    const totalTokens = activeTurns.reduce((sum, t) => sum + (t.inputTokens || 0) + (t.outputTokens || 0) + (t.thinkingTokens || 0), 0);
+    const totalTokens = activeTurns.reduce(
+      (sum, t) => sum + (t.inputTokens || 0) + (t.outputTokens || 0) + (t.thinkingTokens || 0),
+      0,
+    );
 
     const firstPrompt = activeTurns[0]?.userPrompt || finalTurns[0]?.userPrompt || "";
     const secondPrompt = activeTurns[1]?.userPrompt || finalTurns[1]?.userPrompt || "";
     const title = this.getSessionTitle(sessionId, localTitleMap, firstPrompt);
 
-    const allTimestamps = allStepsFlat.map(s => s.createdAt).filter((ts): ts is number => typeof ts === "number" && !Number.isNaN(ts));
-    const lastActiveAt = allTimestamps.length > 0 ? Math.max(...allTimestamps) : (sessionCreatedAt || Date.now());
+    const allTimestamps = allStepsFlat
+      .map((s) => s.createdAt)
+      .filter((ts): ts is number => typeof ts === "number" && !Number.isNaN(ts));
+    const lastActiveAt = allTimestamps.length > 0 ? Math.max(...allTimestamps) : sessionCreatedAt || Date.now();
 
     // Determine session lifecycle state
     let lifecycle: SessionLifecycle = {
@@ -884,12 +939,14 @@ export class SessionParser {
 
         // Look ahead for AI response
         let assistantText = "";
-        let assistantThinking: string | undefined = undefined;
+        let assistantThinking: string | undefined;
         let stepOrderCounter = 2;
 
         if (i + 1 < conversation.length) {
           const nextMsg = conversation[i + 1];
-          const nextIsAI = nextMsg && (nextMsg.type === 2 || nextMsg.type === "ai" || nextMsg.sender === "ai" || nextMsg.sender === "assistant");
+          const nextIsAI =
+            nextMsg &&
+            (nextMsg.type === 2 || nextMsg.type === "ai" || nextMsg.sender === "ai" || nextMsg.sender === "assistant");
           if (nextIsAI) {
             assistantText = nextMsg.text || "";
             if (nextMsg.thinking) {
@@ -919,9 +976,11 @@ export class SessionParser {
               const kind = isCommand ? "command" : "mcp";
               const status = nextMsg.toolFormerData.status === "completed" ? "DONE" : "ERROR";
               const toolResult = nextMsg.toolFormerData.result || nextMsg.toolFormerData.error || undefined;
-              let toolArgs: string | undefined = undefined;
+              let toolArgs: string | undefined;
               try {
-                toolArgs = nextMsg.toolFormerData.params ? JSON.stringify(JSON.parse(nextMsg.toolFormerData.params)) : undefined;
+                toolArgs = nextMsg.toolFormerData.params
+                  ? JSON.stringify(JSON.parse(nextMsg.toolFormerData.params))
+                  : undefined;
               } catch {
                 toolArgs = nextMsg.toolFormerData.params;
               }
@@ -952,9 +1011,9 @@ export class SessionParser {
         const outputTokens = countTokens(assistantText);
         const thinkingTokens = countTokens(assistantThinking);
 
-        const executionSteps = turnSteps.filter(s => s.category === "execution");
+        const executionSteps = turnSteps.filter((s) => s.category === "execution");
         const toolCount = executionSteps.length;
-        const errorCount = executionSteps.filter(s => s.status === "ERROR").length;
+        const errorCount = executionSteps.filter((s) => s.status === "ERROR").length;
 
         turns.push({
           turnIndex: turnCounter,
@@ -992,9 +1051,14 @@ export class SessionParser {
 
     const totalTurns = turns.length;
     const totalSteps = allSteps.length;
-    const totalTokens = turns.reduce((sum, t) => sum + (t.inputTokens || 0) + (t.outputTokens || 0) + (t.thinkingTokens || 0), 0);
+    const totalTokens = turns.reduce(
+      (sum, t) => sum + (t.inputTokens || 0) + (t.outputTokens || 0) + (t.thinkingTokens || 0),
+      0,
+    );
 
-    const stepTimestamps = allSteps.map(s => s.createdAt).filter((t): t is number => typeof t === "number" && !Number.isNaN(t));
+    const stepTimestamps = allSteps
+      .map((s) => s.createdAt)
+      .filter((t): t is number => typeof t === "number" && !Number.isNaN(t));
     const lastActiveAt = stepTimestamps.length > 0 ? Math.max(...stepTimestamps) : defaultCreatedAt;
 
     return {

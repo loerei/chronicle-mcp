@@ -1,36 +1,26 @@
-import { Server } from "@modelcontextprotocol/sdk/server/index.js"; // NOSONAR
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import {
-  CallToolRequestSchema,
-  ListToolsRequestSchema,
-} from "@modelcontextprotocol/sdk/types.js";
-import { fileURLToPath } from "node:url";
-import path from "node:path";
+#!/usr/bin/env node
 import fs from "node:fs";
 import os from "node:os";
-import { getStore, getDb, type StepCategory } from "./db.js";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js"; // NOSONAR
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { ADAPTERS } from "./adapters/index.js";
-import type {
-  TurnData,
-  SessionRelationshipNode,
-  SessionRelationshipResult,
-} from "./adapters/types.js";
+import type { SessionRelationshipNode, SessionRelationshipResult, TurnData } from "./adapters/types.js";
+import { getDb, getStore, type StepCategory } from "./db.js";
 import { getEmbeddingClient } from "./embeddings.js";
-import {
-  searchHistory,
-  queryTranscript,
-  getSessionDetailsFromDb,
-  computeSessionBenchmarks,
-  getToolUsageStats,
-  generateInteractiveContextChartHtml,
-} from "./search.js";
-import {
-  formatListSessionsMarkdown,
-  formatToolUsageStatsMarkdown,
-  projectFields,
-} from "./presentation.js";
-import { ProgressReporter, ProgressNotify } from "./progress.js";
 import { handleChronicleGuide } from "./guide.js";
+import { formatListSessionsMarkdown, formatToolUsageStatsMarkdown, projectFields } from "./presentation.js";
+import { type ProgressNotify, ProgressReporter } from "./progress.js";
+import {
+  computeSessionBenchmarks,
+  generateInteractiveContextChartHtml,
+  getSessionDetailsFromDb,
+  getToolUsageStats,
+  queryTranscript,
+  searchHistory,
+} from "./search.js";
 
 export { handleChronicleGuide } from "./guide.js";
 
@@ -39,17 +29,11 @@ let activeSync: Promise<void> | null = null;
 type ScopeType = "workspace" | "all";
 
 export function isAutoSyncEnabled(): boolean {
-  return (
-    process.env.CHRONICLE_AUTO_SYNC === "true" ||
-    process.argv.includes("--auto-sync")
-  );
+  return process.env.CHRONICLE_AUTO_SYNC === "true" || process.argv.includes("--auto-sync");
 }
 
 export function isLegacyToolsEnabled(): boolean {
-  return (
-    process.env.CHRONICLE_ENABLE_LEGACY_TOOLS === "true" ||
-    process.argv.includes("--enable-legacy-tools")
-  );
+  return process.env.CHRONICLE_ENABLE_LEGACY_TOOLS === "true" || process.argv.includes("--enable-legacy-tools");
 }
 
 let hasLoggedKillswitchNotice = false;
@@ -65,7 +49,7 @@ export function isProgressiveDisclosureEnabled(): boolean {
     if (["false", "0", "off", "no"].includes(clean)) {
       if (!hasLoggedKillswitchNotice) {
         process.stderr.write(
-          `[Chronicle MCP] Operational kill-switch active: Progressive disclosure defaults disabled. Reverting to legacy JSON output.\n`
+          `[Chronicle MCP] Operational kill-switch active: Progressive disclosure defaults disabled. Reverting to legacy JSON output.\n`,
         );
         hasLoggedKillswitchNotice = true;
       }
@@ -129,7 +113,10 @@ export async function syncSingleSession(s: any, store: any): Promise<boolean> {
       store.saveSession(s, turns, steps);
       return true;
     } catch (e: any) {
-      console.error(`[Chronicle MCP] Failed to persist legacy session "${s.title}" (${s.id}) to store:`, e?.message || e);
+      console.error(
+        `[Chronicle MCP] Failed to persist legacy session "${s.title}" (${s.id}) to store:`,
+        e?.message || e,
+      );
       return false;
     }
   }
@@ -158,7 +145,10 @@ export async function syncSingleSession(s: any, store: any): Promise<boolean> {
       store.save(s);
       return true;
     } catch (e: any) {
-      console.error(`[Chronicle MCP] Failed to persist legacy chunk session "${s.title}" (${s.id}) to store:`, e?.message || e);
+      console.error(
+        `[Chronicle MCP] Failed to persist legacy chunk session "${s.title}" (${s.id}) to store:`,
+        e?.message || e,
+      );
       return false;
     }
   }
@@ -181,8 +171,11 @@ export async function syncHistory(force: boolean = false, reporter?: ProgressRep
   activeSync = (async () => {
     const startTime = Date.now();
     const store = getStore();
-    const isForceFull = force || process.env.CHRONICLE_FORCE_FULL_SYNC === "true" || process.env.CHRONICLE_DISABLE_STAT_CACHE === "true";
-    console.error(`[Chronicle MCP] Syncing history from registered adapters...${isForceFull ? " (force full sync)" : ""}`);
+    const isForceFull =
+      force || process.env.CHRONICLE_FORCE_FULL_SYNC === "true" || process.env.CHRONICLE_DISABLE_STAT_CACHE === "true";
+    console.error(
+      `[Chronicle MCP] Syncing history from registered adapters...${isForceFull ? " (force full sync)" : ""}`,
+    );
 
     let cachedStats: Map<string, { logMtime: number; logSize: number }> | undefined;
     if (!isForceFull) {
@@ -219,7 +212,9 @@ export async function syncHistory(force: boolean = false, reporter?: ProgressRep
     }
     reporter?.finish("Sync completed!");
     const durationMs = Date.now() - startTime;
-    console.error(`[Chronicle MCP] Sync completed in ${durationMs}ms (scanned: ${scannedCount}, indexed: ${indexedCount})`);
+    console.error(
+      `[Chronicle MCP] Sync completed in ${durationMs}ms (scanned: ${scannedCount}, indexed: ${indexedCount})`,
+    );
   })();
 
   try {
@@ -230,7 +225,8 @@ export async function syncHistory(force: boolean = false, reporter?: ProgressRep
 }
 
 // Initialize MCP Server
-const server = new Server( // NOSONAR
+export const server = new Server(
+  // NOSONAR
   {
     name: "chronicle-mcp",
     version: "1.0.0",
@@ -239,7 +235,7 @@ const server = new Server( // NOSONAR
     capabilities: {
       tools: {},
     },
-  }
+  },
 );
 
 // Shared schema definition for conversation step slicing and sorting to avoid SonarCloud duplication
@@ -281,15 +277,7 @@ export function getMcpToolDefinitions(): any[] {
         properties: {
           topic: {
             type: "string",
-            enum: [
-              "general",
-              "search",
-              "artifacts",
-              "subagents",
-              "benchmarks",
-              "debug_errors",
-              "all",
-            ],
+            enum: ["general", "search", "artifacts", "subagents", "benchmarks", "debug_errors", "all"],
             description:
               "Targeted workflow topic to retrieve specialized recipes and guidelines. Supports comma-delimited strings (e.g. 'search,benchmarks'). Default: 'general'.",
           },
@@ -297,18 +285,9 @@ export function getMcpToolDefinitions(): any[] {
             type: "array",
             items: {
               type: "string",
-              enum: [
-                "general",
-                "search",
-                "artifacts",
-                "subagents",
-                "benchmarks",
-                "debug_errors",
-                "all",
-              ],
+              enum: ["general", "search", "artifacts", "subagents", "benchmarks", "debug_errors", "all"],
             },
-            description:
-              "Optional list of topics to combine in a single guide response.",
+            description: "Optional list of topics to combine in a single guide response.",
           },
         },
       },
@@ -334,8 +313,7 @@ export function getMcpToolDefinitions(): any[] {
           },
           hasErrors: {
             type: "boolean",
-            description:
-              "Filter sessions containing errors (true) or clean error-free sessions (false).",
+            description: "Filter sessions containing errors (true) or clean error-free sessions (false).",
           },
           limit: {
             type: "number",
@@ -353,8 +331,7 @@ export function getMcpToolDefinitions(): any[] {
           scope: {
             type: "string",
             enum: ["workspace", "all"],
-            description:
-              "Search scope: 'workspace' limits results to the active project; 'all' searches globally.",
+            description: "Search scope: 'workspace' limits results to the active project; 'all' searches globally.",
             default: "all",
           },
           timeRange: {
@@ -365,8 +342,7 @@ export function getMcpToolDefinitions(): any[] {
           sortBy: {
             type: "string",
             enum: ["created", "active"],
-            description:
-              "Sort sessions by: 'created' for creation time; 'active' for latest activity time.",
+            description: "Sort sessions by: 'created' for creation time; 'active' for latest activity time.",
             default: "active",
           },
           format: {
@@ -379,22 +355,16 @@ export function getMcpToolDefinitions(): any[] {
           detailLevel: {
             type: "string",
             enum: ["compact", "full"],
-            description:
-              "Level of detail for JSON output: 'compact' (default essential fields) or 'full'.",
+            description: "Level of detail for JSON output: 'compact' (default essential fields) or 'full'.",
             default: "compact",
           },
           fields: {
-            oneOf: [
-              { type: "string" },
-              { type: "array", items: { type: "string" } },
-            ],
-            description:
-              "Optional array or comma-separated list of field names to project in JSON output mode.",
+            oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
+            description: "Optional array or comma-separated list of field names to project in JSON output mode.",
           },
           maxSnippetChars: {
             type: "number",
-            description:
-              "Maximum character length for session titles in markdown mode (clamped between 20 and 500).",
+            description: "Maximum character length for session titles in markdown mode (clamped between 20 and 500).",
             default: 120,
           },
           output: {
@@ -423,23 +393,20 @@ export function getMcpToolDefinitions(): any[] {
           },
           maxDepth: {
             type: "integer",
-            description:
-              "Maximum depth for recursive child subagent tree graph (1-10, default: 3).",
+            description: "Maximum depth for recursive child subagent tree graph (1-10, default: 3).",
             default: 3,
             minimum: 1,
             maximum: 10,
           },
           includeMandate: {
             type: "boolean",
-            description:
-              "Include raw initial prompt mandate for nodes (default: false to save tokens).",
+            description: "Include raw initial prompt mandate for nodes (default: false to save tokens).",
             default: false,
           },
           format: {
             type: "string",
             enum: ["compact", "json"],
-            description:
-              "Output format: 'compact' (default, token-saving hierarchy tree in markdown) or 'json'.",
+            description: "Output format: 'compact' (default, token-saving hierarchy tree in markdown) or 'json'.",
             default: "compact",
           },
           detailLevel: {
@@ -467,23 +434,19 @@ export function getMcpToolDefinitions(): any[] {
         properties: {
           sessionId: {
             type: "string",
-            description:
-              "Session ID to inspect. If omitted, defaults to the most recent workspace session.",
+            description: "Session ID to inspect. If omitted, defaults to the most recent workspace session.",
           },
           turnIndex: {
             type: "integer",
-            description:
-              "Specific 1-based turn index to retrieve, or negative index (e.g. -1 for latest turn).",
+            description: "Specific 1-based turn index to retrieve, or negative index (e.g. -1 for latest turn).",
           },
           startTurn: {
             type: "integer",
-            description:
-              "Start turn index (inclusive), supports negative indexing (e.g. -3 for last 3 turns).",
+            description: "Start turn index (inclusive), supports negative indexing (e.g. -3 for last 3 turns).",
           },
           endTurn: {
             type: "integer",
-            description:
-              "End turn index (inclusive), supports negative indexing (e.g. -1 for latest turn).",
+            description: "End turn index (inclusive), supports negative indexing (e.g. -1 for latest turn).",
           },
           lastTurns: {
             type: "integer",
@@ -533,26 +496,22 @@ export function getMcpToolDefinitions(): any[] {
           dialogueDetailLevel: {
             type: "string",
             enum: ["compact", "full", "summary"],
-            description:
-              "Explicit override for dialogue detail level ('compact' | 'full' | 'summary').",
+            description: "Explicit override for dialogue detail level ('compact' | 'full' | 'summary').",
           },
           executionsDetailLevel: {
             type: "string",
             enum: ["compact", "full", "summary"],
-            description:
-              "Explicit override for executions detail level ('compact' | 'full' | 'summary').",
+            description: "Explicit override for executions detail level ('compact' | 'full' | 'summary').",
           },
           thinkingDetailLevel: {
             type: "string",
             enum: ["compact", "full", "summary"],
-            description:
-              "Explicit override for thinking detail level ('compact' | 'full' | 'summary').",
+            description: "Explicit override for thinking detail level ('compact' | 'full' | 'summary').",
           },
           systemDetailLevel: {
             type: "string",
             enum: ["compact", "full", "summary"],
-            description:
-              "Explicit override for system events detail level ('compact' | 'full' | 'summary').",
+            description: "Explicit override for system events detail level ('compact' | 'full' | 'summary').",
           },
           include: {
             type: "array",
@@ -560,22 +519,17 @@ export function getMcpToolDefinitions(): any[] {
               type: "string",
               enum: ["dialogue", "thinking", "executions", "system_events"],
             },
-            description:
-              "Array masks to conditionally include dialogue, thinking, executions, or system_events.",
+            description: "Array masks to conditionally include dialogue, thinking, executions, or system_events.",
           },
           filePath: {
             type: "string",
-            description:
-              "Filter execution steps touching a specific file path or basename.",
+            description: "Filter execution steps touching a specific file path or basename.",
           },
           toolFilter: {
             type: "object",
             properties: {
               name: {
-                oneOf: [
-                  { type: "string" },
-                  { type: "array", items: { type: "string" } },
-                ],
+                oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
                 description: "Filter by tool name or array of tool names.",
               },
               server: {
@@ -593,8 +547,7 @@ export function getMcpToolDefinitions(): any[] {
                 description: "Filter by execution kind.",
               },
             },
-            description:
-              "Filter execution steps by tool name, server, status, or kind.",
+            description: "Filter execution steps by tool name, server, status, or kind.",
           },
           includeSubtree: {
             type: "boolean",
@@ -609,8 +562,7 @@ export function getMcpToolDefinitions(): any[] {
           },
           maxResultChars: {
             type: "integer",
-            description:
-              "Safety truncation limit for individual execution payloads. Default: 2500.",
+            description: "Safety truncation limit for individual execution payloads. Default: 2500.",
             default: 2500,
           },
           output: {
@@ -623,8 +575,7 @@ export function getMcpToolDefinitions(): any[] {
     },
     {
       name: "get_session_artifacts",
-      description:
-        "Retrieve markdown artifacts (walkthrough.md, implementation_plan.md, task.md) for a session.",
+      description: "Retrieve markdown artifacts (walkthrough.md, implementation_plan.md, task.md) for a session.",
       inputSchema: {
         type: "object",
         properties: {
@@ -659,8 +610,7 @@ export function getMcpToolDefinitions(): any[] {
         properties: {
           query: {
             type: "string",
-            description:
-              "Search query text, symbol, error code, or natural language question.",
+            description: "Search query text, symbol, error code, or natural language question.",
           },
           mode: {
             type: "string",
@@ -677,8 +627,7 @@ export function getMcpToolDefinitions(): any[] {
           scope: {
             type: "string",
             enum: ["workspace", "all"],
-            description:
-              "Search scope: 'workspace' limits to active project; 'all' searches globally.",
+            description: "Search scope: 'workspace' limits to active project; 'all' searches globally.",
             default: "workspace",
           },
           projectPath: {
@@ -702,8 +651,7 @@ export function getMcpToolDefinitions(): any[] {
               },
               onlyUserPrompts: {
                 type: "boolean",
-                description:
-                  "Restricts keyword search match strictly to user_prompt column.",
+                description: "Restricts keyword search match strictly to user_prompt column.",
               },
               timeRange: {
                 type: "string",
@@ -722,22 +670,16 @@ export function getMcpToolDefinitions(): any[] {
           detailLevel: {
             type: "string",
             enum: ["compact", "full"],
-            description:
-              "Level of detail for JSON output: 'compact' (default essential fields) or 'full'.",
+            description: "Level of detail for JSON output: 'compact' (default essential fields) or 'full'.",
             default: "compact",
           },
           fields: {
-            oneOf: [
-              { type: "string" },
-              { type: "array", items: { type: "string" } },
-            ],
-            description:
-              "Optional array or comma-separated list of field names to project in JSON output mode.",
+            oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
+            description: "Optional array or comma-separated list of field names to project in JSON output mode.",
           },
           maxSnippetChars: {
             type: "number",
-            description:
-              "Maximum character length for snippets in markdown mode (clamped between 20 and 500).",
+            description: "Maximum character length for snippets in markdown mode (clamped between 20 and 500).",
             default: 120,
           },
           output: {
@@ -768,8 +710,7 @@ export function getMcpToolDefinitions(): any[] {
           scope: {
             type: "string",
             enum: ["workspace", "all"],
-            description:
-              "Search scope: 'workspace' limits results to the active project; 'all' searches globally.",
+            description: "Search scope: 'workspace' limits results to the active project; 'all' searches globally.",
             default: "all",
           },
           timeRange: {
@@ -793,8 +734,7 @@ export function getMcpToolDefinitions(): any[] {
     },
     {
       name: "get_session_benchmarks",
-      description:
-        "Compare duration, tool calls, token usage, and errors across sessions.",
+      description: "Compare duration, tool calls, token usage, and errors across sessions.",
       inputSchema: {
         type: "object",
         properties: {
@@ -857,8 +797,7 @@ export function getMcpToolDefinitions(): any[] {
     tools.push(
       {
         name: "get_session_details",
-        description:
-          "[Legacy Wrapper] Retrieve conversational history and steps of a specific session.",
+        description: "[Legacy Wrapper] Retrieve conversational history and steps of a specific session.",
         inputSchema: {
           type: "object",
           properties: {
@@ -893,8 +832,7 @@ export function getMcpToolDefinitions(): any[] {
       },
       {
         name: "search_steps",
-        description:
-          "[Legacy Wrapper] Search across indexed steps by text query, step type, status, or tool name.",
+        description: "[Legacy Wrapper] Search across indexed steps by text query, step type, status, or tool name.",
         inputSchema: {
           type: "object",
           properties: {
@@ -912,7 +850,7 @@ export function getMcpToolDefinitions(): any[] {
             includeToolResults: { type: "boolean", default: false },
           },
         },
-      }
+      },
     );
   }
 
@@ -923,11 +861,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
   return { tools: getMcpToolDefinitions() };
 });
 
-export function handleOutputWrite(
-  content: string | object,
-  outputPath?: string,
-  defaultFilename?: string
-): any {
+export function handleOutputWrite(content: string | object, outputPath?: string, defaultFilename?: string): any {
   if (!outputPath) {
     const text = typeof content === "string" ? content : JSON.stringify(content, null, 2);
     return {
@@ -942,7 +876,7 @@ export function handleOutputWrite(
 
   if (typeof outputPath !== "string" || !outputPath.trim() || outputPath.includes("\0")) {
     process.stderr.write(
-      `[Chronicle MCP] [Security] Blocked path traversal attempt in output parameter: "${outputPath}" outside authorized roots.\n`
+      `[Chronicle MCP] [Security] Blocked path traversal attempt in output parameter: "${outputPath}" outside authorized roots.\n`,
     );
     return {
       isError: true,
@@ -970,13 +904,12 @@ export function handleOutputWrite(
 
     const isAuthorized = authorizedRoots.some(
       (root) =>
-        normalizedTargetPath === root ||
-        normalizedTargetPath.startsWith(root.endsWith("/") ? root : `${root}/`)
+        normalizedTargetPath === root || normalizedTargetPath.startsWith(root.endsWith("/") ? root : `${root}/`),
     );
 
     if (!isAuthorized) {
       process.stderr.write(
-        `[Chronicle MCP] [Security] Blocked path traversal attempt in output parameter: "${resolvedPath}" outside authorized roots.\n`
+        `[Chronicle MCP] [Security] Blocked path traversal attempt in output parameter: "${resolvedPath}" outside authorized roots.\n`,
       );
       return {
         isError: true,
@@ -1043,13 +976,9 @@ export async function handleListSessions(args: any): Promise<any> {
     const hasErrors = typeof args?.hasErrors === "boolean" ? args.hasErrors : undefined;
     const rawLimit = args?.limit;
     const limit =
-      typeof rawLimit === "number" && !Number.isNaN(rawLimit)
-        ? Math.max(1, Math.min(Math.floor(rawLimit), 100))
-        : 10;
+      typeof rawLimit === "number" && !Number.isNaN(rawLimit) ? Math.max(1, Math.min(Math.floor(rawLimit), 100)) : 10;
     const offset =
-      typeof args?.offset === "number" && !Number.isNaN(args.offset)
-        ? Math.max(0, Math.floor(args.offset))
-        : undefined;
+      typeof args?.offset === "number" && !Number.isNaN(args.offset) ? Math.max(0, Math.floor(args.offset)) : undefined;
     const projectPath = args?.projectPath as string | undefined;
     const scope = args?.scope as ScopeType | undefined;
     const timeRange = args?.timeRange as string | undefined;
@@ -1171,7 +1100,7 @@ export function formatRelationshipTreeMarkdown(rel: SessionRelationshipResult): 
 
   const curr = rel.current;
   lines.push(
-    `- **Target Session**: [${shortId(curr.id)}](conversation://${curr.id}) (${curr.adapter || "unknown"}, status: ${curr.lifecycle?.status || "completed"}, turns: ${curr.totalTurns ?? 0})`
+    `- **Target Session**: [${shortId(curr.id)}](conversation://${curr.id}) (${curr.adapter || "unknown"}, status: ${curr.lifecycle?.status || "completed"}, turns: ${curr.totalTurns ?? 0})`,
   );
   lines.push(`- **Root Session**: [${shortId(rel.rootSessionId)}](conversation://${rel.rootSessionId})`);
   if (rel.parent) {
@@ -1290,12 +1219,7 @@ export async function handleGetSessionRelationship(args: any): Promise<any> {
     const outputPath = typeof args?.output === "string" ? args.output : undefined;
 
     const store = getStore();
-    const rel = store.getSessionRelationship(
-      sessionId,
-      maxDepth,
-      includeAncestors,
-      includeMandate
-    );
+    const rel = store.getSessionRelationship(sessionId, maxDepth, includeAncestors, includeMandate);
 
     if (!rel) {
       return {
@@ -1334,20 +1258,12 @@ export async function handleGetSessionRelationship(args: any): Promise<any> {
       } else {
         payload = rel;
       }
-      return handleOutputWrite(
-        payload,
-        outputPath,
-        `relationship_${rel.sessionId.slice(0, 8)}_${Date.now()}.json`
-      );
+      return handleOutputWrite(payload, outputPath, `relationship_${rel.sessionId.slice(0, 8)}_${Date.now()}.json`);
     }
 
     // format === "compact"
     const md = formatRelationshipTreeMarkdown(rel);
-    return handleOutputWrite(
-      md,
-      outputPath,
-      `relationship_${rel.sessionId.slice(0, 8)}_${Date.now()}.md`
-    );
+    return handleOutputWrite(md, outputPath, `relationship_${rel.sessionId.slice(0, 8)}_${Date.now()}.md`);
   } catch (e: any) {
     process.stderr.write(`[Chronicle MCP] Tool "get_session_relationship" failed: ${e.message}\n${e.stack}\n`);
     return {
@@ -1372,11 +1288,15 @@ function getStepTypeLabel(step: any, includeCallResults?: boolean): string {
   return ` (\`${step.type}\`)`;
 }
 
-function formatStepToMarkdown(step: any, options?: { includeTimestamps?: boolean; includeCallResults?: boolean }): string {
+function formatStepToMarkdown(
+  step: any,
+  options?: { includeTimestamps?: boolean; includeCallResults?: boolean },
+): string {
   let md = "";
   const isUndone = Boolean(step.is_undone || step.isUndone);
   const undoneBadge = isUndone ? " **[UNDONE / REWOUND]**" : "";
-  const timeStr = (options?.includeTimestamps && step.created_at) ? ` (${new Date(step.created_at).toLocaleString()})` : "";
+  const timeStr =
+    options?.includeTimestamps && step.created_at ? ` (${new Date(step.created_at).toLocaleString()})` : "";
   const convStepIdx = step.conversation_step_index ? ` (Conversation Step ${step.conversation_step_index})` : "";
 
   let body = "";
@@ -1414,7 +1334,11 @@ function formatStepToMarkdown(step: any, options?: { includeTimestamps?: boolean
   if (isUndone) {
     md += `### Step ${step.step_index}${convStepIdx}${undoneBadge}${timeStr}${typeLabel}\n`;
     md += `> [!NOTE]\n> **[UNDONE / REWOUND STEP]** *(This step was superseded by a later turn rollback)*\n>\n`;
-    const quotedBody = body.trim().split("\n").map(line => `> ${line}`).join("\n");
+    const quotedBody = body
+      .trim()
+      .split("\n")
+      .map((line) => `> ${line}`)
+      .join("\n");
     md += `${quotedBody}\n\n`;
   } else {
     md += `### Step ${step.step_index}${convStepIdx}${timeStr}${typeLabel}\n${body}`;
@@ -1522,10 +1446,7 @@ async function handleGetStepDetails(args: any): Promise<any> {
   });
 }
 
-export async function handleGetSessionArtifacts(
-  args: any,
-  brainBaseDir?: string
-): Promise<any> {
+export async function handleGetSessionArtifacts(args: any, brainBaseDir?: string): Promise<any> {
   try {
     const sessionId = args?.sessionId as string;
     if (!sessionId) {
@@ -1543,29 +1464,19 @@ export async function handleGetSessionArtifacts(
     const includeSubtree = args?.includeSubtree === true;
     const artifactNameFilter = args?.artifactName as string | undefined;
     const homedir = os.homedir();
-    const brainDir =
-      brainBaseDir || path.join(homedir, ".gemini", "antigravity", "brain");
+    const brainDir = brainBaseDir || path.join(homedir, ".gemini", "antigravity", "brain");
 
     const store = getStore();
-    const descriptors = store.getArtifactDescriptors(
-      sessionId,
-      includeSubtree,
-      artifactNameFilter
-    );
+    const descriptors = store.getArtifactDescriptors(sessionId, includeSubtree, artifactNameFilter);
 
     // Fallback: If DB had no descriptors for current session, inspect disk
     if (descriptors.length === 0) {
       const sessionDir = path.join(brainDir, sessionId);
       if (fs.existsSync(sessionDir)) {
         try {
-          const diskFiles = fs
-            .readdirSync(sessionDir)
-            .filter((f) => f.endsWith(".md"));
+          const diskFiles = fs.readdirSync(sessionDir).filter((f) => f.endsWith(".md"));
           for (const df of diskFiles) {
-            if (
-              !artifactNameFilter ||
-              df.toLowerCase().includes(artifactNameFilter.toLowerCase())
-            ) {
+            if (!artifactNameFilter || df.toLowerCase().includes(artifactNameFilter.toLowerCase())) {
               descriptors.push({ sessionId, filename: df });
             }
           }
@@ -1596,9 +1507,7 @@ export async function handleGetSessionArtifacts(
       // Sibling directory escape & containment check
       const rel = path.relative(targetSessionDir, targetPath);
       const isContained =
-        !rel.startsWith("..") &&
-        !path.isAbsolute(rel) &&
-        targetPath.startsWith(targetSessionDir + path.sep);
+        !rel.startsWith("..") && !path.isAbsolute(rel) && targetPath.startsWith(targetSessionDir + path.sep);
 
       if (!isContained) {
         md += `## File: ${desc.filename} (Session: ${desc.sessionId})\n\n`;
@@ -1719,9 +1628,7 @@ export async function handleSearchHistory(args: any): Promise<any> {
     const mode = args?.mode as "hybrid" | "semantic" | "keyword" | undefined;
     const rawLimit = args?.limit;
     const limit =
-      typeof rawLimit === "number" && !Number.isNaN(rawLimit)
-        ? Math.max(1, Math.min(Math.floor(rawLimit), 100))
-        : 10;
+      typeof rawLimit === "number" && !Number.isNaN(rawLimit) ? Math.max(1, Math.min(Math.floor(rawLimit), 100)) : 10;
     const projectPath = args?.projectPath as string | undefined;
     const scope = args?.scope as ScopeType | undefined;
     const filter = args?.filter;
@@ -1794,9 +1701,7 @@ export async function handleGetToolUsageStats(args: any): Promise<any> {
   try {
     const rawLimit = args?.limit;
     const limit =
-      typeof rawLimit === "number" && !Number.isNaN(rawLimit)
-        ? Math.max(1, Math.min(Math.floor(rawLimit), 100))
-        : 30;
+      typeof rawLimit === "number" && !Number.isNaN(rawLimit) ? Math.max(1, Math.min(Math.floor(rawLimit), 100)) : 30;
     const projectPath = args?.projectPath as string | undefined;
     const scope = args?.scope as ScopeType | undefined;
     const timeRange = args?.timeRange as string | undefined;
@@ -1805,11 +1710,14 @@ export async function handleGetToolUsageStats(args: any): Promise<any> {
 
     const stats = await getToolUsageStats({ limit, projectPath, scope, timeRange });
 
-    const normalizedStats = stats && stats.summary ? stats : {
-      summary: { totalCalls: 0, totalErrors: 0, overallFailureRate: 0 },
-      tools: [],
-      thrashingTools: [],
-    };
+    const normalizedStats =
+      stats && stats.summary
+        ? stats
+        : {
+            summary: { totalCalls: 0, totalErrors: 0, overallFailureRate: 0 },
+            tools: [],
+            thrashingTools: [],
+          };
 
     if (format === "markdown") {
       const md = formatToolUsageStatsMarkdown(normalizedStats);
@@ -1859,7 +1767,7 @@ export async function handleGetSessionBenchmarks(args: any): Promise<any> {
     const groups = args?.groups as Array<{ name: string; sessionIds: string[] }> | undefined;
 
     const metrics = await computeSessionBenchmarks(sessionIds);
-    const metricsMap = new Map<string, typeof metrics[0]>();
+    const metricsMap = new Map<string, (typeof metrics)[0]>();
     for (const m of metrics) {
       metricsMap.set(m.sessionId, m);
     }
@@ -1899,7 +1807,7 @@ export async function handleGetSessionBenchmarks(args: any): Promise<any> {
             sumCacheMissTokens += m.cacheMissTokens;
             sumPeakContext += m.peakContextSize;
             sumCurrentContext += m.currentContextSize;
-            sumCheckpoints += (m.checkpointsCount ?? 0);
+            sumCheckpoints += m.checkpointsCount ?? 0;
             sumErrors += m.errorStepsCount;
             count++;
           }
@@ -1910,8 +1818,12 @@ export async function handleGetSessionBenchmarks(args: any): Promise<any> {
           const avgToolCalls = (sumToolCalls / count).toFixed(1);
           const avgDuration = durationCount > 0 ? (sumDurationMs / durationCount / 1000).toFixed(1) : "N/A";
           const avgCumInput = Math.round(sumCumulativeInput / count).toLocaleString();
-          const avgCacheHitRate = sumCumulativeInput > 0 ? ((sumCacheHitTokens / sumCumulativeInput) * 100).toFixed(1) : "0.0";
-          const avgCostSavings = sumCumulativeInput > 0 ? ((1 - (sumCacheMissTokens + 0.1 * sumCacheHitTokens) / sumCumulativeInput) * 100).toFixed(1) : "0.0";
+          const avgCacheHitRate =
+            sumCumulativeInput > 0 ? ((sumCacheHitTokens / sumCumulativeInput) * 100).toFixed(1) : "0.0";
+          const avgCostSavings =
+            sumCumulativeInput > 0
+              ? ((1 - (sumCacheMissTokens + 0.1 * sumCacheHitTokens) / sumCumulativeInput) * 100).toFixed(1)
+              : "0.0";
           const avgPeakContext = Math.round(sumPeakContext / count).toLocaleString();
           const avgCurrContext = Math.round(sumCurrentContext / count).toLocaleString();
           md += `| **${g.name}** (${count} sessions) | ${avgSteps} | ${avgToolCalls} | ${avgDuration}s | ${avgCumInput} | ${avgCacheHitRate}% | ${avgCostSavings}% | ${avgPeakContext} | ${avgCurrContext} | ${sumCheckpoints} | ${sumErrors} |\n`;
@@ -1929,7 +1841,7 @@ export async function handleGetSessionBenchmarks(args: any): Promise<any> {
     for (const m of metrics) {
       let groupName = "N/A";
       if (groups) {
-        const g = groups.find(x => x.sessionIds.includes(m.sessionId));
+        const g = groups.find((x) => x.sessionIds.includes(m.sessionId));
         if (g) groupName = g.name;
       }
 
@@ -1950,7 +1862,11 @@ export async function handleGetSessionBenchmarks(args: any): Promise<any> {
         if (sess) {
           const steps = store.getSteps(sess.id, { includeUndone: false });
           const chartHtml = generateInteractiveContextChartHtml(sess.id, sess.title || sess.id, steps);
-          const chartResult = await handleOutputWrite(chartHtml, linechartPath, `context_chart_${sess.id.slice(0, 8)}.html`);
+          const chartResult = await handleOutputWrite(
+            chartHtml,
+            linechartPath,
+            `context_chart_${sess.id.slice(0, 8)}.html`,
+          );
           const writtenText = chartResult.content?.[0]?.text || "";
           md += `> **Interactive Context Window Chart**: ${writtenText}\n\n`;
         }
@@ -1973,11 +1889,7 @@ export async function handleGetSessionBenchmarks(args: any): Promise<any> {
   }
 }
 
-export async function handleCallToolRequest(
-  name: string,
-  args: any,
-  reporter?: ProgressReporter
-): Promise<any> {
+export async function handleCallToolRequest(name: string, args: any, reporter?: ProgressReporter): Promise<any> {
   if (isAutoSyncEnabled() && name !== "sync_history" && name !== "chronicle_guide") {
     await syncHistory(false, reporter);
   }
@@ -2058,12 +1970,23 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   }
 });
 
-const isMain = process.argv[1] && (
-  fileURLToPath(import.meta.url) === path.resolve(process.argv[1]) ||
-  fileURLToPath(import.meta.url).replace(/\.js$/, ".ts") === path.resolve(process.argv[1])
-);
+function isExecutedDirectly(): boolean {
+  if (!process.argv[1]) return false;
+  const modulePath = fileURLToPath(import.meta.url);
+  const entryPath = path.resolve(process.argv[1]);
+  if (modulePath === entryPath || modulePath.replace(/\.js$/, ".ts") === entryPath) {
+    return true;
+  }
+  try {
+    const realModule = fs.realpathSync(modulePath);
+    const realEntry = fs.realpathSync(entryPath);
+    return realModule === realEntry || realModule.replace(/\.js$/, ".ts") === realEntry;
+  } catch {
+    return false;
+  }
+}
 
-if (isMain) {
+if (isExecutedDirectly()) {
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error("[Chronicle MCP] Unified History Server running on stdio transport.");

@@ -4,11 +4,7 @@
  * display a live inline progress bar.
  */
 
-export type ProgressNotify = (
-  progress: number,
-  total: number | null,
-  message: string
-) => Promise<void> | void;
+export type ProgressNotify = (progress: number, total: number | null, message: string) => Promise<void> | void;
 
 export interface ProgressReporterOptions {
   label?: string;

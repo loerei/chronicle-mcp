@@ -1,9 +1,9 @@
 import fs from "node:fs";
-import path from "node:path";
 import os from "node:os";
+import path from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
-import { SessionData, HistoryAdapter } from "./types.js";
 import { SessionParser } from "./SessionParser.js";
+import type { HistoryAdapter, SessionData } from "./types.js";
 
 export class CursorAdapter implements HistoryAdapter {
   readonly name = "cursor";
@@ -29,36 +29,13 @@ export class CursorAdapter implements HistoryAdapter {
     }
 
     const homedir = os.homedir();
-    let dbPath = path.join(
-      homedir,
-      "AppData",
-      "Roaming",
-      "Cursor",
-      "User",
-      "globalStorage",
-      "state.vscdb"
-    );
+    let dbPath = path.join(homedir, "AppData", "Roaming", "Cursor", "User", "globalStorage", "state.vscdb");
 
     if (!fs.existsSync(dbPath)) {
       if (os.platform() === "darwin") {
-        dbPath = path.join(
-          homedir,
-          "Library",
-          "Application Support",
-          "Cursor",
-          "User",
-          "globalStorage",
-          "state.vscdb"
-        );
+        dbPath = path.join(homedir, "Library", "Application Support", "Cursor", "User", "globalStorage", "state.vscdb");
       } else if (os.platform() === "linux") {
-        dbPath = path.join(
-          homedir,
-          ".config",
-          "Cursor",
-          "User",
-          "globalStorage",
-          "state.vscdb"
-        );
+        dbPath = path.join(homedir, ".config", "Cursor", "User", "globalStorage", "state.vscdb");
       }
     }
     return dbPath;
@@ -122,7 +99,7 @@ export class CursorAdapter implements HistoryAdapter {
         path.dirname(path.dirname(dbPath)),
         "workspaceStorage",
         wsId,
-        "workspace.json"
+        "workspace.json",
       );
       if (fs.existsSync(workspaceJsonPath)) {
         try {
@@ -200,19 +177,13 @@ export class CursorAdapter implements HistoryAdapter {
     try {
       // 1. Try cursorDiskKV first
       const diskKVCheck = db
-        .prepare(
-          "SELECT name FROM sqlite_master WHERE type='table' AND name='cursorDiskKV'"
-        )
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='cursorDiskKV'")
         .get() as any;
 
       if (diskKVCheck) {
         // Hoist prepared statement across all composer data rows
         const bubbleStmt = db.prepare("SELECT value FROM cursorDiskKV WHERE key = ?");
-        const rows = db
-          .prepare(
-            "SELECT key, value FROM cursorDiskKV WHERE key LIKE 'composerData:%'"
-          )
-          .all() as any[];
+        const rows = db.prepare("SELECT key, value FROM cursorDiskKV WHERE key LIKE 'composerData:%'").all() as any[];
 
         for (const row of rows) {
           this.parseDiskKVRow(row, bubbleStmt, resolvedDbPath, sessions);
@@ -222,15 +193,13 @@ export class CursorAdapter implements HistoryAdapter {
       // 2. Fall back to ItemTable if no sessions found
       if (sessions.length === 0) {
         const tableCheck = db
-          .prepare(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='ItemTable'"
-          )
+          .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='ItemTable'")
           .get() as any;
 
         if (tableCheck) {
           const rows = db
             .prepare(
-              "SELECT key, value FROM ItemTable WHERE key LIKE 'composer.composerState%' OR key LIKE 'composer.composerStates%'"
+              "SELECT key, value FROM ItemTable WHERE key LIKE 'composer.composerState%' OR key LIKE 'composer.composerStates%'",
             )
             .all() as any[];
 

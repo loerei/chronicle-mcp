@@ -1,9 +1,9 @@
 import fs from "node:fs";
-import path from "node:path";
 import os from "node:os";
-import { SessionData, HistoryAdapter, DiscoverSessionsOptions, SessionInbox, SessionInboxItem } from "./types.js";
-import { ProgressReporter } from "../progress.js";
+import path from "node:path";
+import type { ProgressReporter } from "../progress.js";
 import { SessionParser } from "./SessionParser.js";
+import type { DiscoverSessionsOptions, HistoryAdapter, SessionData, SessionInbox, SessionInboxItem } from "./types.js";
 
 /**
  * Discovers markdown artifacts located in a session brain directory (shallow depth = 1).
@@ -163,9 +163,7 @@ export class AntigravityAdapter implements HistoryAdapter {
     for (const session of sessions) {
       if (Array.isArray(session.subagentIds)) {
         for (const rawChildId of session.subagentIds) {
-          const cleanChildId = (typeof rawChildId === "string" ? rawChildId : "")
-            .replace(/^["']|["']$/g, "")
-            .trim();
+          const cleanChildId = (typeof rawChildId === "string" ? rawChildId : "").replace(/^["']|["']$/g, "").trim();
           if (!cleanChildId || cleanChildId === session.id) continue;
           const child = sessionMap.get(cleanChildId);
           if (child && !child.parentId) {
@@ -211,13 +209,17 @@ export class AntigravityAdapter implements HistoryAdapter {
       }
     }
 
-    console.error(`[Chronicle MCP] [Antigravity] Scanned ${total} session directories: ${skippedCount} unchanged (stat-cached), ${sessions.length} parsed in ${Date.now() - startTime}ms`);
+    console.error(
+      `[Chronicle MCP] [Antigravity] Scanned ${total} session directories: ${skippedCount} unchanged (stat-cached), ${sessions.length} parsed in ${Date.now() - startTime}ms`,
+    );
 
     return sessions;
   }
 
   getInbox(sessionId: string): SessionInbox {
-    const cleanId = String(sessionId).replace(/^["']|["']$/g, "").trim();
+    const cleanId = String(sessionId)
+      .replace(/^["']|["']$/g, "")
+      .trim();
     const uDir = path.join(this.brainDir, cleanId, ".system_generated", "messages", "undelivered");
     if (!fs.existsSync(uDir)) {
       return { pendingCount: 0, undelivered: [] };
@@ -231,7 +233,8 @@ export class AntigravityAdapter implements HistoryAdapter {
         if (fs.existsSync(jsonPath)) {
           try {
             const raw = JSON.parse(fs.readFileSync(jsonPath, "utf8"));
-            const msgText = typeof raw.content === "string" ? raw.content : typeof raw.message === "string" ? raw.message : undefined;
+            const msgText =
+              typeof raw.content === "string" ? raw.content : typeof raw.message === "string" ? raw.message : undefined;
             items.push({
               id: f,
               sender: raw.sender,
@@ -251,13 +254,17 @@ export class AntigravityAdapter implements HistoryAdapter {
     }
   }
 
-  checkMessageDelivery(recipientId: string, messageId?: string, senderId?: string): { isDelivered: boolean; pendingCount: number } {
+  checkMessageDelivery(
+    recipientId: string,
+    messageId?: string,
+    senderId?: string,
+  ): { isDelivered: boolean; pendingCount: number } {
     const inbox = this.getInbox(recipientId);
     let isDelivered = true;
     if (messageId) {
-      isDelivered = !inbox.undelivered.some(item => item.id === messageId);
+      isDelivered = !inbox.undelivered.some((item) => item.id === messageId);
     } else if (senderId) {
-      isDelivered = !inbox.undelivered.some(item => item.sender === senderId);
+      isDelivered = !inbox.undelivered.some((item) => item.sender === senderId);
     } else {
       isDelivered = inbox.pendingCount === 0;
     }
@@ -279,4 +286,3 @@ export function getAntigravityAdapter(): AntigravityAdapter {
 export function setAntigravityAdapter(adapter: AntigravityAdapter | null): void {
   defaultAntigravityAdapter = adapter;
 }
-

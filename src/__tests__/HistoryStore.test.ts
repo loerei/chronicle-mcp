@@ -1,27 +1,12 @@
-import { describe, it, after } from "node:test";
 import assert from "node:assert";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import {
-  InMemoryHistoryStore,
-  SqliteHistoryStore,
-  HistoryStore,
-  initDatabaseSchema,
-} from "../db.js";
-import {
-  SessionData,
-  TurnData,
-  StepData,
-  PerToolStat,
-} from "../adapters/types.js";
-import {
-  vectorToBlob,
-  blobToVector,
-  cosineSimilarityFloat32,
-  EMBEDDING_DIMENSION,
-} from "../embeddings.js";
+import { afterAll, describe, it } from "vitest";
+import type { PerToolStat, SessionData, StepData, TurnData } from "../adapters/types.js";
+import { type HistoryStore, InMemoryHistoryStore, initDatabaseSchema, SqliteHistoryStore } from "../db.js";
+import { EMBEDDING_DIMENSION } from "../embeddings.js";
 
 function createDenseVector(fillValue: number): Float32Array {
   const vec = new Float32Array(EMBEDDING_DIMENSION);
@@ -185,11 +170,46 @@ function runTestSuite(name: string, storeFactory: () => HistoryStore) {
       };
 
       const turns: TurnData[] = [
-        { turnIndex: 1, userPrompt: "Prompt 1", assistantResponse: "Resp 1", turnText: "T1", isUndone: false, createdAt: 1000 },
-        { turnIndex: 2, userPrompt: "Prompt 2 (undone)", assistantResponse: "Resp 2", turnText: "T2", isUndone: true, createdAt: 2000 },
-        { turnIndex: 2, userPrompt: "Prompt 2 (active)", assistantResponse: "Resp 2", turnText: "T2", isUndone: false, createdAt: 3000 },
-        { turnIndex: 3, userPrompt: "Prompt 3", assistantResponse: "Resp 3", turnText: "T3", isUndone: false, createdAt: 4000 },
-        { turnIndex: 4, userPrompt: "Prompt 4", assistantResponse: "Resp 4", turnText: "T4", isUndone: false, createdAt: 5000 },
+        {
+          turnIndex: 1,
+          userPrompt: "Prompt 1",
+          assistantResponse: "Resp 1",
+          turnText: "T1",
+          isUndone: false,
+          createdAt: 1000,
+        },
+        {
+          turnIndex: 2,
+          userPrompt: "Prompt 2 (undone)",
+          assistantResponse: "Resp 2",
+          turnText: "T2",
+          isUndone: true,
+          createdAt: 2000,
+        },
+        {
+          turnIndex: 2,
+          userPrompt: "Prompt 2 (active)",
+          assistantResponse: "Resp 2",
+          turnText: "T2",
+          isUndone: false,
+          createdAt: 3000,
+        },
+        {
+          turnIndex: 3,
+          userPrompt: "Prompt 3",
+          assistantResponse: "Resp 3",
+          turnText: "T3",
+          isUndone: false,
+          createdAt: 4000,
+        },
+        {
+          turnIndex: 4,
+          userPrompt: "Prompt 4",
+          assistantResponse: "Resp 4",
+          turnText: "T4",
+          isUndone: false,
+          createdAt: 5000,
+        },
       ];
 
       store.saveSession(session, turns);
@@ -645,7 +665,7 @@ function runTestSuite(name: string, storeFactory: () => HistoryStore) {
       assert.strictEqual(report.summary.totalErrors, 3);
 
       const patchStat = report.tools.find(
-        (s: PerToolStat) => s.toolName === "patch_file" && s.serverName === "patchitright"
+        (s: PerToolStat) => s.toolName === "patch_file" && s.serverName === "patchitright",
       );
       assert.ok(patchStat);
       assert.strictEqual(patchStat.totalCalls, 3);
@@ -990,7 +1010,7 @@ describe("SqliteHistoryStore Auto-Migration & Schema Introspection", () => {
   });
 });
 
-after(() => {
+afterAll(() => {
   try {
     fs.rmSync(tempDbDir, { recursive: true, force: true });
   } catch {}

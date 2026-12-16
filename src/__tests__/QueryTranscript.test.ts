@@ -1,19 +1,19 @@
-import { describe, it, before, after } from "node:test";
 import assert from "node:assert";
 import fs from "node:fs";
-import path from "node:path";
 import os from "node:os";
+import path from "node:path";
+import { afterAll, beforeAll, describe, it } from "vitest";
+import type { SessionData, StepData, TurnData } from "../adapters/types.js";
 import { SqliteHistoryStore, setStore } from "../db.js";
-import { queryTranscript } from "../search.js";
-import { SessionData, TurnData, StepData } from "../adapters/types.js";
 import { EMBEDDING_DIMENSION } from "../embeddings.js";
+import { queryTranscript } from "../search.js";
 
 describe("QueryTranscript Unit & Integration Suite", () => {
   let dbPath: string;
   let store: SqliteHistoryStore;
   let tempDir: string;
 
-  before(() => {
+  beforeAll(() => {
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "chronicle-query-test-"));
     dbPath = path.join(tempDir, `test_query_transcript_${Date.now()}.db`);
     store = new SqliteHistoryStore(dbPath);
@@ -98,7 +98,7 @@ describe("QueryTranscript Unit & Integration Suite", () => {
     store.saveSession(session, turns, steps);
   });
 
-  after(() => {
+  afterAll(() => {
     try {
       store.close();
     } catch {}
@@ -202,7 +202,7 @@ describe("QueryTranscript Unit & Integration Suite", () => {
 
   it("should export transcript to JSON on disk", async () => {
     const jsonPath = path.join(tempDir, "test_transcript_export.json");
-    const res = await queryTranscript({
+    await queryTranscript({
       sessionId: "sess-query-test-1",
       output: jsonPath,
     });
@@ -214,7 +214,7 @@ describe("QueryTranscript Unit & Integration Suite", () => {
 
   it("should export transcript to Markdown on disk", async () => {
     const mdPath = path.join(tempDir, "test_transcript_export.md");
-    const res = await queryTranscript({
+    await queryTranscript({
       sessionId: "sess-query-test-1",
       output: mdPath,
     });

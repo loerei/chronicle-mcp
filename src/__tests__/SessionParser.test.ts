@@ -1,16 +1,29 @@
-import { describe, it } from "node:test";
 import assert from "node:assert";
 import fs from "node:fs";
-import path from "node:path";
 import os from "node:os";
+import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { SessionParser, cleanUserRequest, countTokens } from "../adapters/SessionParser.js";
+import { afterEach, beforeEach, describe, it } from "vitest";
 import { AntigravityAdapter, discoverBrainArtifacts } from "../adapters/Antigravity.js";
 import { CursorAdapter } from "../adapters/Cursor.js";
-import { InMemoryHistoryStore } from "../db.js";
-import { syncSingleSession } from "../index.js";
+import { ADAPTERS, type DiscoverSessionsOptions, type HistoryAdapter } from "../adapters/index.js";
+import { cleanUserRequest, countTokens, SessionParser } from "../adapters/SessionParser.js";
+import { InMemoryHistoryStore, setStore } from "../db.js";
+import { type EmbeddingClient, getEmbeddingClient, setEmbeddingClient } from "../embeddings.js";
+import { syncHistory, syncSingleSession } from "../index.js";
+import { MockEmbeddingClient } from "./doubles/MockEmbeddingClient.js";
 
 describe("SessionParser Tests (2-Layer Architecture)", () => {
+  let originalEmbeddingClient: EmbeddingClient;
+
+  beforeEach(() => {
+    originalEmbeddingClient = getEmbeddingClient();
+    setEmbeddingClient(new MockEmbeddingClient());
+  });
+
+  afterEach(() => {
+    setEmbeddingClient(originalEmbeddingClient);
+  });
   describe("Prompt Sanitization & cleanUserRequest", () => {
     it("should unwrap <USER_REQUEST> tags while preserving inner prompt and stripping context wrappers", () => {
       const input = `<USER_REQUEST session_id="abc-123">
@@ -82,7 +95,8 @@ Always write clean code
           step_index: 0,
           source: "USER_EXPLICIT",
           status: "DONE",
-          content: "<USER_REQUEST>Initialize database schema</USER_REQUEST><ADDITIONAL_METADATA>Workspace mapping: d:\\Projects\\demo-app</ADDITIONAL_METADATA>",
+          content:
+            "<USER_REQUEST>Initialize database schema</USER_REQUEST><ADDITIONAL_METADATA>Workspace mapping: d:\\Projects\\demo-app</ADDITIONAL_METADATA>",
           created_at: "2026-08-20T10:00:00.000Z",
         }),
         JSON.stringify({
@@ -302,7 +316,7 @@ Always write clean code
       assert.strictEqual(turn.toolCount, 4); // 2 executed + 1 unsolicited + 1 pending
       assert.strictEqual(turn.errorCount, 1);
 
-      const execSteps = turn.steps?.filter(s => s.category === "execution");
+      const execSteps = turn.steps?.filter((s) => s.category === "execution");
       assert.strictEqual(execSteps?.length, 4);
       assert.strictEqual(execSteps![0].status, "DONE");
       assert.strictEqual(execSteps![0].filePath, "d:/Projects/demo/a.ts");
@@ -363,11 +377,11 @@ Always write clean code
       assert.strictEqual(session.turns?.length, 3); // 1 active Turn 1, 1 undone Turn 2, 1 active Turn 3
       assert.strictEqual(session.totalTurns, 2); // only active turns
 
-      const undoneTurn = session.turns!.find(t => t.userPrompt === "Turn 2 undone prompt");
+      const undoneTurn = session.turns!.find((t) => t.userPrompt === "Turn 2 undone prompt");
       assert.ok(undoneTurn);
       assert.strictEqual(undoneTurn.isUndone, true);
 
-      const survivingTurn = session.turns!.find(t => t.userPrompt === "Turn 2 surviving prompt");
+      const survivingTurn = session.turns!.find((t) => t.userPrompt === "Turn 2 surviving prompt");
       assert.ok(survivingTurn);
       assert.strictEqual(survivingTurn.isUndone, false);
     });
@@ -546,7 +560,7 @@ Always write clean code
       const session = SessionParser.parseAntigravity(sessionId, jsonl);
       assert.ok(session);
       const turn = session.turns![0];
-      const execStep = turn.steps?.find(s => s.category === "execution");
+      const execStep = turn.steps?.find((s) => s.category === "execution");
       assert.ok(execStep);
       assert.strictEqual(execStep.toolName, "view_file");
       assert.strictEqual(execStep.status, "DONE");
@@ -622,7 +636,12 @@ Always write clean code
 
         // Session A invokes Session B
         const jsonlA = [
-          JSON.stringify({ type: "USER_INPUT", step_index: 0, content: "Start A", created_at: "2026-08-20T10:00:00.000Z" }),
+          JSON.stringify({
+            type: "USER_INPUT",
+            step_index: 0,
+            content: "Start A",
+            created_at: "2026-08-20T10:00:00.000Z",
+          }),
           JSON.stringify({
             type: "PLANNER_RESPONSE",
             step_index: 1,
@@ -641,7 +660,12 @@ Always write clean code
 
         // Session B invokes Session A (Cycle simulation)
         const jsonlB = [
-          JSON.stringify({ type: "USER_INPUT", step_index: 0, content: "Start B", created_at: "2026-08-20T10:00:00.000Z" }),
+          JSON.stringify({
+            type: "USER_INPUT",
+            step_index: 0,
+            content: "Start B",
+            created_at: "2026-08-20T10:00:00.000Z",
+          }),
           JSON.stringify({
             type: "PLANNER_RESPONSE",
             step_index: 1,
@@ -693,7 +717,7 @@ Always write clean code
             sender: "parent-agent",
             timestamp: "2026-09-05T10:00:00.000Z",
             message: "Please proceed with task 1",
-          })
+          }),
         );
 
         // Marker 2 has no json payload (only marker)
@@ -1038,14 +1062,68 @@ Always write clean code
     it("should respect CHRONICLE_FORCE_FULL_SYNC and CHRONICLE_DISABLE_STAT_CACHE kill-switches", async () => {
       const origForce = process.env.CHRONICLE_FORCE_FULL_SYNC;
       const origDisable = process.env.CHRONICLE_DISABLE_STAT_CACHE;
+      const originalAdapters = [...ADAPTERS];
+
+      const cachedMap = new Map<string, { logMtime: number; logSize: number }>([
+        ["cached-sess-1", { logMtime: 1000, logSize: 256 }],
+      ]);
+      let getSessionLogStatsCalls = 0;
+      const stubStore = new InMemoryHistoryStore();
+      stubStore.getSessionLogStats = () => {
+        getSessionLogStatsCalls++;
+        return cachedMap;
+      };
+
+      const capturedCalls: Array<DiscoverSessionsOptions | undefined> = [];
+      const stubAdapter: HistoryAdapter = {
+        name: "stub-killswitch-adapter",
+        async discoverSessions(options?: any) {
+          capturedCalls.push(options as DiscoverSessionsOptions | undefined);
+          return [];
+        },
+      };
+
+      setStore(stubStore);
+      ADAPTERS.splice(0, ADAPTERS.length, stubAdapter);
 
       try {
-        process.env.CHRONICLE_FORCE_FULL_SYNC = "true";
-        assert.strictEqual(process.env.CHRONICLE_FORCE_FULL_SYNC, "true");
+        // 1. Baseline: both env vars unset -> stat-cache fast path is active
+        delete process.env.CHRONICLE_FORCE_FULL_SYNC;
+        delete process.env.CHRONICLE_DISABLE_STAT_CACHE;
 
+        await syncHistory(false);
+        assert.strictEqual(getSessionLogStatsCalls, 1);
+        assert.strictEqual(capturedCalls.length, 1);
+        assert.strictEqual(capturedCalls[0]?.force, false);
+        assert.strictEqual(capturedCalls[0]?.cachedStats, cachedMap);
+        assert.strictEqual(capturedCalls[0]?.cachedStats?.size, 1);
+
+        // 2. CHRONICLE_FORCE_FULL_SYNC=true -> bypasses stat-cache fast path
+        getSessionLogStatsCalls = 0;
+        capturedCalls.length = 0;
+        process.env.CHRONICLE_FORCE_FULL_SYNC = "true";
+        delete process.env.CHRONICLE_DISABLE_STAT_CACHE;
+
+        await syncHistory(false);
+        assert.strictEqual(getSessionLogStatsCalls, 0);
+        assert.strictEqual(capturedCalls.length, 1);
+        assert.strictEqual(capturedCalls[0]?.force, true);
+        assert.strictEqual(capturedCalls[0]?.cachedStats, undefined);
+
+        // 3. CHRONICLE_DISABLE_STAT_CACHE=true -> bypasses stat-cache fast path
+        getSessionLogStatsCalls = 0;
+        capturedCalls.length = 0;
+        delete process.env.CHRONICLE_FORCE_FULL_SYNC;
         process.env.CHRONICLE_DISABLE_STAT_CACHE = "true";
-        assert.strictEqual(process.env.CHRONICLE_DISABLE_STAT_CACHE, "true");
+
+        await syncHistory(false);
+        assert.strictEqual(getSessionLogStatsCalls, 0);
+        assert.strictEqual(capturedCalls.length, 1);
+        assert.strictEqual(capturedCalls[0]?.force, true);
+        assert.strictEqual(capturedCalls[0]?.cachedStats, undefined);
       } finally {
+        ADAPTERS.splice(0, ADAPTERS.length, ...originalAdapters);
+        setStore(null as any);
         if (origForce !== undefined) {
           process.env.CHRONICLE_FORCE_FULL_SYNC = origForce;
         } else {

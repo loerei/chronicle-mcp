@@ -1,5 +1,5 @@
-import type { SearchHistoryResult } from "./search.js";
 import type { SessionData, ToolUsageReport } from "./adapters/types.js";
+import type { SearchHistoryResult } from "./search.js";
 
 const FORBIDDEN_PROPERTIES = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -54,23 +54,9 @@ const SESSION_FIELD_WHITELIST = new Set([
   "metadata",
 ]);
 
-const DEFAULT_SEARCH_COMPACT_FIELDS = [
-  "sessionId",
-  "turnIndex",
-  "score",
-  "snippet",
-  "role",
-  "projectPath",
-];
+const DEFAULT_SEARCH_COMPACT_FIELDS = ["sessionId", "turnIndex", "score", "snippet", "role", "projectPath"];
 
-const DEFAULT_SESSION_COMPACT_FIELDS = [
-  "id",
-  "title",
-  "project_path",
-  "total_turns",
-  "total_steps",
-  "role",
-];
+const DEFAULT_SESSION_COMPACT_FIELDS = ["id", "title", "project_path", "total_turns", "total_steps", "role"];
 
 /**
  * Sanitizes multi-line text into a single line and truncates safely without breaking UTF-16 surrogate pairs.
@@ -79,7 +65,10 @@ export function sanitizeSnippet(text?: string | null, maxSnippetChars = 120): st
   if (!text) {
     return "";
   }
-  const clean = text.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+  const clean = text
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
   if (clean.length <= maxSnippetChars) {
     return clean;
   }
@@ -99,7 +88,7 @@ export function formatSearchHistoryMarkdown(
   query: string,
   results: SearchHistoryResult[],
   mode = "hybrid",
-  maxSnippetChars = 120
+  maxSnippetChars = 120,
 ): string {
   if (!results || results.length === 0) {
     return `No matching history turns found for "${query}".`;
@@ -111,7 +100,7 @@ export function formatSearchHistoryMarkdown(
     const item = results[i];
     const shortId = item.sessionId ? item.sessionId.slice(0, 8) : "unknown";
     const turnIndex = item.turnIndex ?? 0;
-    
+
     let scopeLabel = "unknown";
     if (item.role) {
       scopeLabel = `role:${item.role}`;
@@ -135,7 +124,7 @@ export function formatSearchHistoryMarkdown(
 export function formatListSessionsMarkdown(
   sessions: (SessionData & Record<string, any>)[],
   scope = "all",
-  maxSnippetChars = 120
+  maxSnippetChars = 120,
 ): string {
   if (!sessions || sessions.length === 0) {
     return "No indexed sessions found.";
@@ -334,7 +323,7 @@ function resolveFieldValue(item: Record<string, any>, field: string, entityType?
 export function projectFields<T extends Record<string, any>>(
   items: T[],
   fields?: string[] | string | null,
-  entityType?: "search" | "session"
+  entityType?: "search" | "session",
 ): Record<string, any>[] {
   if (!Array.isArray(items) || items.length === 0) {
     return [];
@@ -347,9 +336,7 @@ export function projectFields<T extends Record<string, any>>(
       .map((f) => f.trim())
       .filter(Boolean);
   } else if (Array.isArray(fields)) {
-    requestedFields = fields
-      .map((f) => (typeof f === "string" ? f.trim() : ""))
-      .filter(Boolean);
+    requestedFields = fields.map((f) => (typeof f === "string" ? f.trim() : "")).filter(Boolean);
   }
 
   if (requestedFields.length === 0) {
@@ -373,7 +360,8 @@ export function projectFields<T extends Record<string, any>>(
     });
   }
 
-  const whitelist = entityType === "search" ? SEARCH_FIELD_WHITELIST : entityType === "session" ? SESSION_FIELD_WHITELIST : null;
+  const whitelist =
+    entityType === "search" ? SEARCH_FIELD_WHITELIST : entityType === "session" ? SESSION_FIELD_WHITELIST : null;
   const validFields: string[] = [];
 
   for (const f of requestedFields) {

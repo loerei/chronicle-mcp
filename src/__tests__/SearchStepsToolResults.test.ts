@@ -1,34 +1,20 @@
-import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import {
-  setStore,
-  SqliteHistoryStore,
-  InMemoryHistoryStore,
-  HistoryStore,
-} from "../db.js";
-import { SessionData, TurnData, StepData } from "../adapters/types.js";
+import { afterEach, beforeEach, describe, it } from "vitest";
+import type { SessionData, StepData, TurnData } from "../adapters/types.js";
+import { type HistoryStore, InMemoryHistoryStore, SqliteHistoryStore, setStore } from "../db.js";
 
 describe("search_steps paired execution trace and filter parity", () => {
-  let tempDir: string;
   let sqliteStore: SqliteHistoryStore;
   let inMemoryStore: InMemoryHistoryStore;
 
   beforeEach(() => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "chronicle-steps-test-"));
-    const dbPath = path.join(tempDir, "steps_test.db");
-    sqliteStore = new SqliteHistoryStore(dbPath);
+    sqliteStore = new SqliteHistoryStore(":memory:");
     inMemoryStore = new InMemoryHistoryStore();
   });
 
   afterEach(() => {
     sqliteStore.close();
     setStore(null as any);
-    try {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    } catch {}
   });
 
   function seedTestSession(store: HistoryStore) {
