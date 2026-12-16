@@ -97,9 +97,25 @@ jobs:
 
                 let stdoutBuf = "";
                 let stderrBuf = "";
+                const shutdownChild = () =>
+                  new Promise((done) => {
+                    let finished = false;
+                    const finish = () => {
+                      if (!finished) {
+                        finished = true;
+                        done();
+                      }
+                    };
+                    child.once("close", finish);
+                    setTimeout(finish, 3000);
+                    child.stdin.end();
+                    child.kill();
+                  });
+
                 const timer = setTimeout(() => {
-                  child.kill();
-                  reject(new Error(`Release smoke test timed out. stderr:\n${stderrBuf}`));
+                  shutdownChild().finally(() =>
+                    reject(new Error(`Release smoke test timed out. stderr:\n${stderrBuf}`)),
+                  );
                 }, 15000);
 
                 child.stderr.on("data", (chunk) => {
@@ -115,8 +131,7 @@ jobs:
                       const msg = JSON.parse(trimmed);
                       if (msg.id === 1 && msg.result?.serverInfo?.name === "chronicle-mcp") {
                         clearTimeout(timer);
-                        child.kill();
-                        resolve();
+                        shutdownChild().then(resolve);
                         return;
                       }
                     } catch {}
@@ -143,8 +158,9 @@ jobs:
 
               console.log("Release tarball MCP initialize handshake succeeded.");
             } finally {
-              fs.rmSync(smokeDir, { recursive: true, force: true });
-              fs.rmSync(homeDir, { recursive: true, force: true });
+              const rmOpts = { recursive: true, force: true, maxRetries: 5, retryDelay: 200 };
+              fs.rmSync(smokeDir, rmOpts);
+              fs.rmSync(homeDir, rmOpts);
             }
           '
 

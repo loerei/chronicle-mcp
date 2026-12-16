@@ -94,9 +94,33 @@ jobs:
 
                 let stdoutBuf = "";
                 let stderrBuf = "";
+                const shutdownChild = () =>
+                  new Promise((done) => {
+                    let finished = false;
+                    const finish = () => {
+                      if (!finished) {
+                        finished = true;
+                        done();
+                      }
+                    };
+                    child.once("close", finish);
+                    setTimeout(finish, 3000);
+                    child.stdin.end();
+                    if (isWin && child.pid) {
+                      try {
+                        execFileSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+                          stdio: "ignore",
+                        });
+                      } catch {}
+                    } else {
+                      child.kill();
+                    }
+                  });
+
                 const timer = setTimeout(() => {
-                  child.kill();
-                  reject(new Error(`Smoke test timed out. stderr:\n${stderrBuf}`));
+                  shutdownChild().finally(() =>
+                    reject(new Error(`Smoke test timed out. stderr:\n${stderrBuf}`)),
+                  );
                 }, 15000);
 
                 child.stderr.on("data", (chunk) => {
@@ -112,8 +136,7 @@ jobs:
                       const msg = JSON.parse(trimmed);
                       if (msg.id === 1 && msg.result?.serverInfo?.name === "chronicle-mcp") {
                         clearTimeout(timer);
-                        child.kill();
-                        resolve();
+                        shutdownChild().then(resolve);
                         return;
                       }
                     } catch {}
@@ -140,9 +163,10 @@ jobs:
 
               console.log("Isolated tarball MCP initialize handshake succeeded.");
             } finally {
-              fs.rmSync(packDir, { recursive: true, force: true });
-              fs.rmSync(smokeDir, { recursive: true, force: true });
-              fs.rmSync(homeDir, { recursive: true, force: true });
+              const rmOpts = { recursive: true, force: true, maxRetries: 5, retryDelay: 200 };
+              fs.rmSync(packDir, rmOpts);
+              fs.rmSync(smokeDir, rmOpts);
+              fs.rmSync(homeDir, rmOpts);
             }
           '
 
