@@ -1,0 +1,215 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run build and tarball smoke test without publishing"
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  test-and-build:
+    name: Test, Build, and Smoke-Test Tarball
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches package.json version
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.dry_run != true)
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const expectedTag = `v${pkg.version}`;
+            const actualTag = process.env.GITHUB_REF_NAME || "";
+            if (actualTag !== expectedTag) {
+              console.error(`Tag-to-manifest mismatch: ref "${actualTag}" does not match package.json "${expectedTag}".`);
+              process.exit(1);
+            }
+            console.log(`Tag-to-manifest parity verified: ${actualTag}`);
+          '
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build and verify package
+        run: pnpm run build
+
+      - name: Pack npm tarball
+        run: |
+          mkdir -p release-artifacts
+          pnpm pack --pack-destination release-artifacts
+
+      - name: Isolated tarball smoke test
+        run: |
+          node --input-type=module -e '
+            import assert from "node:assert";
+            import { execFileSync, spawn } from "node:child_process";
+            import fs from "node:fs";
+            import os from "node:os";
+            import path from "node:path";
+
+            const artifactsDir = path.resolve("release-artifacts");
+            const tgz = fs.readdirSync(artifactsDir).find((f) => f.endsWith(".tgz"));
+            assert.ok(tgz, "Expected packed .tgz tarball in release-artifacts");
+            const tarballPath = path.join(artifactsDir, tgz);
+
+            const smokeDir = fs.mkdtempSync(path.join(os.tmpdir(), "chronicle-release-smoke-"));
+            const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "chronicle-release-home-"));
+
+            try {
+              execFileSync("npm", ["init", "-y"], { cwd: smokeDir, stdio: "inherit" });
+              execFileSync("npm", ["install", "--no-audit", "--no-fund", tarballPath], {
+                cwd: smokeDir,
+                stdio: "inherit",
+              });
+
+              const binPath = path.join(smokeDir, "node_modules", ".bin", "chronicle-mcp");
+              assert.ok(fs.existsSync(binPath), `Missing installed bin at ${binPath}`);
+
+              await new Promise((resolve, reject) => {
+                const child = spawn(binPath, [], {
+                  cwd: smokeDir,
+                  env: {
+                    ...process.env,
+                    HOME: homeDir,
+                    USERPROFILE: homeDir,
+                    APPDATA: homeDir,
+                  },
+                  stdio: ["pipe", "pipe", "pipe"],
+                });
+
+                let stdoutBuf = "";
+                let stderrBuf = "";
+                const timer = setTimeout(() => {
+                  child.kill();
+                  reject(new Error(`Release smoke test timed out. stderr:\n${stderrBuf}`));
+                }, 15000);
+
+                child.stderr.on("data", (chunk) => {
+                  stderrBuf += chunk.toString();
+                });
+
+                child.stdout.on("data", (chunk) => {
+                  stdoutBuf += chunk.toString();
+                  for (const line of stdoutBuf.split(/\r?\n/)) {
+                    const trimmed = line.trim();
+                    if (!trimmed.startsWith("{")) continue;
+                    try {
+                      const msg = JSON.parse(trimmed);
+                      if (msg.id === 1 && msg.result?.serverInfo?.name === "chronicle-mcp") {
+                        clearTimeout(timer);
+                        child.kill();
+                        resolve();
+                        return;
+                      }
+                    } catch {}
+                  }
+                });
+
+                child.on("error", (err) => {
+                  clearTimeout(timer);
+                  reject(err);
+                });
+
+                const initRequest = JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 1,
+                  method: "initialize",
+                  params: {
+                    protocolVersion: "2024-11-05",
+                    capabilities: {},
+                    clientInfo: { name: "release-smoke-test", version: "1.0.0" },
+                  },
+                });
+                child.stdin.write(`${initRequest}\n`);
+              });
+
+              console.log("Release tarball MCP initialize handshake succeeded.");
+            } finally {
+              fs.rmSync(smokeDir, { recursive: true, force: true });
+              fs.rmSync(homeDir, { recursive: true, force: true });
+            }
+          '
+
+      - name: Upload packed tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-tarball
+          path: release-artifacts/*.tgz
+          if-no-files-found: error
+
+  publish:
+    name: Publish to npm (OIDC) and GitHub Release
+    needs: [test-and-build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      id-token: write
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Download packed tarball
+        uses: actions/download-artifact@v4
+        with:
+          name: npm-tarball
+          path: release-artifacts
+
+      - name: Publish to npm via OIDC Trusted Publishing
+        run: |
+          TARBALL=$(ls release-artifacts/*.tgz | head -n 1)
+          npm publish "$TARBALL" --provenance --access public
+
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const tag = process.env.TAG_NAME || "";
+            const version = tag.replace(/^v/, "");
+            const changelog = fs.existsSync("CHANGELOG.md")
+              ? fs.readFileSync("CHANGELOG.md", "utf8").replace(/\r\n/g, "\n")
+              : "";
+            const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const sectionRegex = new RegExp(`^## \\[${escaped}\\][^\\n]*\\n([\\s\\S]*?)(?=^## \\[|$)`, "m");
+            const match = sectionRegex.exec(changelog);
+            const notes = match && match[1].trim()
+              ? match[1].trim()
+              : `Release ${tag}`;
+            fs.writeFileSync("release-notes.md", `${notes}\n`, "utf8");
+          '
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release edit "$TAG_NAME" --title "$TAG_NAME" --notes-file release-notes.md
+          else
+            gh release create "$TAG_NAME" --title "$TAG_NAME" --notes-file release-notes.md
+          fi

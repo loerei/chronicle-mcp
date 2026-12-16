@@ -30,7 +30,7 @@ Implement cross-OS CI verification and the `SINGLE-PACKAGE-REGISTRY.md` release 
     - `changelog-gate` job (PRs only): fails if tracked source files (`src/**`, `package.json`) changed without adding/modifying a `.changes/*.md` file (unless the PR carries the `skip-changelog` label) and runs `pnpm run verify:changes`.
   - `.github/workflows/sonarcloud.yml`: Remove redundant double compilation (`pnpm build` followed by `npm run build` inside `test:coverage`); align `pnpm` setup with `packageManager`, run `pnpm run typecheck`, `pnpm run lint`, `pnpm run test:coverage`, then `SonarSource/sonarqube-scan-action@v5`.
 
-- [ ] 3. **Add split build-and-publish npm OIDC release workflow**:
+- [x] 3. **Add split build-and-publish npm OIDC release workflow**:
   - **Files:** **[NEW]** [.github/workflows/release.yml](file:///d:/Projects/chronicle-mcp/.github/workflows/release.yml)
   - Triggers on `push: tags: ['v*']` and `workflow_dispatch` (with `dry_run` boolean input).
   - `test-and-build` job (`permissions: { contents: read }`):
@@ -45,7 +45,7 @@ Implement cross-OS CI verification and the `SINGLE-PACKAGE-REGISTRY.md` release 
 
 ## Acceptance Criteria
 - [ ] `scripts/release-bump.mjs` deterministically computes SemVer `max` bump, updates `package.json` + `CHANGELOG.md`, deletes consumed fragments, and exits `1` on invalid/missing fragments.
-- [ ] `.github/workflows/ci.yml`, `.github/workflows/sonarcloud.yml`, and `.github/workflows/release.yml` have valid YAML syntax and enforce tag-to-manifest parity, isolated tarball smoke testing, PR changelog gating, and OIDC Trusted Publishing.
+- [x] `.github/workflows/ci.yml`, `.github/workflows/sonarcloud.yml`, and `.github/workflows/release.yml` have valid YAML syntax and enforce tag-to-manifest parity, isolated tarball smoke testing, PR changelog gating, and OIDC Trusted Publishing.
 - [x] `AGENTS.md` addition is strictly 3–4 lines linking `docs/release-policy.md`.
 - [ ] Execute automated verification command: `pnpm run check && pnpm run verify:changes && pnpm run build`.
 
