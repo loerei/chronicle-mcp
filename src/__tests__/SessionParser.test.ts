@@ -7,8 +7,9 @@ import { DatabaseSync } from "node:sqlite";
 import { SessionParser, cleanUserRequest, countTokens } from "../adapters/SessionParser.js";
 import { AntigravityAdapter, discoverBrainArtifacts } from "../adapters/Antigravity.js";
 import { CursorAdapter } from "../adapters/Cursor.js";
-import { InMemoryHistoryStore } from "../db.js";
-import { syncSingleSession } from "../index.js";
+import { InMemoryHistoryStore, setStore } from "../db.js";
+import { ADAPTERS, type DiscoverSessionsOptions, type HistoryAdapter } from "../adapters/index.js";
+import { syncHistory, syncSingleSession } from "../index.js";
 import {
   type EmbeddingClient,
   getEmbeddingClient,
@@ -1054,14 +1055,68 @@ Always write clean code
     it("should respect CHRONICLE_FORCE_FULL_SYNC and CHRONICLE_DISABLE_STAT_CACHE kill-switches", async () => {
       const origForce = process.env.CHRONICLE_FORCE_FULL_SYNC;
       const origDisable = process.env.CHRONICLE_DISABLE_STAT_CACHE;
+      const originalAdapters = [...ADAPTERS];
+
+      const cachedMap = new Map<string, { logMtime: number; logSize: number }>([
+        ["cached-sess-1", { logMtime: 1000, logSize: 256 }],
+      ]);
+      let getSessionLogStatsCalls = 0;
+      const stubStore = new InMemoryHistoryStore();
+      stubStore.getSessionLogStats = () => {
+        getSessionLogStatsCalls++;
+        return cachedMap;
+      };
+
+      const capturedCalls: Array<DiscoverSessionsOptions | undefined> = [];
+      const stubAdapter: HistoryAdapter = {
+        name: "stub-killswitch-adapter",
+        async discoverSessions(options?: any) {
+          capturedCalls.push(options as DiscoverSessionsOptions | undefined);
+          return [];
+        },
+      };
+
+      setStore(stubStore);
+      ADAPTERS.splice(0, ADAPTERS.length, stubAdapter);
 
       try {
-        process.env.CHRONICLE_FORCE_FULL_SYNC = "true";
-        assert.strictEqual(process.env.CHRONICLE_FORCE_FULL_SYNC, "true");
+        // 1. Baseline: both env vars unset -> stat-cache fast path is active
+        delete process.env.CHRONICLE_FORCE_FULL_SYNC;
+        delete process.env.CHRONICLE_DISABLE_STAT_CACHE;
 
+        await syncHistory(false);
+        assert.strictEqual(getSessionLogStatsCalls, 1);
+        assert.strictEqual(capturedCalls.length, 1);
+        assert.strictEqual(capturedCalls[0]?.force, false);
+        assert.strictEqual(capturedCalls[0]?.cachedStats, cachedMap);
+        assert.strictEqual(capturedCalls[0]?.cachedStats?.size, 1);
+
+        // 2. CHRONICLE_FORCE_FULL_SYNC=true -> bypasses stat-cache fast path
+        getSessionLogStatsCalls = 0;
+        capturedCalls.length = 0;
+        process.env.CHRONICLE_FORCE_FULL_SYNC = "true";
+        delete process.env.CHRONICLE_DISABLE_STAT_CACHE;
+
+        await syncHistory(false);
+        assert.strictEqual(getSessionLogStatsCalls, 0);
+        assert.strictEqual(capturedCalls.length, 1);
+        assert.strictEqual(capturedCalls[0]?.force, true);
+        assert.strictEqual(capturedCalls[0]?.cachedStats, undefined);
+
+        // 3. CHRONICLE_DISABLE_STAT_CACHE=true -> bypasses stat-cache fast path
+        getSessionLogStatsCalls = 0;
+        capturedCalls.length = 0;
+        delete process.env.CHRONICLE_FORCE_FULL_SYNC;
         process.env.CHRONICLE_DISABLE_STAT_CACHE = "true";
-        assert.strictEqual(process.env.CHRONICLE_DISABLE_STAT_CACHE, "true");
+
+        await syncHistory(false);
+        assert.strictEqual(getSessionLogStatsCalls, 0);
+        assert.strictEqual(capturedCalls.length, 1);
+        assert.strictEqual(capturedCalls[0]?.force, true);
+        assert.strictEqual(capturedCalls[0]?.cachedStats, undefined);
       } finally {
+        ADAPTERS.splice(0, ADAPTERS.length, ...originalAdapters);
+        setStore(null as any);
         if (origForce !== undefined) {
           process.env.CHRONICLE_FORCE_FULL_SYNC = origForce;
         } else {

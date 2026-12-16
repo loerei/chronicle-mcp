@@ -281,10 +281,11 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
     );
   }
 
-  it("1. should validate all 7 MCP tool schemas in getMcpToolDefinitions", () => {
+  it("1. should validate all 9 MCP tool schemas in getMcpToolDefinitions", () => {
     const tools = getMcpToolDefinitions();
     const toolNames = tools.map((t) => t.name);
 
+    assert.strictEqual(tools.length, 9);
     assert.ok(toolNames.includes("chronicle_guide"));
     assert.ok(toolNames.includes("list_sessions"));
     assert.ok(toolNames.includes("get_session_relationship"));
@@ -382,15 +383,20 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
 
     // Output file export
     const tempExportPath = path.join(os.tmpdir(), `test_rel_${Date.now()}.md`);
-    const resExport = await handleGetSessionRelationship({
-      sessionId: "child-sess-1",
-      output: tempExportPath,
-    });
-    assert.ok(resExport.content[0].text.includes("Output successfully saved to:"));
-    assert.ok(fs.existsSync(tempExportPath));
-    const savedContent = fs.readFileSync(tempExportPath, "utf-8");
-    assert.ok(savedContent.includes("# Session Hierarchy for `child-sess-1`"));
-    fs.unlinkSync(tempExportPath);
+    try {
+      const resExport = await handleGetSessionRelationship({
+        sessionId: "child-sess-1",
+        output: tempExportPath,
+      });
+      assert.ok(resExport.content[0].text.includes("Output successfully saved to:"));
+      assert.ok(fs.existsSync(tempExportPath));
+      const savedContent = fs.readFileSync(tempExportPath, "utf-8");
+      assert.ok(savedContent.includes("# Session Hierarchy for `child-sess-1`"));
+    } finally {
+      if (fs.existsSync(tempExportPath)) {
+        fs.unlinkSync(tempExportPath);
+      }
+    }
   });
 
   it("4. should slice transcript turns symmetrically with negative indexing and boundaries", async () => {
@@ -705,11 +711,29 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
     const written = fs.readFileSync(validOutputFile, "utf-8");
     assert.ok(written.includes('# Search Results for "benchmark"'));
 
-    // Path traversal block (e.g. C:/Windows/System32/evil.md or relative escape)
-    const dangerousPath = path.join("Z:", "unauthorized", "evil.md");
+    // Path containment block using OS-aware absolute path strictly outside authorizedRoots
+    const dangerousPath =
+      process.platform === "win32"
+        ? "Z:\\unauthorized\\evil.md"
+        : "/etc/chronicle-unauthorized/evil.md";
     const resBlocked = handleOutputWrite("evil payload", dangerousPath);
     assert.strictEqual(resBlocked.isError, true);
     assert.ok(resBlocked.content[0].text.includes("Access denied"));
+    assert.strictEqual(fs.existsSync(dangerousPath), false);
+
+    // Relative '..' traversal escaping workspace root
+    const relativeTraversalPath = `${"../".repeat(12)}chronicle-unauthorized/escaped.md`;
+    const resRelativeTraversal = handleOutputWrite("traversal payload", relativeTraversalPath);
+    assert.strictEqual(resRelativeTraversal.isError, true);
+    assert.ok(resRelativeTraversal.content[0].text.includes("Access denied"));
+    assert.strictEqual(fs.existsSync(path.resolve(relativeTraversalPath)), false);
+
+    // '..' traversal escaping tempDir root
+    const tempTraversalPath = `${tempDir}/${"../".repeat(12)}chronicle-unauthorized/escaped-tmp.md`;
+    const resTempTraversal = handleOutputWrite("traversal payload", tempTraversalPath);
+    assert.strictEqual(resTempTraversal.isError, true);
+    assert.ok(resTempTraversal.content[0].text.includes("Access denied"));
+    assert.strictEqual(fs.existsSync(path.resolve(tempTraversalPath)), false);
 
     // Null byte path block
     const nullByteRes = handleOutputWrite("null payload", "safe_name\0.md");
@@ -931,7 +955,7 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
     );
   });
 
-  it("16. should report session lifecycle health and send_message delivery verification", async () => {
+  it("20. should report session lifecycle health and send_message delivery verification", async () => {
     populateSampleData();
 
     // 1. Setup child session with interrupted lifecycle and undelivered message

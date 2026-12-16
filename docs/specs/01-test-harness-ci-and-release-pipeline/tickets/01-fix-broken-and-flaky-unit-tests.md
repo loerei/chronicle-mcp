@@ -20,7 +20,7 @@ Repair the verified cross-platform failures, tautological ghost assertions, acci
   - Move the live `TransformersEmbeddingClient` tests (`Xenova/all-MiniLM-L6-v2` inference) out of `EmbeddingClient.test.ts` into `src/__tests__/integration/TransformersEmbedding.integration.test.ts` so unit tests never require HuggingFace cache or network access.
   - Inject `MockEmbeddingClient` in `beforeEach` and restore the original client in `afterEach` across `SessionParser.test.ts`, `McpTools.test.ts`, and `SearchEngine.test.ts` so zero unit tests trigger ONNX or leak global singleton state across suites.
 
-- [ ] 2. **Fix cross-OS path containment test, ghost kill-switch test, and temp-file cleanup**:
+- [x] 2. **Fix cross-OS path containment test, ghost kill-switch test, and temp-file cleanup**:
   - **Files:** **[MODIFY]** [src/__tests__/McpTools.test.ts](file:///d:/Projects/chronicle-mcp/src/__tests__/McpTools.test.ts), **[MODIFY]** [src/__tests__/SessionParser.test.ts](file:///d:/Projects/chronicle-mcp/src/__tests__/SessionParser.test.ts)
   - In `McpTools.test.ts`, replace Windows-only `path.join("Z:", "unauthorized", "evil.md")` with an OS-aware absolute path strictly outside `authorizedRoots` (`process.platform === "win32" ? "Z:\\unauthorized\\evil.md" : "/etc/chronicle-unauthorized/evil.md"`), and add explicit `..` traversal assertions.
   - Wrap temp-file creation in `McpTools.test.ts` inside `try/finally` cleanup guards, fix the stale suite description (`"all 7 MCP tool schemas"` -> match actual count), and deduplicate the repeated `"16."` test prefix.
@@ -35,7 +35,7 @@ Repair the verified cross-platform failures, tautological ghost assertions, acci
 ## Acceptance Criteria
 - [ ] Unit tests execute 100% offline with zero `@huggingface/transformers` model loads and pass identically on Windows and Linux (WSL2 `Ubuntu` verification).
 - [ ] `McpTools.test.ts` path-containment test fails cleanly (`isError: true`) on both Windows and POSIX without creating directories inside `process.cwd()`.
-- [ ] `SessionParser.test.ts` kill-switch test invokes production `syncHistory()` and fails if the kill-switch branches are bypassed.
+- [x] `SessionParser.test.ts` kill-switch test invokes production `syncHistory()` and fails if the kill-switch branches are bypassed.
 - [ ] Total unit test runtime drops below `1,500 ms` (down from `~3,200–4,100 ms`).
 - [ ] Execute automated verification command: `pnpm test`.
 
