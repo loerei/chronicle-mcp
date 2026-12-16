@@ -1,31 +1,13 @@
-import { describe, it, beforeEach, afterEach } from "vitest";
 import assert from "node:assert";
 import fs from "node:fs";
-import path from "node:path";
 import os from "node:os";
-import {
-  SqliteHistoryStore,
-  InMemoryHistoryStore,
-  setStore,
-  getStore,
-  sanitizeFts5Query,
-} from "../db.js";
-import {
-  searchHistory,
-  queryTranscript,
-  SearchHistoryOptions,
-  TranscriptQueryOptions,
-} from "../search.js";
-import {
-  type EmbeddingClient,
-  getEmbeddingClient,
-  setEmbeddingClient,
-  EMBEDDING_DIMENSION,
-  blobToVector,
-  vectorToBlob,
-} from "../embeddings.js";
+import path from "node:path";
+import { afterEach, beforeEach, describe, it } from "vitest";
+import type { SessionData, StepData, TurnData } from "../adapters/types.js";
+import { InMemoryHistoryStore, SqliteHistoryStore, sanitizeFts5Query, setStore } from "../db.js";
+import { EMBEDDING_DIMENSION, type EmbeddingClient, getEmbeddingClient, setEmbeddingClient } from "../embeddings.js";
+import { queryTranscript, searchHistory } from "../search.js";
 import { MockEmbeddingClient } from "./doubles/MockEmbeddingClient.js";
-import { SessionData, TurnData, StepData } from "../adapters/types.js";
 
 describe("SearchEngine & Progressive Disclosure Test Suite", () => {
   let store: SqliteHistoryStore;
@@ -71,7 +53,8 @@ describe("SearchEngine & Progressive Disclosure Test Suite", () => {
         turnIndex: 1,
         userPrompt: "Refactor SessionParser in src/db.ts to fix error: ERR_INVALID_ARG",
         assistantResponse: "I will update SessionParser in src/db.ts.",
-        turnText: "Refactor SessionParser in src/db.ts to fix error: ERR_INVALID_ARG I will update SessionParser in src/db.ts.",
+        turnText:
+          "Refactor SessionParser in src/db.ts to fix error: ERR_INVALID_ARG I will update SessionParser in src/db.ts.",
         turnVector: new Float32Array(EMBEDDING_DIMENSION),
         inputTokens: 10,
         outputTokens: 10,
@@ -592,7 +575,7 @@ describe("SearchEngine & Progressive Disclosure Test Suite", () => {
           createdAt: 1000,
         },
       ],
-      []
+      [],
     );
 
     store.saveSession(
@@ -614,7 +597,7 @@ describe("SearchEngine & Progressive Disclosure Test Suite", () => {
           createdAt: 2000,
         },
       ],
-      []
+      [],
     );
 
     store.saveSession(
@@ -636,7 +619,7 @@ describe("SearchEngine & Progressive Disclosure Test Suite", () => {
           createdAt: 3000,
         },
       ],
-      []
+      [],
     );
 
     const subtreeIds = store.getSubtreeSessionIds("sess-root");
@@ -795,7 +778,7 @@ describe("SearchEngine & Progressive Disclosure Test Suite", () => {
 
     // Direct Markdown export to custom output file
     const mdExportPath = path.join(tempDir, "export_test.md");
-    const resMd = await queryTranscript({
+    await queryTranscript({
       sessionId: "sess-export-1",
       output: mdExportPath,
     });

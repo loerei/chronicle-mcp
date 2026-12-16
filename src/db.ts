@@ -1,29 +1,22 @@
-import { DatabaseSync } from "node:sqlite";
-import path from "node:path";
-import os from "node:os";
 import fs from "node:fs";
-import {
-  SessionData,
-  TurnData,
-  StepData,
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { getAntigravityAdapter } from "./adapters/Antigravity.js";
+import type {
+  ArtifactDescriptor,
   ChunkData,
+  PerToolStat,
+  SessionData,
   SessionRelationshipNode,
   SessionRelationshipResult,
-  SessionLifecycle,
-  SessionInbox,
-  ArtifactDescriptor,
-  ToolUsageStatsOptions,
-  ToolUsageReport,
-  PerToolStat,
+  StepData,
   ThrashingTool,
+  ToolUsageReport,
+  ToolUsageStatsOptions,
+  TurnData,
 } from "./adapters/types.js";
-import {
-  vectorToBlob,
-  blobToVector,
-  cosineSimilarityFloat32,
-  EMBEDDING_DIMENSION,
-} from "./embeddings.js";
-import { getAntigravityAdapter } from "./adapters/Antigravity.js";
+import { blobToVector, cosineSimilarityFloat32, EMBEDDING_DIMENSION, vectorToBlob } from "./embeddings.js";
 
 // ============================================================
 // 1. Interfaces & Option Contracts
@@ -94,12 +87,7 @@ export interface SessionEmbeddings {
   chunks: Map<number, number[]>; // maps stepIndex -> chunkVector
 }
 
-export type StepCategory =
-  | "conversation_steps"
-  | "tool_calls"
-  | "tool_results"
-  | "thinking"
-  | "system_events";
+export type StepCategory = "conversation_steps" | "tool_calls" | "tool_results" | "thinking" | "system_events";
 
 export type StepSortMode = "time_old_to_new" | "time_new_to_old" | "category";
 
@@ -163,37 +151,21 @@ export interface SearchHistoryFilter {
 export type VectorInput = Float32Array | Buffer | number[];
 
 export interface HistoryStore {
-  saveSession(
-    session: SessionData,
-    turns?: TurnData[],
-    steps?: StepData[]
-  ): void;
+  saveSession(session: SessionData, turns?: TurnData[], steps?: StepData[]): void;
   getSession(id: string): SessionData | null;
   listSessions(options?: ListSessionsOptions): SessionData[];
   getTurns(sessionId: string, options?: GetTurnsOptions): TurnData[];
   getSteps(sessionId: string, options?: GetStepsOptions): StepData[];
-  getStepsForTurns(
-    sessionId: string,
-    turnIndices: number[],
-    options?: GetStepsOptions
-  ): Map<number, StepData[]>;
+  getStepsForTurns(sessionId: string, turnIndices: number[], options?: GetStepsOptions): Map<number, StepData[]>;
   getSubtreeSessionIds(sessionId: string): string[];
   getSessionRelationship(
     sessionId: string,
     maxDepth?: number,
     includeAncestors?: boolean,
-    includeMandate?: boolean
+    includeMandate?: boolean,
   ): SessionRelationshipResult | null;
-  getArtifactDescriptors(
-    sessionId: string,
-    includeSubtree?: boolean,
-    artifactName?: string
-  ): ArtifactDescriptor[];
-  getArtifacts(
-    sessionId: string,
-    includeSubtree?: boolean,
-    artifactName?: string
-  ): string[];
+  getArtifactDescriptors(sessionId: string, includeSubtree?: boolean, artifactName?: string): ArtifactDescriptor[];
+  getArtifacts(sessionId: string, includeSubtree?: boolean, artifactName?: string): string[];
   getToolUsageStats(options?: ToolUsageStatsOptions): ToolUsageReport;
   getSessionLogStats(): Map<string, { logMtime: number; logSize: number }>;
   searchTurnsVector(
@@ -203,7 +175,7 @@ export interface HistoryStore {
       projectPath?: string;
       scope?: "workspace" | "all";
       filter?: SearchHistoryFilter;
-    }
+    },
   ): VectorSearchResult[];
   searchTurnsFTS(
     queryText: string,
@@ -212,7 +184,7 @@ export interface HistoryStore {
       projectPath?: string;
       scope?: "workspace" | "all";
       filter?: SearchHistoryFilter;
-    }
+    },
   ): FTSSearchResult[];
   getActiveProjectPath(): string | undefined;
   close(): void;
@@ -225,7 +197,7 @@ export interface HistoryStore {
   search(
     queryVector: number[],
     limit: number,
-    options?: { projectPath?: string; scope?: "workspace" | "all" }
+    options?: { projectPath?: string; scope?: "workspace" | "all" },
   ): SearchResult[];
 }
 
@@ -245,9 +217,7 @@ function normalizeTurnVector(vector?: Float32Array | number[]): Buffer {
   return vectorToBlob(padded);
 }
 
-function normalizeQueryVector(
-  queryVector: Float32Array | Buffer | number[]
-): Float32Array {
+function normalizeQueryVector(queryVector: Float32Array | Buffer | number[]): Float32Array {
   let floatVec: Float32Array;
   if (queryVector instanceof Float32Array) {
     floatVec = queryVector;
@@ -269,7 +239,7 @@ function matchInMemoryTurnFilter(
   session: SessionData,
   turn: TurnData,
   resolvedProjectPath: string | undefined,
-  filter: SearchHistoryFilter | undefined
+  filter: SearchHistoryFilter | undefined,
 ): boolean {
   if (
     resolvedProjectPath !== undefined &&
@@ -278,10 +248,7 @@ function matchInMemoryTurnFilter(
     return false;
   }
 
-  if (
-    filter?.role !== undefined &&
-    !session.role?.toLowerCase().includes(filter.role.toLowerCase())
-  ) {
+  if (filter?.role !== undefined && !session.role?.toLowerCase().includes(filter.role.toLowerCase())) {
     return false;
   }
 
@@ -290,10 +257,7 @@ function matchInMemoryTurnFilter(
   }
 
   const errCount = turn.errorCount ?? 0;
-  if (
-    (filter?.hasErrors === true && errCount <= 0) ||
-    (filter?.hasErrors === false && errCount > 0)
-  ) {
+  if ((filter?.hasErrors === true && errCount <= 0) || (filter?.hasErrors === false && errCount > 0)) {
     return false;
   }
 
@@ -376,7 +340,7 @@ function applySqliteTurnFilters(
   resolvedProjectPath: string | undefined,
   filter: SearchHistoryFilter | undefined,
   sql: string,
-  params: any[]
+  params: any[],
 ): string {
   if (resolvedProjectPath !== undefined) {
     sql += " AND LOWER(s.project_path) LIKE ?";
@@ -419,10 +383,9 @@ function buildToolUsageReport(
   tools: PerToolStat[],
   thrashingTools: ThrashingTool[],
   totalCalls: number,
-  totalErrors: number
+  totalErrors: number,
 ): ToolUsageReport {
-  const overallFailureRate =
-    totalCalls > 0 ? Math.round((totalErrors * 1000.0) / totalCalls) / 10.0 : 0.0;
+  const overallFailureRate = totalCalls > 0 ? Math.round((totalErrors * 1000.0) / totalCalls) / 10.0 : 0.0;
 
   return {
     summary: {
@@ -461,11 +424,7 @@ export function sanitizeFts5Query(queryText: string, onlyUserPrompts = false): s
   return quotedTokens.join(" ");
 }
 
-export function matchToolCall(
-  call: any,
-  targetServer?: string,
-  targetTool?: string | string[]
-): boolean {
+export function matchToolCall(call: any, targetServer?: string, targetTool?: string | string[]): boolean {
   const name = call.name || "";
   let callServer = "";
   let callTool = "";
@@ -489,11 +448,7 @@ export function matchToolCall(
   if (targetTool !== undefined) {
     if (Array.isArray(targetTool)) {
       matchesTool = targetTool.some(
-        (t) =>
-          callTool === t ||
-          callTool.endsWith("/" + t) ||
-          name === t ||
-          name.endsWith("/" + t)
+        (t) => callTool === t || callTool.endsWith("/" + t) || name === t || name.endsWith("/" + t),
       );
     } else {
       matchesTool =
@@ -505,17 +460,13 @@ export function matchToolCall(
   }
   if (targetServer !== undefined) {
     matchesServer =
-      callServer === targetServer ||
-      name.startsWith(targetServer + "/") ||
-      name.includes("_" + targetServer + "_");
+      callServer === targetServer || name.startsWith(targetServer + "/") || name.includes("_" + targetServer + "_");
   }
 
   return matchesTool && matchesServer;
 }
 
-export function parseTimeRange(
-  timeRange: string
-): { start: number | null; end: number | null } | null {
+export function parseTimeRange(timeRange: string): { start: number | null; end: number | null } | null {
   const parts = timeRange.split(":");
   if (parts.length !== 2) return null;
   const parseVal = (val: string): number | null => {
@@ -542,22 +493,12 @@ export function parseTimeRange(
 
 export function isConversationStep(step: StepData): boolean {
   if (step.category === "user" || step.type === "USER_INPUT") return true;
-  return !!(
-    (step.category === "agent" || step.type === "PLANNER_RESPONSE") &&
-    step.content?.trim()
-  );
+  return !!((step.category === "agent" || step.type === "PLANNER_RESPONSE") && step.content?.trim());
 }
 
-export function matchStepCategory(
-  step: StepData,
-  categories: StepCategory[]
-): boolean {
-  if (categories.includes("conversation_steps") && isConversationStep(step))
-    return true;
-  if (
-    categories.includes("tool_calls") &&
-    (step.toolName || step.toolCalls || step.category === "execution")
-  )
+export function matchStepCategory(step: StepData, categories: StepCategory[]): boolean {
+  if (categories.includes("conversation_steps") && isConversationStep(step)) return true;
+  if (categories.includes("tool_calls") && (step.toolName || step.toolCalls || step.category === "execution"))
     return true;
   if (
     categories.includes("tool_results") &&
@@ -569,12 +510,7 @@ export function matchStepCategory(
       step.toolResult)
   )
     return true;
-  if (
-    categories.includes("thinking") &&
-    step.thinking &&
-    step.thinking.trim() !== ""
-  )
-    return true;
+  if (categories.includes("thinking") && step.thinking && step.thinking.trim() !== "") return true;
   if (
     categories.includes("system_events") &&
     (step.category === "system" ||
@@ -678,7 +614,10 @@ export function initDatabaseSchema(db: DatabaseSync): void {
         try {
           db.exec(`ALTER TABLE sessions ADD COLUMN ${colName} ${colDef};`);
         } catch (e: any) {
-          console.error(`[Chronicle MCP] Failed to add column "${colName}" during database auto-migration:`, e?.message || e);
+          console.error(
+            `[Chronicle MCP] Failed to add column "${colName}" during database auto-migration:`,
+            e?.message || e,
+          );
         }
       }
     }
@@ -813,11 +752,7 @@ export class InMemoryHistoryStore implements HistoryStore {
   private readonly turnsMap = new Map<string, TurnData[]>();
   private readonly stepsMap = new Map<string, StepData[]>();
 
-  saveSession(
-    session: SessionData,
-    turns?: TurnData[],
-    steps?: StepData[]
-  ): void {
+  saveSession(session: SessionData, turns?: TurnData[], steps?: StepData[]): void {
     const safeSteps = steps || session.steps || [];
     const existing = this.sessionsMap.get(session.id);
 
@@ -837,32 +772,36 @@ export class InMemoryHistoryStore implements HistoryStore {
     if (!resolvedDepth) {
       resolvedDepth = parent ? (parent.depth ?? 0) + 1 : (existing?.depth ?? 0);
     }
-    const resolvedRootId = session.rootId || parent?.rootId || parent?.id || effectiveParentId || existing?.rootId || null;
+    const resolvedRootId =
+      session.rootId || parent?.rootId || parent?.id || effectiveParentId || existing?.rootId || null;
 
     let title = session.title ?? existing?.title ?? "Untitled Session";
     if (existing?.title) {
-      const isGeneric = (t: string) => t.startsWith("Session ") || t.startsWith("Untitled") || t.startsWith("Unknown") || t === "";
+      const isGeneric = (t: string) =>
+        t.startsWith("Session ") || t.startsWith("Untitled") || t.startsWith("Unknown") || t === "";
       if (isGeneric(title) && !isGeneric(existing.title)) {
         title = existing.title;
       }
     }
 
-    const effectiveArtifacts = session.artifacts && session.artifacts.length > 0 ? session.artifacts : (existing?.artifacts || []);
-    const effectiveFilesTouched = session.filesTouched && session.filesTouched.length > 0 ? session.filesTouched : (existing?.filesTouched || []);
-    const effectiveMetadata = session.metadata && Object.keys(session.metadata).length > 0 ? session.metadata : (existing?.metadata || {});
-    const effectiveFirstPrompt = session.firstPrompt && session.firstPrompt !== "" ? session.firstPrompt : (existing?.firstPrompt || "");
+    const effectiveArtifacts =
+      session.artifacts && session.artifacts.length > 0 ? session.artifacts : existing?.artifacts || [];
+    const effectiveFilesTouched =
+      session.filesTouched && session.filesTouched.length > 0 ? session.filesTouched : existing?.filesTouched || [];
+    const effectiveMetadata =
+      session.metadata && Object.keys(session.metadata).length > 0 ? session.metadata : existing?.metadata || {};
+    const effectiveFirstPrompt =
+      session.firstPrompt && session.firstPrompt !== "" ? session.firstPrompt : existing?.firstPrompt || "";
     const effectiveRole = session.role ?? existing?.role ?? undefined;
     const effectiveProjectPath = session.projectPath ?? existing?.projectPath ?? null;
     const effectiveLogMtime = session.logMtime ?? existing?.logMtime ?? undefined;
     const effectiveLogSize = session.logSize ?? existing?.logSize ?? undefined;
 
-    const stepTimestamps = safeSteps
-      .map((s) => s.createdAt)
-      .filter((t): t is number => t !== undefined);
+    const stepTimestamps = safeSteps.map((s) => s.createdAt).filter((t): t is number => t !== undefined);
     const lastActiveAt =
       stepTimestamps.length > 0
         ? Math.max(...stepTimestamps)
-        : session.lastActiveAt ?? session.createdAt ?? Date.now();
+        : (session.lastActiveAt ?? session.createdAt ?? Date.now());
 
     const totalTurns = turns ? turns.length : (session.totalTurns ?? existing?.totalTurns ?? 0);
     const totalSteps = steps ? steps.length : (session.totalSteps ?? existing?.totalSteps ?? safeSteps.length);
@@ -915,9 +854,7 @@ export class InMemoryHistoryStore implements HistoryStore {
             vec = new Float32Array(EMBEDDING_DIMENSION);
           } else if (t.turnVector.length === EMBEDDING_DIMENSION) {
             vec =
-              t.turnVector instanceof Float32Array
-                ? new Float32Array(t.turnVector)
-                : Float32Array.from(t.turnVector);
+              t.turnVector instanceof Float32Array ? new Float32Array(t.turnVector) : Float32Array.from(t.turnVector);
           } else {
             vec = new Float32Array(EMBEDDING_DIMENSION);
             vec.set(t.turnVector);
@@ -926,14 +863,14 @@ export class InMemoryHistoryStore implements HistoryStore {
             ...t,
             turnVector: vec,
           };
-        })
+        }),
       );
     }
 
     if (steps) {
       this.stepsMap.set(
         session.id,
-        steps.map((s) => ({ ...s }))
+        steps.map((s) => ({ ...s })),
       );
     }
 
@@ -1058,9 +995,7 @@ export class InMemoryHistoryStore implements HistoryStore {
 
     if (resolvedProjectPath !== undefined) {
       const pathFilter = resolvedProjectPath.toLowerCase();
-      sessions = sessions.filter((s) =>
-        s.projectPath?.toLowerCase().includes(pathFilter)
-      );
+      sessions = sessions.filter((s) => s.projectPath?.toLowerCase().includes(pathFilter));
     }
 
     if (options.hasErrors === true) {
@@ -1194,8 +1129,7 @@ export class InMemoryHistoryStore implements HistoryStore {
     if (options.turnIndex !== undefined) {
       const turns = this.turnsMap.get(resolvedSessionId) || [];
       const maxTurn = turns.length > 0 ? Math.max(...turns.map((t) => t.turnIndex)) : 0;
-      const resolvedTurn =
-        options.turnIndex < 0 ? maxTurn + 1 + options.turnIndex : options.turnIndex;
+      const resolvedTurn = options.turnIndex < 0 ? maxTurn + 1 + options.turnIndex : options.turnIndex;
       steps = steps.filter((s) => s.turnIndex === resolvedTurn);
     }
 
@@ -1245,11 +1179,7 @@ export class InMemoryHistoryStore implements HistoryStore {
     return steps;
   }
 
-  getStepsForTurns(
-    sessionId: string,
-    turnIndices: number[],
-    options: GetStepsOptions = {}
-  ): Map<number, StepData[]> {
+  getStepsForTurns(sessionId: string, turnIndices: number[], options: GetStepsOptions = {}): Map<number, StepData[]> {
     const result = new Map<number, StepData[]>();
     if (!turnIndices || turnIndices.length === 0) {
       return result;
@@ -1272,9 +1202,7 @@ export class InMemoryHistoryStore implements HistoryStore {
     const gather = (id: string, depth: number) => {
       if (depth > 10 || visited.has(id)) return;
       visited.add(id);
-      const children = Array.from(this.sessionsMap.values()).filter(
-        (s) => s.parentId === id
-      );
+      const children = Array.from(this.sessionsMap.values()).filter((s) => s.parentId === id);
       for (const child of children) {
         gather(child.id, depth + 1);
       }
@@ -1287,18 +1215,14 @@ export class InMemoryHistoryStore implements HistoryStore {
     sessionId: string,
     maxDepth = 3,
     includeAncestors = true,
-    includeMandate = false
+    includeMandate = false,
   ): SessionRelationshipResult | null {
     const currentSession = this.sessionsMap.get(sessionId);
     if (!currentSession) return null;
 
     const effectiveMaxDepth = Math.min(Math.max(1, maxDepth || 3), 10);
 
-    const buildNode = (
-      s: SessionData,
-      currentDepth: number,
-      visited: Set<string>
-    ): SessionRelationshipNode => {
+    const buildNode = (s: SessionData, currentDepth: number, visited: Set<string>): SessionRelationshipNode => {
       const turns = this.turnsMap.get(s.id) || [];
       const node: SessionRelationshipNode = {
         id: s.id,
@@ -1322,7 +1246,7 @@ export class InMemoryHistoryStore implements HistoryStore {
 
       if (currentDepth < effectiveMaxDepth) {
         const directChildren = Array.from(this.sessionsMap.values()).filter(
-          (cand) => cand.parentId === s.id && !visited.has(cand.id)
+          (cand) => cand.parentId === s.id && !visited.has(cand.id),
         );
         if (directChildren.length > 0) {
           node.children = directChildren.map((c) => {
@@ -1370,13 +1294,15 @@ export class InMemoryHistoryStore implements HistoryStore {
 
     const parentNode =
       currentSession.parentId && this.sessionsMap.get(currentSession.parentId)
-        ? buildNode(this.sessionsMap.get(currentSession.parentId)!, 0, new Set([currentSession.id, currentSession.parentId]))
+        ? buildNode(
+            this.sessionsMap.get(currentSession.parentId)!,
+            0,
+            new Set([currentSession.id, currentSession.parentId]),
+          )
         : null;
 
     const visitedRoot = new Set<string>([currentSession.id]);
-    const directChildren = Array.from(this.sessionsMap.values()).filter(
-      (s) => s.parentId === currentSession.id
-    );
+    const directChildren = Array.from(this.sessionsMap.values()).filter((s) => s.parentId === currentSession.id);
     const childrenNodes = directChildren.map((c) => {
       const branchVisited = new Set(visitedRoot);
       branchVisited.add(c.id);
@@ -1403,11 +1329,7 @@ export class InMemoryHistoryStore implements HistoryStore {
     };
   }
 
-  getArtifactDescriptors(
-    sessionId: string,
-    includeSubtree = false,
-    artifactName?: string
-  ): ArtifactDescriptor[] {
+  getArtifactDescriptors(sessionId: string, includeSubtree = false, artifactName?: string): ArtifactDescriptor[] {
     const session = this.sessionsMap.get(sessionId);
     if (!session) return [];
 
@@ -1441,11 +1363,7 @@ export class InMemoryHistoryStore implements HistoryStore {
     return descriptors;
   }
 
-  getArtifacts(
-    sessionId: string,
-    includeSubtree = false,
-    artifactName?: string
-  ): string[] {
+  getArtifacts(sessionId: string, includeSubtree = false, artifactName?: string): string[] {
     const descriptors = this.getArtifactDescriptors(sessionId, includeSubtree, artifactName);
     return Array.from(new Set(descriptors.map((d) => d.filename)));
   }
@@ -1553,14 +1471,8 @@ export class InMemoryHistoryStore implements HistoryStore {
         totalCalls: e.totalCalls,
         errorCount: e.errorCount,
         successCount: e.successCount,
-        failureRate:
-          e.totalCalls > 0
-            ? Math.round((e.errorCount * 1000.0) / e.totalCalls) / 10.0
-            : 0.0,
-        avgDurationMs:
-          e.durationCalls > 0
-            ? Math.round((e.totalDurationMs * 10.0) / e.durationCalls) / 10.0
-            : 0.0,
+        failureRate: e.totalCalls > 0 ? Math.round((e.errorCount * 1000.0) / e.totalCalls) / 10.0 : 0.0,
+        avgDurationMs: e.durationCalls > 0 ? Math.round((e.totalDurationMs * 10.0) / e.durationCalls) / 10.0 : 0.0,
       }))
       .sort((a, b) => b.totalCalls - a.totalCalls);
 
@@ -1578,7 +1490,7 @@ export class InMemoryHistoryStore implements HistoryStore {
       projectPath?: string;
       scope?: "workspace" | "all";
       filter?: SearchHistoryFilter;
-    } = {}
+    } = {},
   ): VectorSearchResult[] {
     const floatVec = normalizeQueryVector(queryVector);
 
@@ -1600,9 +1512,7 @@ export class InMemoryHistoryStore implements HistoryStore {
         }
 
         const tVec =
-          turn.turnVector instanceof Float32Array
-            ? turn.turnVector
-            : Float32Array.from(turn.turnVector as number[]);
+          turn.turnVector instanceof Float32Array ? turn.turnVector : Float32Array.from(turn.turnVector as number[]);
         const similarity = cosineSimilarityFloat32(floatVec, tVec);
         const safeSimilarity = Number.isNaN(similarity) ? 0 : similarity;
 
@@ -1631,7 +1541,7 @@ export class InMemoryHistoryStore implements HistoryStore {
       projectPath?: string;
       scope?: "workspace" | "all";
       filter?: SearchHistoryFilter;
-    } = {}
+    } = {},
   ): FTSSearchResult[] {
     const query = queryText.toLowerCase();
     if (!query || query.trim().length === 0) {
@@ -1686,7 +1596,7 @@ export class InMemoryHistoryStore implements HistoryStore {
 
   getActiveProjectPath(): string | undefined {
     let mostRecentTime = -1;
-    let mostRecentPath: string | undefined = undefined;
+    let mostRecentPath: string | undefined;
 
     for (const session of this.sessionsMap.values()) {
       if (!session.projectPath) continue;
@@ -1718,7 +1628,7 @@ export class InMemoryHistoryStore implements HistoryStore {
   search(
     queryVector: number[],
     limit: number,
-    options?: { projectPath?: string; scope?: "workspace" | "all" }
+    options?: { projectPath?: string; scope?: "workspace" | "all" },
   ): SearchResult[] {
     return legacySearchShim(this, queryVector, limit, options);
   }
@@ -1736,20 +1646,21 @@ export class SqliteHistoryStore implements HistoryStore {
     initDatabaseSchema(this.db);
   }
 
-  saveSession(
-    session: SessionData,
-    turns?: TurnData[],
-    steps?: StepData[]
-  ): void {
+  saveSession(session: SessionData, turns?: TurnData[], steps?: StepData[]): void {
     const db = this.db;
     db.exec("BEGIN TRANSACTION;");
     try {
       const safeSteps = steps || session.steps || [];
-      const artifactsJson = session.artifacts && session.artifacts.length > 0 ? JSON.stringify(session.artifacts) : null;
-      const filesTouchedJson = session.filesTouched && session.filesTouched.length > 0 ? JSON.stringify(session.filesTouched) : null;
-      const metadataJson = session.metadata && Object.keys(session.metadata).length > 0 ? JSON.stringify(session.metadata) : null;
+      const artifactsJson =
+        session.artifacts && session.artifacts.length > 0 ? JSON.stringify(session.artifacts) : null;
+      const filesTouchedJson =
+        session.filesTouched && session.filesTouched.length > 0 ? JSON.stringify(session.filesTouched) : null;
+      const metadataJson =
+        session.metadata && Object.keys(session.metadata).length > 0 ? JSON.stringify(session.metadata) : null;
 
-      const existing = db.prepare("SELECT parent_id, root_id, depth, title FROM sessions WHERE id = ?").get(session.id) as any;
+      const existing = db
+        .prepare("SELECT parent_id, root_id, depth, title FROM sessions WHERE id = ?")
+        .get(session.id) as any;
       let effectiveParentId = session.parentId || null;
       if (!effectiveParentId && existing?.parent_id) {
         const pCheck = db.prepare("SELECT created_at FROM sessions WHERE id = ?").get(existing.parent_id) as any;
@@ -1761,7 +1672,7 @@ export class SqliteHistoryStore implements HistoryStore {
         effectiveParentId = null;
       }
 
-      let parentRow: any = undefined;
+      let parentRow: any;
       if (effectiveParentId) {
         parentRow = db.prepare("SELECT id, root_id, depth FROM sessions WHERE id = ?").get(effectiveParentId) as any;
       }
@@ -1770,7 +1681,8 @@ export class SqliteHistoryStore implements HistoryStore {
       if (!resolvedDepth) {
         resolvedDepth = parentRow ? (parentRow.depth ?? 0) + 1 : (existing?.depth ?? 0);
       }
-      const resolvedRootId = session.rootId || parentRow?.root_id || parentRow?.id || effectiveParentId || existing?.root_id || null;
+      const resolvedRootId =
+        session.rootId || parentRow?.root_id || parentRow?.id || effectiveParentId || existing?.root_id || null;
 
       // 1. Pre-insert stub records for parent and root before primary upsert
       const insertStub = db.prepare(`
@@ -1778,22 +1690,30 @@ export class SqliteHistoryStore implements HistoryStore {
         VALUES (?, ?, 'Unknown Session', ?, ?, '')
       `);
       if (effectiveParentId) {
-        insertStub.run(effectiveParentId, session.adapter || "unknown", session.createdAt || Date.now(), session.lastActiveAt || Date.now());
+        insertStub.run(
+          effectiveParentId,
+          session.adapter || "unknown",
+          session.createdAt || Date.now(),
+          session.lastActiveAt || Date.now(),
+        );
       }
       if (resolvedRootId && resolvedRootId !== effectiveParentId && resolvedRootId !== session.id) {
-        insertStub.run(resolvedRootId, session.adapter || "unknown", session.createdAt || Date.now(), session.lastActiveAt || Date.now());
+        insertStub.run(
+          resolvedRootId,
+          session.adapter || "unknown",
+          session.createdAt || Date.now(),
+          session.lastActiveAt || Date.now(),
+        );
       }
 
-      const stepTimestamps = safeSteps
-        .map((s) => s.createdAt)
-        .filter((t): t is number => t !== undefined);
+      const stepTimestamps = safeSteps.map((s) => s.createdAt).filter((t): t is number => t !== undefined);
       const lastActiveAt =
         stepTimestamps.length > 0
           ? Math.max(...stepTimestamps)
-          : session.lastActiveAt ?? session.createdAt ?? Date.now();
+          : (session.lastActiveAt ?? session.createdAt ?? Date.now());
 
-      const totalTurns = turns ? turns.length : session.totalTurns ?? 0;
-      const totalSteps = steps ? steps.length : session.totalSteps ?? safeSteps.length;
+      const totalTurns = turns ? turns.length : (session.totalTurns ?? 0);
+      const totalSteps = steps ? steps.length : (session.totalSteps ?? safeSteps.length);
       const lifecycleStatus = session.lifecycle?.status ?? "completed";
       const hasTurnCompletion = session.lifecycle?.hasTurnCompletion !== false ? 1 : 0;
       const lastStepIndex = session.lifecycle?.lastStepIndex ?? null;
@@ -1875,7 +1795,7 @@ export class SqliteHistoryStore implements HistoryStore {
         lifecycleStatus,
         hasTurnCompletion,
         lastStepIndex,
-        lastToolExecuted
+        lastToolExecuted,
       );
 
       // 3. Pre-insert child stubs AND resolve backward linkage strictly before transcript_steps
@@ -1896,8 +1816,23 @@ export class SqliteHistoryStore implements HistoryStore {
       ]);
       for (const childId of referencedChildIds) {
         if (childId && childId !== session.id) {
-          childStubStmt.run(childId, session.adapter || "unknown", session.createdAt || Date.now(), session.lastActiveAt || Date.now(), session.id, resolvedRootId || session.id, resolvedDepth + 1);
-          updateChildLinkStmt.run(session.id, resolvedRootId || session.id, resolvedDepth + 1, resolvedDepth + 1, childId, session.createdAt || 0);
+          childStubStmt.run(
+            childId,
+            session.adapter || "unknown",
+            session.createdAt || Date.now(),
+            session.lastActiveAt || Date.now(),
+            session.id,
+            resolvedRootId || session.id,
+            resolvedDepth + 1,
+          );
+          updateChildLinkStmt.run(
+            session.id,
+            resolvedRootId || session.id,
+            resolvedDepth + 1,
+            resolvedDepth + 1,
+            childId,
+            session.createdAt || 0,
+          );
         }
       }
 
@@ -1951,7 +1886,7 @@ export class SqliteHistoryStore implements HistoryStore {
             turn.errorCount ?? 0,
             turn.durationMs ?? 0,
             turn.isUndone ? 1 : 0,
-            turn.createdAt ?? session.createdAt ?? Date.now()
+            turn.createdAt ?? session.createdAt ?? Date.now(),
           );
         }
       }
@@ -1992,7 +1927,7 @@ export class SqliteHistoryStore implements HistoryStore {
             step.toolDurationMs ?? null,
             step.subagentSessionId ?? null,
             step.createdAt ?? session.createdAt ?? Date.now(),
-            step.isUndone ? 1 : 0
+            step.isUndone ? 1 : 0,
           );
         }
       }
@@ -2005,9 +1940,9 @@ export class SqliteHistoryStore implements HistoryStore {
   }
 
   getSessionLogStats(): Map<string, { logMtime: number; logSize: number }> {
-    const rows = this.db.prepare(
-      "SELECT id, log_mtime, log_size FROM sessions WHERE log_mtime IS NOT NULL AND log_size IS NOT NULL"
-    ).all() as Array<{ id: string; log_mtime: number; log_size: number }>;
+    const rows = this.db
+      .prepare("SELECT id, log_mtime, log_size FROM sessions WHERE log_mtime IS NOT NULL AND log_size IS NOT NULL")
+      .all() as Array<{ id: string; log_mtime: number; log_size: number }>;
     const map = new Map<string, { logMtime: number; logSize: number }>();
     for (const row of rows) {
       map.set(row.id, { logMtime: row.log_mtime, logSize: row.log_size });
@@ -2026,7 +1961,7 @@ export class SqliteHistoryStore implements HistoryStore {
       const nextPrefix = cleanId.slice(0, -1) + String.fromCharCode(cleanId.charCodeAt(cleanId.length - 1) + 1);
       row = this.db
         .prepare(
-          "SELECT * FROM sessions WHERE id >= ? AND id < ? ORDER BY last_active_at DESC, created_at DESC LIMIT 1"
+          "SELECT * FROM sessions WHERE id >= ? AND id < ? ORDER BY last_active_at DESC, created_at DESC LIMIT 1",
         )
         .get(cleanId, nextPrefix) as any;
     }
@@ -2099,13 +2034,9 @@ export class SqliteHistoryStore implements HistoryStore {
     }
 
     if (options.hasErrors === true) {
-      where.push(
-        "EXISTS (SELECT 1 FROM transcript_turns WHERE session_id = s.id AND error_count > 0)"
-      );
+      where.push("EXISTS (SELECT 1 FROM transcript_turns WHERE session_id = s.id AND error_count > 0)");
     } else if (options.hasErrors === false) {
-      where.push(
-        "NOT EXISTS (SELECT 1 FROM transcript_turns WHERE session_id = s.id AND error_count > 0)"
-      );
+      where.push("NOT EXISTS (SELECT 1 FROM transcript_turns WHERE session_id = s.id AND error_count > 0)");
     }
 
     if (options.timeRange !== undefined) {
@@ -2188,9 +2119,7 @@ export class SqliteHistoryStore implements HistoryStore {
     if (cleanId.length >= 6 && cleanId.length < 36) {
       const nextPrefix = cleanId.slice(0, -1) + String.fromCharCode(cleanId.charCodeAt(cleanId.length - 1) + 1);
       const row = this.db
-        .prepare(
-          "SELECT id FROM sessions WHERE id = ? OR (id >= ? AND id < ?) ORDER BY last_active_at DESC LIMIT 1"
-        )
+        .prepare("SELECT id FROM sessions WHERE id = ? OR (id >= ? AND id < ?) ORDER BY last_active_at DESC LIMIT 1")
         .get(cleanId, cleanId, nextPrefix) as { id: string } | undefined;
       if (row?.id) return row.id;
     }
@@ -2292,8 +2221,7 @@ export class SqliteHistoryStore implements HistoryStore {
         .prepare("SELECT MAX(turn_index) as max_idx FROM transcript_turns WHERE session_id = ?")
         .get(resolvedSessionId) as { max_idx: number | null } | undefined;
       const maxTurn = maxRow?.max_idx ?? 0;
-      const resolvedTurn =
-        options.turnIndex < 0 ? maxTurn + 1 + options.turnIndex : options.turnIndex;
+      const resolvedTurn = options.turnIndex < 0 ? maxTurn + 1 + options.turnIndex : options.turnIndex;
       sql += ` AND turn_index = ?`;
       params.push(resolvedTurn);
     }
@@ -2316,11 +2244,7 @@ export class SqliteHistoryStore implements HistoryStore {
     return rows.map((r) => mapRowToStepData(r));
   }
 
-  getStepsForTurns(
-    sessionId: string,
-    turnIndices: number[],
-    options: GetStepsOptions = {}
-  ): Map<number, StepData[]> {
+  getStepsForTurns(sessionId: string, turnIndices: number[], options: GetStepsOptions = {}): Map<number, StepData[]> {
     const result = new Map<number, StepData[]>();
     if (!turnIndices || turnIndices.length === 0) {
       return result;
@@ -2375,17 +2299,14 @@ export class SqliteHistoryStore implements HistoryStore {
     sessionId: string,
     maxDepth = 3,
     includeAncestors = true,
-    includeMandate = false
+    includeMandate = false,
   ): SessionRelationshipResult | null {
     const current = this.getSession(sessionId);
     if (!current) return null;
 
     const effectiveMaxDepth = Math.min(Math.max(1, maxDepth || 3), 10);
 
-    const buildSqliteNode = (
-      row: any,
-      depth: number
-    ): SessionRelationshipNode => {
+    const buildSqliteNode = (row: any, depth: number): SessionRelationshipNode => {
       const node: SessionRelationshipNode = {
         id: row.id,
         adapter: row.adapter,
@@ -2446,9 +2367,7 @@ export class SqliteHistoryStore implements HistoryStore {
     if (current.parentId) {
       parentNode = ancestors.find((a) => a.id === current.parentId) || null;
       if (!parentNode) {
-        const pRow = this.db
-          .prepare("SELECT * FROM sessions WHERE id = ?")
-          .get(current.parentId) as any;
+        const pRow = this.db.prepare("SELECT * FROM sessions WHERE id = ?").get(current.parentId) as any;
         if (pRow) {
           parentNode = buildSqliteNode(pRow, 1);
         }
@@ -2484,7 +2403,7 @@ export class SqliteHistoryStore implements HistoryStore {
     const buildChildrenTree = (
       parentId: string,
       currentDepth: number,
-      visited: Set<string>
+      visited: Set<string>,
     ): SessionRelationshipNode[] => {
       if (currentDepth > effectiveMaxDepth) return [];
       const directChildren = childrenByParent.get(parentId) || [];
@@ -2546,25 +2465,17 @@ export class SqliteHistoryStore implements HistoryStore {
     };
   }
 
-  getArtifactDescriptors(
-    sessionId: string,
-    includeSubtree = false,
-    artifactName?: string
-  ): ArtifactDescriptor[] {
+  getArtifactDescriptors(sessionId: string, includeSubtree = false, artifactName?: string): ArtifactDescriptor[] {
     const session = this.getSession(sessionId);
     if (!session) return [];
 
-    const targetSessionIds = includeSubtree
-      ? this.getSubtreeSessionIds(sessionId)
-      : [sessionId];
+    const targetSessionIds = includeSubtree ? this.getSubtreeSessionIds(sessionId) : [sessionId];
 
     if (targetSessionIds.length === 0) return [];
 
     const placeholders = targetSessionIds.map(() => "?").join(",");
     const rows = this.db
-      .prepare(
-        `SELECT id, artifacts FROM sessions WHERE id IN (${placeholders}) AND artifacts IS NOT NULL`
-      )
+      .prepare(`SELECT id, artifacts FROM sessions WHERE id IN (${placeholders}) AND artifacts IS NOT NULL`)
       .all(...targetSessionIds) as { id: string; artifacts: string }[];
 
     const descriptors: ArtifactDescriptor[] = [];
@@ -2588,16 +2499,8 @@ export class SqliteHistoryStore implements HistoryStore {
     return descriptors;
   }
 
-  getArtifacts(
-    sessionId: string,
-    includeSubtree = false,
-    artifactName?: string
-  ): string[] {
-    const descriptors = this.getArtifactDescriptors(
-      sessionId,
-      includeSubtree,
-      artifactName
-    );
+  getArtifacts(sessionId: string, includeSubtree = false, artifactName?: string): string[] {
+    const descriptors = this.getArtifactDescriptors(sessionId, includeSubtree, artifactName);
     return Array.from(new Set(descriptors.map((d) => d.filename)));
   }
 
@@ -2637,9 +2540,7 @@ export class SqliteHistoryStore implements HistoryStore {
     sessionSubquery += " ORDER BY last_active_at DESC";
 
     const sessionLimit =
-      typeof options.limit === "number" && Number.isFinite(options.limit)
-        ? Math.max(1, Math.floor(options.limit))
-        : 30;
+      typeof options.limit === "number" && Number.isFinite(options.limit) ? Math.max(1, Math.floor(options.limit)) : 30;
 
     sessionSubquery += " LIMIT ?";
     subParams.push(sessionLimit);
@@ -2723,7 +2624,7 @@ export class SqliteHistoryStore implements HistoryStore {
       projectPath?: string;
       scope?: "workspace" | "all";
       filter?: SearchHistoryFilter;
-    } = {}
+    } = {},
   ): VectorSearchResult[] {
     const floatVec = normalizeQueryVector(queryVector);
 
@@ -2776,7 +2677,7 @@ export class SqliteHistoryStore implements HistoryStore {
       projectPath?: string;
       scope?: "workspace" | "all";
       filter?: SearchHistoryFilter;
-    } = {}
+    } = {},
   ): FTSSearchResult[] {
     const onlyUserPrompts = options.filter?.onlyUserPrompts === true;
     const ftsExpression = sanitizeFts5Query(queryText, onlyUserPrompts);
@@ -2826,9 +2727,7 @@ export class SqliteHistoryStore implements HistoryStore {
 
   getActiveProjectPath(): string | undefined {
     const row = this.db
-      .prepare(
-        "SELECT project_path FROM sessions WHERE project_path IS NOT NULL ORDER BY last_active_at DESC LIMIT 1"
-      )
+      .prepare("SELECT project_path FROM sessions WHERE project_path IS NOT NULL ORDER BY last_active_at DESC LIMIT 1")
       .get() as { project_path: string } | undefined;
     return row?.project_path;
   }
@@ -2854,17 +2753,13 @@ export class SqliteHistoryStore implements HistoryStore {
   search(
     queryVector: number[],
     limit: number,
-    options?: { projectPath?: string; scope?: "workspace" | "all" }
+    options?: { projectPath?: string; scope?: "workspace" | "all" },
   ): SearchResult[] {
     return legacySearchShim(this, queryVector, limit, options);
   }
 }
 
-export function legacySaveShim(
-  store: HistoryStore,
-  session: SessionData,
-  embeddings?: SessionEmbeddings
-): void {
+export function legacySaveShim(store: HistoryStore, session: SessionData, embeddings?: SessionEmbeddings): void {
   const turns: TurnData[] = [];
   const steps: StepData[] = session.steps || [];
 
@@ -2885,10 +2780,7 @@ export function legacySaveShim(
   store.saveSession(session, turns, steps);
 }
 
-export function legacyQueryShim(
-  store: HistoryStore,
-  options: QueryOptions
-): QueryResult {
+export function legacyQueryShim(store: HistoryStore, options: QueryOptions): QueryResult {
   let sessions: SessionData[];
   if (options.sessionId) {
     const single = store.getSession(options.sessionId);
@@ -2932,7 +2824,7 @@ export function legacySearchShim(
   store: HistoryStore,
   queryVector: number[],
   limit: number,
-  options?: { projectPath?: string; scope?: "workspace" | "all" }
+  options?: { projectPath?: string; scope?: "workspace" | "all" },
 ): SearchResult[] {
   const results = store.searchTurnsVector(queryVector, limit, options);
   return results.map((r) => ({

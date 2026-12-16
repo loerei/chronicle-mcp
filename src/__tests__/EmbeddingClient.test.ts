@@ -1,11 +1,11 @@
-import { describe, it } from "vitest";
 import assert from "node:assert";
+import { describe, it } from "vitest";
 import {
-  vectorToBlob,
   blobToVector,
   cosineSimilarityFloat32,
-  EMBEDDING_DIMENSION,
   EMBEDDING_BLOB_SIZE,
+  EMBEDDING_DIMENSION,
+  vectorToBlob,
 } from "../embeddings.js";
 import { MockEmbeddingClient } from "./doubles/MockEmbeddingClient.js";
 
@@ -58,7 +58,7 @@ describe("EmbeddingClient & Binary Vector Tests", () => {
       for (let i = 0; i < EMBEDDING_DIMENSION; i++) {
         assert.ok(
           Math.abs(restored[i] - original[i]) < 1e-6,
-          `Mismatch at index ${i}: expected ${original[i]}, got ${restored[i]}`
+          `Mismatch at index ${i}: expected ${original[i]}, got ${restored[i]}`,
         );
       }
     });
@@ -77,7 +77,7 @@ describe("EmbeddingClient & Binary Vector Tests", () => {
       for (let i = 0; i < EMBEDDING_DIMENSION; i++) {
         assert.ok(
           Math.abs(restored[i] - i * 1.5) < 1e-5,
-          `Unaligned mismatch at ${i}: expected ${i * 1.5}, got ${restored[i]}`
+          `Unaligned mismatch at ${i}: expected ${i * 1.5}, got ${restored[i]}`,
         );
       }
     });
@@ -111,7 +111,7 @@ describe("EmbeddingClient & Binary Vector Tests", () => {
       const vecA = new Float32Array([1.0, 2.0, 3.0]);
       const vecB = new Float32Array([-1.0, -2.0, -3.0]);
       const sim = cosineSimilarityFloat32(vecA, vecB);
-      assert.ok(Math.abs(sim - (-1.0)) < 1e-5, `Expected ~-1.0, got ${sim}`);
+      assert.ok(Math.abs(sim - -1.0) < 1e-5, `Expected ~-1.0, got ${sim}`);
     });
 
     it("returns 0.0 when comparing against all-zero vectors without NaN", () => {
@@ -129,4 +129,3 @@ describe("EmbeddingClient & Binary Vector Tests", () => {
     });
   });
 });
-

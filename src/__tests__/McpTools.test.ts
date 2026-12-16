@@ -1,39 +1,27 @@
-import { describe, it, beforeEach, afterEach } from "vitest";
 import assert from "node:assert";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import {
-  getStore,
-  setStore,
-  SqliteHistoryStore,
-} from "../db.js";
-import {
-  SessionData,
-  TurnData,
-  StepData,
-} from "../adapters/types.js";
+import { afterEach, beforeEach, describe, it } from "vitest";
+import { AntigravityAdapter, setAntigravityAdapter } from "../adapters/Antigravity.js";
+import type { SessionData, StepData, TurnData } from "../adapters/types.js";
+import { SqliteHistoryStore, setStore } from "../db.js";
+import { type EmbeddingClient, getEmbeddingClient, setEmbeddingClient } from "../embeddings.js";
+import { handleChronicleGuide } from "../guide.js";
 import {
   getMcpToolDefinitions,
   handleCallToolRequest,
-  handleListSessions,
-  handleGetSessionRelationship,
   handleGetSessionArtifacts,
+  handleGetSessionBenchmarks,
+  handleGetSessionRelationship,
+  handleGetToolUsageStats,
+  handleListSessions,
+  handleOutputWrite,
   handleQueryTranscript,
   handleSearchHistory,
-  handleGetToolUsageStats,
-  handleGetSessionBenchmarks,
-  handleOutputWrite,
   isProgressiveDisclosureEnabled,
   resetKillswitchState,
 } from "../index.js";
-import { handleChronicleGuide } from "../guide.js";
-import { AntigravityAdapter, setAntigravityAdapter } from "../adapters/Antigravity.js";
-import {
-  type EmbeddingClient,
-  getEmbeddingClient,
-  setEmbeddingClient,
-} from "../embeddings.js";
 import { MockEmbeddingClient } from "./doubles/MockEmbeddingClient.js";
 
 describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
@@ -267,7 +255,7 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
     fs.writeFileSync(
       path.join(rootBrainDir, "implementation_plan.md"),
       "# Implementation Plan\n\n- [x] Step 1\n- [ ] Step 2\n",
-      "utf-8"
+      "utf-8",
     );
 
     const childBrainDir = path.join(brainDir, "child-sess-1");
@@ -275,7 +263,7 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
     fs.writeFileSync(
       path.join(childBrainDir, "walkthrough.md"),
       "# Walkthrough\n\nAll tests passed successfully.\n",
-      "utf-8"
+      "utf-8",
     );
   }
 
@@ -560,26 +548,20 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
     populateSampleData();
 
     // 1. Direct artifact retrieval
-    const resDirect = await handleGetSessionArtifacts(
-      { sessionId: "root-sess-1" },
-      brainDir
-    );
+    const resDirect = await handleGetSessionArtifacts({ sessionId: "root-sess-1" }, brainDir);
     assert.ok(resDirect.content[0].text.includes("File: [implementation_plan.md]"));
     assert.ok(resDirect.content[0].text.includes("Step 1"));
     assert.ok(!resDirect.content[0].text.includes("walkthrough.md"));
 
     // 2. Subtree artifact retrieval
-    const resSubtree = await handleGetSessionArtifacts(
-      { sessionId: "root-sess-1", includeSubtree: true },
-      brainDir
-    );
+    const resSubtree = await handleGetSessionArtifacts({ sessionId: "root-sess-1", includeSubtree: true }, brainDir);
     assert.ok(resSubtree.content[0].text.includes("File: [implementation_plan.md]"));
     assert.ok(resSubtree.content[0].text.includes("File: [walkthrough.md]"));
 
     // 3. Artifact name filter
     const resFiltered = await handleGetSessionArtifacts(
       { sessionId: "root-sess-1", includeSubtree: true, artifactName: "walkthrough" },
-      brainDir
+      brainDir,
     );
     assert.ok(!resFiltered.content[0].text.includes("implementation_plan.md"));
     assert.ok(resFiltered.content[0].text.includes("File: [walkthrough.md]"));
@@ -624,7 +606,7 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
       async () => {
         await handleCallToolRequest("non_existent_tool", {});
       },
-      { message: 'Tool "non_existent_tool" not found.' }
+      { message: 'Tool "non_existent_tool" not found.' },
     );
   });
 
@@ -711,9 +693,7 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
 
     // Path containment block using OS-aware absolute path strictly outside authorizedRoots
     const dangerousPath =
-      process.platform === "win32"
-        ? "Z:\\unauthorized\\evil.md"
-        : "/etc/chronicle-unauthorized/evil.md";
+      process.platform === "win32" ? "Z:\\unauthorized\\evil.md" : "/etc/chronicle-unauthorized/evil.md";
     const resBlocked = handleOutputWrite("evil payload", dangerousPath);
     assert.strictEqual(resBlocked.isError, true);
     assert.ok(resBlocked.content[0].text.includes("Access denied"));
@@ -753,14 +733,7 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
     const resJson = await handleListSessions({ format: "json" });
     const jsonList = JSON.parse(resJson.content[0].text);
     assert.strictEqual(jsonList.length, 3);
-    assert.deepEqual(Object.keys(jsonList[0]), [
-      "id",
-      "title",
-      "project_path",
-      "total_turns",
-      "total_steps",
-      "role",
-    ]);
+    assert.deepEqual(Object.keys(jsonList[0]), ["id", "title", "project_path", "total_turns", "total_steps", "role"]);
 
     // 3. Custom fields projection in JSON
     const resProj = await handleListSessions({ format: "json", fields: ["id", "title", "totalTurns"] });
@@ -789,7 +762,11 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
     const resMd = await handleGetToolUsageStats({ projectPath: "d:/projects/my-app", format: "markdown" });
     const mdText = resMd.content[0].text;
     assert.ok(mdText.includes("# Tool Usage & Execution Statistics"));
-    assert.ok(mdText.includes("| Tool Name | Server | Calls | Failures | Error Rate (%) | Avg Duration (ms) | Thrashing Loop |"));
+    assert.ok(
+      mdText.includes(
+        "| Tool Name | Server | Calls | Failures | Error Rate (%) | Avg Duration (ms) | Thrashing Loop |",
+      ),
+    );
     assert.ok(mdText.includes("write_to_file"));
 
     // 2. Default JSON format
@@ -812,7 +789,11 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
 
     // 4. Output write to disk
     const exportStatsFile = path.join(tempDir, "stats_export.md");
-    const resDisk = await handleGetToolUsageStats({ projectPath: "d:/projects/my-app", format: "markdown", output: exportStatsFile });
+    const resDisk = await handleGetToolUsageStats({
+      projectPath: "d:/projects/my-app",
+      format: "markdown",
+      output: exportStatsFile,
+    });
     assert.ok(!resDisk.isError);
     assert.ok(fs.existsSync(exportStatsFile));
     assert.ok(fs.readFileSync(exportStatsFile, "utf-8").includes("# Tool Usage & Execution Statistics"));
@@ -949,7 +930,7 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
 
     assert.ok(
       reductionRate >= 0.75,
-      `Expected >= 75% size/token reduction, but got ${(reductionRate * 100).toFixed(1)}% (Full: ${fullSize} bytes, Compact: ${compactSize} bytes)`
+      `Expected >= 75% size/token reduction, but got ${(reductionRate * 100).toFixed(1)}% (Full: ${fullSize} bytes, Compact: ${compactSize} bytes)`,
     );
   });
 
@@ -971,7 +952,7 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
         sender: "root-sess-1",
         message: "Verify worker state",
         timestamp: "2026-09-05T12:00:00.000Z",
-      })
+      }),
     );
 
     // Update child session lifecycle in database

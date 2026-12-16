@@ -1,14 +1,14 @@
-﻿import { describe, it } from "vitest";
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
+import { describe, it } from "vitest";
+import type { SessionData, ToolUsageReport } from "../adapters/types.js";
 import {
-  sanitizeSnippet,
-  formatSearchHistoryMarkdown,
   formatListSessionsMarkdown,
+  formatSearchHistoryMarkdown,
   formatToolUsageStatsMarkdown,
   projectFields,
+  sanitizeSnippet,
 } from "../presentation.js";
 import type { SearchHistoryResult } from "../search.js";
-import type { SessionData, ToolUsageReport } from "../adapters/types.js";
 
 describe("Presentation Layer Tests", () => {
   describe("sanitizeSnippet", () => {
@@ -46,10 +46,7 @@ describe("Presentation Layer Tests", () => {
 
   describe("formatSearchHistoryMarkdown", () => {
     it("returns explicit zero-match notification when results array is empty", () => {
-      assert.equal(
-        formatSearchHistoryMarkdown("find-bugs", []),
-        'No matching history turns found for "find-bugs".'
-      );
+      assert.equal(formatSearchHistoryMarkdown("find-bugs", []), 'No matching history turns found for "find-bugs".');
     });
 
     it("formats search results into a compact 1-line numbered markdown list", () => {
@@ -132,9 +129,15 @@ describe("Presentation Layer Tests", () => {
 
       assert.ok(markdown.startsWith("# Indexed Sessions (3 sessions, scope: workspace)\n\n"));
       // 0 errors -> no badge
-      assert.ok(markdown.includes('1. [105081dd] (chronicle-mcp) - "Progressive Disclosure Optimization" (34 turns, 857 steps)'));
+      assert.ok(
+        markdown.includes(
+          '1. [105081dd] (chronicle-mcp) - "Progressive Disclosure Optimization" (34 turns, 857 steps)',
+        ),
+      );
       // 1 error -> singular ", 1 error"
-      assert.ok(markdown.includes('2. [829fc62c] (chronicle-mcp) - "Single Error Session" (10 turns, 40 steps, 1 error)'));
+      assert.ok(
+        markdown.includes('2. [829fc62c] (chronicle-mcp) - "Single Error Session" (10 turns, 40 steps, 1 error)'),
+      );
       // 4 errors -> plural ", 4 errors"
       assert.ok(markdown.includes('3. [94564142] (cursor) - "Multiple Errors Session" (5 turns, 20 steps, 4 errors)'));
     });
@@ -143,7 +146,14 @@ describe("Presentation Layer Tests", () => {
   describe("formatToolUsageStatsMarkdown", () => {
     it("returns empty dataset notification for null or empty stats", () => {
       assert.equal(formatToolUsageStatsMarkdown(null), "No tool usage data recorded.");
-      assert.equal(formatToolUsageStatsMarkdown({ summary: { totalCalls: 0, totalErrors: 0, overallFailureRate: 0 }, tools: [], thrashingTools: [] }), "No tool usage data recorded.");
+      assert.equal(
+        formatToolUsageStatsMarkdown({
+          summary: { totalCalls: 0, totalErrors: 0, overallFailureRate: 0 },
+          tools: [],
+          thrashingTools: [],
+        }),
+        "No tool usage data recorded.",
+      );
     });
 
     it("formats tool statistics table with pipe escaping and thrashing status", () => {
@@ -187,7 +197,11 @@ describe("Presentation Layer Tests", () => {
       const markdown = formatToolUsageStatsMarkdown(mockReport);
 
       assert.ok(markdown.includes("# Tool Usage & Execution Statistics\n\n"));
-      assert.ok(markdown.includes("| Tool Name | Server | Calls | Failures | Error Rate (%) | Avg Duration (ms) | Thrashing Loop |"));
+      assert.ok(
+        markdown.includes(
+          "| Tool Name | Server | Calls | Failures | Error Rate (%) | Avg Duration (ms) | Thrashing Loop |",
+        ),
+      );
       assert.ok(markdown.includes("| search_history | chronicle | 30 | 0 | 0.0% | 45.2 | No |"));
       // Escaped pipes in names
       assert.ok(markdown.includes("| create\\|issue | github\\|tools | 15 | 6 | 40.0% | 120.8 | YES |"));

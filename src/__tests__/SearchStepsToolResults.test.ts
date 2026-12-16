@@ -1,12 +1,7 @@
-import { describe, it, beforeEach, afterEach } from "vitest";
 import assert from "node:assert";
-import {
-  setStore,
-  SqliteHistoryStore,
-  InMemoryHistoryStore,
-  HistoryStore,
-} from "../db.js";
-import { SessionData, TurnData, StepData } from "../adapters/types.js";
+import { afterEach, beforeEach, describe, it } from "vitest";
+import type { SessionData, StepData, TurnData } from "../adapters/types.js";
+import { type HistoryStore, InMemoryHistoryStore, SqliteHistoryStore, setStore } from "../db.js";
 
 describe("search_steps paired execution trace and filter parity", () => {
   let sqliteStore: SqliteHistoryStore;

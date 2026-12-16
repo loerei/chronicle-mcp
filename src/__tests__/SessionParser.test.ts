@@ -1,20 +1,16 @@
-import { describe, it, beforeEach, afterEach } from "vitest";
 import assert from "node:assert";
 import fs from "node:fs";
-import path from "node:path";
 import os from "node:os";
+import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { SessionParser, cleanUserRequest, countTokens } from "../adapters/SessionParser.js";
+import { afterEach, beforeEach, describe, it } from "vitest";
 import { AntigravityAdapter, discoverBrainArtifacts } from "../adapters/Antigravity.js";
 import { CursorAdapter } from "../adapters/Cursor.js";
-import { InMemoryHistoryStore, setStore } from "../db.js";
 import { ADAPTERS, type DiscoverSessionsOptions, type HistoryAdapter } from "../adapters/index.js";
+import { cleanUserRequest, countTokens, SessionParser } from "../adapters/SessionParser.js";
+import { InMemoryHistoryStore, setStore } from "../db.js";
+import { type EmbeddingClient, getEmbeddingClient, setEmbeddingClient } from "../embeddings.js";
 import { syncHistory, syncSingleSession } from "../index.js";
-import {
-  type EmbeddingClient,
-  getEmbeddingClient,
-  setEmbeddingClient,
-} from "../embeddings.js";
 import { MockEmbeddingClient } from "./doubles/MockEmbeddingClient.js";
 
 describe("SessionParser Tests (2-Layer Architecture)", () => {
@@ -99,7 +95,8 @@ Always write clean code
           step_index: 0,
           source: "USER_EXPLICIT",
           status: "DONE",
-          content: "<USER_REQUEST>Initialize database schema</USER_REQUEST><ADDITIONAL_METADATA>Workspace mapping: d:\\Projects\\demo-app</ADDITIONAL_METADATA>",
+          content:
+            "<USER_REQUEST>Initialize database schema</USER_REQUEST><ADDITIONAL_METADATA>Workspace mapping: d:\\Projects\\demo-app</ADDITIONAL_METADATA>",
           created_at: "2026-08-20T10:00:00.000Z",
         }),
         JSON.stringify({
@@ -319,7 +316,7 @@ Always write clean code
       assert.strictEqual(turn.toolCount, 4); // 2 executed + 1 unsolicited + 1 pending
       assert.strictEqual(turn.errorCount, 1);
 
-      const execSteps = turn.steps?.filter(s => s.category === "execution");
+      const execSteps = turn.steps?.filter((s) => s.category === "execution");
       assert.strictEqual(execSteps?.length, 4);
       assert.strictEqual(execSteps![0].status, "DONE");
       assert.strictEqual(execSteps![0].filePath, "d:/Projects/demo/a.ts");
@@ -380,11 +377,11 @@ Always write clean code
       assert.strictEqual(session.turns?.length, 3); // 1 active Turn 1, 1 undone Turn 2, 1 active Turn 3
       assert.strictEqual(session.totalTurns, 2); // only active turns
 
-      const undoneTurn = session.turns!.find(t => t.userPrompt === "Turn 2 undone prompt");
+      const undoneTurn = session.turns!.find((t) => t.userPrompt === "Turn 2 undone prompt");
       assert.ok(undoneTurn);
       assert.strictEqual(undoneTurn.isUndone, true);
 
-      const survivingTurn = session.turns!.find(t => t.userPrompt === "Turn 2 surviving prompt");
+      const survivingTurn = session.turns!.find((t) => t.userPrompt === "Turn 2 surviving prompt");
       assert.ok(survivingTurn);
       assert.strictEqual(survivingTurn.isUndone, false);
     });
@@ -563,7 +560,7 @@ Always write clean code
       const session = SessionParser.parseAntigravity(sessionId, jsonl);
       assert.ok(session);
       const turn = session.turns![0];
-      const execStep = turn.steps?.find(s => s.category === "execution");
+      const execStep = turn.steps?.find((s) => s.category === "execution");
       assert.ok(execStep);
       assert.strictEqual(execStep.toolName, "view_file");
       assert.strictEqual(execStep.status, "DONE");
@@ -639,7 +636,12 @@ Always write clean code
 
         // Session A invokes Session B
         const jsonlA = [
-          JSON.stringify({ type: "USER_INPUT", step_index: 0, content: "Start A", created_at: "2026-08-20T10:00:00.000Z" }),
+          JSON.stringify({
+            type: "USER_INPUT",
+            step_index: 0,
+            content: "Start A",
+            created_at: "2026-08-20T10:00:00.000Z",
+          }),
           JSON.stringify({
             type: "PLANNER_RESPONSE",
             step_index: 1,
@@ -658,7 +660,12 @@ Always write clean code
 
         // Session B invokes Session A (Cycle simulation)
         const jsonlB = [
-          JSON.stringify({ type: "USER_INPUT", step_index: 0, content: "Start B", created_at: "2026-08-20T10:00:00.000Z" }),
+          JSON.stringify({
+            type: "USER_INPUT",
+            step_index: 0,
+            content: "Start B",
+            created_at: "2026-08-20T10:00:00.000Z",
+          }),
           JSON.stringify({
             type: "PLANNER_RESPONSE",
             step_index: 1,
@@ -710,7 +717,7 @@ Always write clean code
             sender: "parent-agent",
             timestamp: "2026-09-05T10:00:00.000Z",
             message: "Please proceed with task 1",
-          })
+          }),
         );
 
         // Marker 2 has no json payload (only marker)

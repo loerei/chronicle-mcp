@@ -1,5 +1,5 @@
-import { describe, it, vi } from "vitest";
 import assert from "node:assert";
+import { describe, it, vi } from "vitest";
 import { ProgressReporter } from "../progress.js";
 
 describe("ProgressReporter", () => {
@@ -12,7 +12,7 @@ describe("ProgressReporter", () => {
         lastProgress = progress;
         lastMsg = message;
       },
-      { label: "Indexing", minStep: 0, minIntervalMs: 0 }
+      { label: "Indexing", minStep: 0, minIntervalMs: 0 },
     );
 
     reporter.start(10, "Starting test...");
@@ -50,7 +50,7 @@ describe("ProgressReporter", () => {
           onStall: () => {
             onStallCalls++;
           },
-        }
+        },
       );
 
       reporter.start(5, "Processing...");

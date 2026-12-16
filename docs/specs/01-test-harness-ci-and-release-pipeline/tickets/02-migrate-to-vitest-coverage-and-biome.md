@@ -20,7 +20,7 @@ Replace the hardcoded `node --test` file list, line-shifting `scripts/fix-lcov.j
   - Migrate test runner imports (`node:test` -> `vitest` `describe`, `it`, `beforeEach`, `afterEach`, `vi`) preserving all existing test cases and assertions 1-to-1.
   - Remove `sonar.coverage.exclusions=**/*` from `sonar-project.properties` and delete `scripts/fix-lcov.js` (Replaces: [scripts/fix-lcov.js](file:///d:/Projects/chronicle-mcp/scripts/fix-lcov.js)).
 
-- [ ] 2. **Add Biome linting/formatting and cross-platform clean script**:
+- [x] 2. **Add Biome linting/formatting and cross-platform clean script**:
   - **Files:** **[NEW]** [biome.json](file:///d:/Projects/chronicle-mcp/biome.json), **[NEW]** [scripts/clean.mjs](file:///d:/Projects/chronicle-mcp/scripts/clean.mjs), **[DELETE]** [run_sync.js](file:///d:/Projects/chronicle-mcp/run_sync.js), **[DELETE]** [.cursorrules](file:///d:/Projects/chronicle-mcp/.cursorrules), **[DELETE]** [.npmrc](file:///d:/Projects/chronicle-mcp/.npmrc)
   - Add `@biomejs/biome` to `devDependencies` with `biome.json` configured for TypeScript ESM (2-space indent, double quotes, strict unused-import/variable errors, relaxed `noExplicitAny` warning until Epics 02–04 clear remaining `any` casts).
   - Add cross-platform `scripts/clean.mjs` removing `dist`, `coverage`, and `tsconfig.tsbuildinfo`.
@@ -41,7 +41,7 @@ Replace the hardcoded `node --test` file list, line-shifting `scripts/fix-lcov.j
 - [ ] `pnpm run check` executes `typecheck`, `lint`, and `test:unit` in fail-fast order with zero errors and auto-discovers all unit tests under `src/__tests__/`.
 - [ ] `pnpm run test:coverage` writes `coverage/lcov.info` with `SF:src/...` paths and verified TypeScript line numbers (no `scripts/fix-lcov.js` post-processing, and `sonar.coverage.exclusions=**/*` removed).
 - [ ] `pnpm pack --dry-run` includes only `dist/`, `README.md`, `LICENSE`, and `package.json` (zero `src/`, `.agents/`, `scripts/`, or `benchmark-logs/` leakage).
-- [ ] `pnpm install --frozen-lockfile` succeeds cleanly without `.npmrc` `shamefully-hoist` warnings.
+- [x] `pnpm install --frozen-lockfile` succeeds cleanly without `.npmrc` `shamefully-hoist` warnings.
 - [ ] Execute automated verification command: `pnpm run check && pnpm run test:coverage && pnpm run build`.
 
 ## Verification Command

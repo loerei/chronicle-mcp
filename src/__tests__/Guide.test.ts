@@ -1,10 +1,6 @@
-import { describe, it } from "vitest";
 import assert from "node:assert";
-import {
-  handleChronicleGuide,
-  normalizeTopics,
-  type ChronicleGuideArgs,
-} from "../guide.js";
+import { describe, it } from "vitest";
+import { type ChronicleGuideArgs, handleChronicleGuide } from "../guide.js";
 import { getMcpToolDefinitions, handleCallToolRequest } from "../index.js";
 
 describe("Dynamic Topic-Based chronicle_guide Test Suite", () => {
@@ -113,14 +109,8 @@ describe("Dynamic Topic-Based chronicle_guide Test Suite", () => {
     assert.ok(benchmarksIndex < searchIndex);
 
     // Should only appear once each
-    assert.strictEqual(
-      res.content.split("## Topic: Performance & Token Benchmarking").length - 1,
-      1
-    );
-    assert.strictEqual(
-      res.content.split("## Topic: Historical Search & Turn Slicing").length - 1,
-      1
-    );
+    assert.strictEqual(res.content.split("## Topic: Performance & Token Benchmarking").length - 1, 1);
+    assert.strictEqual(res.content.split("## Topic: Historical Search & Turn Slicing").length - 1, 1);
   });
 
   it("TC-GUIDE-11: should handle case and whitespace insensitivity gracefully", () => {
@@ -138,13 +128,21 @@ describe("Dynamic Topic-Based chronicle_guide Test Suite", () => {
 
   it("TC-GUIDE-13: should fallback to general guide with diagnostic banner when all requested topics are invalid", () => {
     const res = getGuide({ topic: "invalid_topic_xyz" });
-    assert.ok(res.content.includes('> [!NOTE]\n> Unrecognized topic(s): "invalid_topic_xyz". Defaulting to "general" overview.'));
+    assert.ok(
+      res.content.includes(
+        '> [!NOTE]\n> Unrecognized topic(s): "invalid_topic_xyz". Defaulting to "general" overview.',
+      ),
+    );
     assert.ok(res.content.includes("## Topic: General Quickstart & Decision Router"));
   });
 
   it("TC-GUIDE-14: should render valid topics and prepend diagnostic banner for partial invalid topics", () => {
     const res = getGuide({ topics: ["search", "non_existent_topic"] });
-    assert.ok(res.content.includes('> [!NOTE]\n> Unrecognized topic(s): "non_existent_topic". Showing requested valid topic(s): "search".'));
+    assert.ok(
+      res.content.includes(
+        '> [!NOTE]\n> Unrecognized topic(s): "non_existent_topic". Showing requested valid topic(s): "search".',
+      ),
+    );
     assert.ok(res.content.includes("## Topic: Historical Search & Turn Slicing"));
     assert.ok(!res.content.includes("## Topic: General Quickstart"));
   });

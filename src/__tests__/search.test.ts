@@ -1,10 +1,10 @@
-import { describe, it, beforeEach, afterEach } from "vitest";
 import assert from "node:assert";
-import { setStore, getStore, SqliteHistoryStore } from "../db.js";
-import { SessionData, TurnData, StepData } from "../adapters/types.js";
-import { dotProduct, searchHistory, getSessionDetailsFromDb } from "../search.js";
+import { afterEach, beforeEach, describe, it } from "vitest";
+import type { SessionData, StepData, TurnData } from "../adapters/types.js";
+import { SqliteHistoryStore, setStore } from "../db.js";
 import { EMBEDDING_DIMENSION } from "../embeddings.js";
 import { handleChronicleGuide } from "../guide.js";
+import { dotProduct, searchHistory } from "../search.js";
 
 describe("Chronicle Search Engine Tests", () => {
   let store: SqliteHistoryStore;

@@ -10,9 +10,7 @@ export class MockEmbeddingClient implements EmbeddingClient {
 
   setMockVector(text: string, vector: number[]): void {
     if (vector.length !== this.dimension) {
-      throw new Error(
-        `Invalid mock vector dimension: expected ${this.dimension}, received ${vector.length}`
-      );
+      throw new Error(`Invalid mock vector dimension: expected ${this.dimension}, received ${vector.length}`);
     }
     this.mockVectors.set(text, vector);
   }

@@ -1,6 +1,6 @@
-import { pipeline, env } from "@huggingface/transformers";
-import path from "node:path";
 import os from "node:os";
+import path from "node:path";
+import { env, pipeline } from "@huggingface/transformers";
 
 // Normalize cache directory for Windows compatibility (avoid mixed slashes)
 env.cacheDir = path.resolve(os.homedir(), ".cache", "huggingface");
@@ -13,9 +13,7 @@ export const EMBEDDING_BLOB_SIZE = 1536; // 384 dimensions * 4 bytes per Float32
  */
 export function vectorToBlob(vector: Float32Array | number[]): Buffer {
   if (vector.length !== EMBEDDING_DIMENSION) {
-    throw new Error(
-      `Invalid vector dimension: expected ${EMBEDDING_DIMENSION}, received ${vector.length}`
-    );
+    throw new Error(`Invalid vector dimension: expected ${EMBEDDING_DIMENSION}, received ${vector.length}`);
   }
 
   if (vector instanceof Float32Array) {
@@ -36,9 +34,7 @@ export function vectorToBlob(vector: Float32Array | number[]): Buffer {
  */
 export function blobToVector(blob: Buffer): Float32Array {
   if (blob.byteLength !== EMBEDDING_BLOB_SIZE) {
-    throw new Error(
-      `Invalid embedding blob byte length: expected ${EMBEDDING_BLOB_SIZE}, received ${blob.byteLength}`
-    );
+    throw new Error(`Invalid embedding blob byte length: expected ${EMBEDDING_BLOB_SIZE}, received ${blob.byteLength}`);
   }
 
   if (blob.byteOffset % 4 === 0) {
@@ -47,9 +43,7 @@ export function blobToVector(blob: Buffer): Float32Array {
 
   // Safe fallback for unaligned buffer slices: copy into aligned ArrayBuffer
   const copyBuffer = new ArrayBuffer(EMBEDDING_BLOB_SIZE);
-  new Uint8Array(copyBuffer).set(
-    new Uint8Array(blob.buffer, blob.byteOffset, EMBEDDING_BLOB_SIZE)
-  );
+  new Uint8Array(copyBuffer).set(new Uint8Array(blob.buffer, blob.byteOffset, EMBEDDING_BLOB_SIZE));
   return new Float32Array(copyBuffer, 0, EMBEDDING_DIMENSION);
 }
 
@@ -57,10 +51,7 @@ export function blobToVector(blob: Buffer): Float32Array {
  * Computes cosine similarity between two float vectors.
  * Handles both Float32Array and number[] arrays with zero-magnitude guard.
  */
-export function cosineSimilarityFloat32(
-  a: Float32Array | number[],
-  b: Float32Array | number[]
-): number {
+export function cosineSimilarityFloat32(a: Float32Array | number[], b: Float32Array | number[]): number {
   if (a.length !== b.length) {
     throw new Error(`Vector length mismatch: ${a.length} vs ${b.length}`);
   }
@@ -153,9 +144,7 @@ export class MockEmbeddingClient implements EmbeddingClient {
 
   setMockVector(text: string, vector: number[]): void {
     if (vector.length !== this.dimension) {
-      throw new Error(
-        `Invalid mock vector dimension: expected ${this.dimension}, received ${vector.length}`
-      );
+      throw new Error(`Invalid mock vector dimension: expected ${this.dimension}, received ${vector.length}`);
     }
     this.mockVectors.set(text, vector);
   }
@@ -169,7 +158,7 @@ export class MockEmbeddingClient implements EmbeddingClient {
   }
 
   async embed(texts: string[]): Promise<number[][]> {
-    return texts.map(text => {
+    return texts.map((text) => {
       if (this.mockVectors.has(text)) {
         return this.mockVectors.get(text)!;
       }
@@ -196,4 +185,3 @@ export function getEmbeddingClient(): EmbeddingClient {
 export function setEmbeddingClient(client: EmbeddingClient): void {
   currentClient = client;
 }
-

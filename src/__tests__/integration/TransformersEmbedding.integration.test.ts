@@ -1,9 +1,6 @@
-import { describe, it } from "vitest";
 import assert from "node:assert";
-import {
-  TransformersEmbeddingClient,
-  EMBEDDING_DIMENSION,
-} from "../../embeddings.js";
+import { describe, it } from "vitest";
+import { EMBEDDING_DIMENSION, TransformersEmbeddingClient } from "../../embeddings.js";
 
 describe("TransformersEmbeddingClient Integration Tests (Live ONNX)", () => {
   it("TransformersEmbeddingClient returns correct vectors when running", async () => {
