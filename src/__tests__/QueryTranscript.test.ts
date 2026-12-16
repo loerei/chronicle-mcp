@@ -1,4 +1,4 @@
-import { describe, it, before, after } from "node:test";
+import { describe, it, beforeAll, afterAll } from "vitest";
 import assert from "node:assert";
 import fs from "node:fs";
 import path from "node:path";
@@ -13,7 +13,7 @@ describe("QueryTranscript Unit & Integration Suite", () => {
   let store: SqliteHistoryStore;
   let tempDir: string;
 
-  before(() => {
+  beforeAll(() => {
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "chronicle-query-test-"));
     dbPath = path.join(tempDir, `test_query_transcript_${Date.now()}.db`);
     store = new SqliteHistoryStore(dbPath);
@@ -98,7 +98,7 @@ describe("QueryTranscript Unit & Integration Suite", () => {
     store.saveSession(session, turns, steps);
   });
 
-  after(() => {
+  afterAll(() => {
     try {
       store.close();
     } catch {}

@@ -1,4 +1,4 @@
-import { describe, it, beforeEach, afterEach } from "node:test";
+import { describe, it, beforeEach, afterEach } from "vitest";
 import assert from "node:assert";
 import { setStore, getStore, SqliteHistoryStore } from "../db.js";
 import { SessionData, TurnData, StepData } from "../adapters/types.js";

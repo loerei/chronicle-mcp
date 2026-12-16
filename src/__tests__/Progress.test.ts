@@ -1,4 +1,4 @@
-import { describe, it } from "node:test";
+import { describe, it, vi } from "vitest";
 import assert from "node:assert";
 import { ProgressReporter } from "../progress.js";
 
@@ -28,8 +28,8 @@ describe("ProgressReporter", () => {
     assert.ok(lastMsg.includes("Indexing [############] 100.0% 10/10 Done"));
   });
 
-  it("should handle stall watchdog timer reset and stall notification", (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  it("should handle stall watchdog timer reset and stall notification", () => {
+    vi.useFakeTimers();
     try {
       let stallCalled = false;
       let stallDetail = "";
@@ -57,13 +57,13 @@ describe("ProgressReporter", () => {
       assert.strictEqual(reporter.getIsStalled(), false);
 
       // Advance just short of stall threshold: watchdog has not fired yet
-      t.mock.timers.tick(29);
+      vi.advanceTimersByTime(29);
       assert.strictEqual(reporter.getIsStalled(), false);
       assert.strictEqual(stallCalled, false);
       assert.strictEqual(onStallCalls, 0);
 
       // Advance across stall threshold: watchdog fires deterministically
-      t.mock.timers.tick(1);
+      vi.advanceTimersByTime(1);
       assert.strictEqual(reporter.getIsStalled(), true);
       assert.strictEqual(stallCalled, true);
       assert.strictEqual(onStallCalls, 1);
@@ -73,16 +73,16 @@ describe("ProgressReporter", () => {
       reporter.update(2, 5, "Moving again");
       assert.strictEqual(reporter.getIsStalled(), false);
 
-      t.mock.timers.tick(29);
+      vi.advanceTimersByTime(29);
       assert.strictEqual(reporter.getIsStalled(), false);
 
       // Finishing clears the watchdog so further ticks do not re-trigger stall
       reporter.finish("Complete");
-      t.mock.timers.tick(100);
+      vi.advanceTimersByTime(100);
       assert.strictEqual(reporter.getIsStalled(), false);
       assert.strictEqual(onStallCalls, 1);
     } finally {
-      t.mock.timers.reset();
+      vi.useRealTimers();
     }
   });
 });

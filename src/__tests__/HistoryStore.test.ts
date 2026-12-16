@@ -1,4 +1,4 @@
-import { describe, it, after } from "node:test";
+import { describe, it, afterAll } from "vitest";
 import assert from "node:assert";
 import fs from "node:fs";
 import os from "node:os";
@@ -990,7 +990,7 @@ describe("SqliteHistoryStore Auto-Migration & Schema Introspection", () => {
   });
 });
 
-after(() => {
+afterAll(() => {
   try {
     fs.rmSync(tempDbDir, { recursive: true, force: true });
   } catch {}
