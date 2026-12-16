@@ -1,4 +1,4 @@
-import { describe, it } from "node:test";
+import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert";
 import fs from "node:fs";
 import path from "node:path";
@@ -9,8 +9,24 @@ import { AntigravityAdapter, discoverBrainArtifacts } from "../adapters/Antigrav
 import { CursorAdapter } from "../adapters/Cursor.js";
 import { InMemoryHistoryStore } from "../db.js";
 import { syncSingleSession } from "../index.js";
+import {
+  type EmbeddingClient,
+  getEmbeddingClient,
+  setEmbeddingClient,
+} from "../embeddings.js";
+import { MockEmbeddingClient } from "./doubles/MockEmbeddingClient.js";
 
 describe("SessionParser Tests (2-Layer Architecture)", () => {
+  let originalEmbeddingClient: EmbeddingClient;
+
+  beforeEach(() => {
+    originalEmbeddingClient = getEmbeddingClient();
+    setEmbeddingClient(new MockEmbeddingClient());
+  });
+
+  afterEach(() => {
+    setEmbeddingClient(originalEmbeddingClient);
+  });
   describe("Prompt Sanitization & cleanUserRequest", () => {
     it("should unwrap <USER_REQUEST> tags while preserving inner prompt and stripping context wrappers", () => {
       const input = `<USER_REQUEST session_id="abc-123">

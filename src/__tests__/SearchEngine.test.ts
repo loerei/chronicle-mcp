@@ -17,21 +17,25 @@ import {
   TranscriptQueryOptions,
 } from "../search.js";
 import {
-  MockEmbeddingClient,
+  type EmbeddingClient,
+  getEmbeddingClient,
   setEmbeddingClient,
   EMBEDDING_DIMENSION,
   blobToVector,
   vectorToBlob,
 } from "../embeddings.js";
+import { MockEmbeddingClient } from "./doubles/MockEmbeddingClient.js";
 import { SessionData, TurnData, StepData } from "../adapters/types.js";
 
 describe("SearchEngine & Progressive Disclosure Test Suite", () => {
   let dbPath: string;
   let store: SqliteHistoryStore;
   let mockEmbeddings: MockEmbeddingClient;
+  let originalEmbeddingClient: EmbeddingClient;
   let tempDir: string;
 
   beforeEach(() => {
+    originalEmbeddingClient = getEmbeddingClient();
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "chronicle-test-"));
     dbPath = path.join(tempDir, `search_engine_test_${Date.now()}.db`);
     store = new SqliteHistoryStore(dbPath);
@@ -43,6 +47,7 @@ describe("SearchEngine & Progressive Disclosure Test Suite", () => {
   });
 
   afterEach(() => {
+    setEmbeddingClient(originalEmbeddingClient);
     try {
       store.close();
     } catch {}

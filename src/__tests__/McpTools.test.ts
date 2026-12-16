@@ -29,14 +29,24 @@ import {
 } from "../index.js";
 import { handleChronicleGuide } from "../guide.js";
 import { AntigravityAdapter, setAntigravityAdapter } from "../adapters/Antigravity.js";
+import {
+  type EmbeddingClient,
+  getEmbeddingClient,
+  setEmbeddingClient,
+} from "../embeddings.js";
+import { MockEmbeddingClient } from "./doubles/MockEmbeddingClient.js";
 
 describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
   let tempDir: string;
   let dbPath: string;
   let brainDir: string;
   let store: SqliteHistoryStore;
+  let originalEmbeddingClient: EmbeddingClient;
 
   beforeEach(() => {
+    originalEmbeddingClient = getEmbeddingClient();
+    setEmbeddingClient(new MockEmbeddingClient());
+
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "chronicle-mcp-tools-test-"));
     dbPath = path.join(tempDir, "test.db");
     brainDir = path.join(tempDir, "brain");
@@ -48,6 +58,7 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
   });
 
   afterEach(() => {
+    setEmbeddingClient(originalEmbeddingClient);
     setAntigravityAdapter(null);
     store.close();
     setStore(null as any);
