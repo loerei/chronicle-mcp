@@ -1,7 +1,6 @@
-import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { getAntigravityAdapter } from "./adapters/Antigravity.js";
 import type {
   ArtifactDescriptor,
@@ -17,6 +16,9 @@ import type {
   TurnData,
 } from "./adapters/types.js";
 import { blobToVector, cosineSimilarityFloat32, EMBEDDING_DIMENSION, vectorToBlob } from "./embeddings.js";
+import { closeDatabase, type OpenDatabaseOptions, openDatabase } from "./storage/pragmas.js";
+
+export type { OpenDatabaseOptions } from "./storage/pragmas.js";
 
 // ============================================================
 // 1. Interfaces & Option Contracts
@@ -528,11 +530,8 @@ export function matchStepCategory(step: StepData, categories: StepCategory[]): b
 // 3. Database Initialization & DDL
 // ============================================================
 
-const DB_DIR = path.join(os.homedir(), ".config", "chronicle-mcp");
-const DB_PATH = path.join(DB_DIR, "history.db");
-
-if (!fs.existsSync(DB_DIR)) {
-  fs.mkdirSync(DB_DIR, { recursive: true });
+function getDefaultDbPath(): string {
+  return path.join(os.homedir(), ".config", "chronicle-mcp", "history.db");
 }
 
 let dbInstance: DatabaseSync | null = null;
@@ -551,15 +550,11 @@ export function getStore(): HistoryStore {
   if (storeInstance) {
     return storeInstance;
   }
-  storeInstance = new SqliteHistoryStore(DB_PATH);
+  storeInstance = new SqliteHistoryStore(getDefaultDbPath());
   return storeInstance;
 }
 
 export function initDatabaseSchema(db: DatabaseSync): void {
-  db.exec("PRAGMA foreign_keys = ON;");
-  db.exec("PRAGMA journal_mode = WAL;");
-  db.exec("PRAGMA busy_timeout = 5000;");
-
   db.exec(`
     CREATE TABLE IF NOT EXISTS sessions (
       id TEXT PRIMARY KEY,
@@ -737,10 +732,17 @@ export function getDb(): DatabaseSync {
     return dbInstance;
   }
 
-  const db = new DatabaseSync(DB_PATH);
-  initDatabaseSchema(db);
-  dbInstance = db;
-  return db;
+  const db = openDatabase(getDefaultDbPath());
+  try {
+    initDatabaseSchema(db);
+    dbInstance = db;
+    return db;
+  } catch (err) {
+    try {
+      db.close();
+    } catch {}
+    throw err;
+  }
 }
 
 // ============================================================
@@ -1641,9 +1643,17 @@ export class InMemoryHistoryStore implements HistoryStore {
 export class SqliteHistoryStore implements HistoryStore {
   private readonly db: DatabaseSync;
 
-  constructor(dbPath: string) {
-    this.db = new DatabaseSync(dbPath);
-    initDatabaseSchema(this.db);
+  constructor(dbPath: string, options?: OpenDatabaseOptions) {
+    const db = openDatabase(dbPath, options);
+    try {
+      initDatabaseSchema(db);
+      this.db = db;
+    } catch (err) {
+      try {
+        db.close();
+      } catch {}
+      throw err;
+    }
   }
 
   saveSession(session: SessionData, turns?: TurnData[], steps?: StepData[]): void {
@@ -2733,9 +2743,7 @@ export class SqliteHistoryStore implements HistoryStore {
   }
 
   close(): void {
-    try {
-      this.db.close();
-    } catch {}
+    closeDatabase(this.db);
   }
 
   // ============================================================
