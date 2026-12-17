@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SqliteHistoryStore } from "../db.js";
 import { LATEST_SCHEMA_VERSION, type Migration, runMigrations } from "../storage/migrations.js";
@@ -881,5 +882,34 @@ describe("Storage Migrations — Transactional PRAGMA user_version Runner", () =
     } finally {
       closeDatabase(db);
     }
+  });
+});
+
+describe("Storage Module Boundaries & MCP Stream Hygiene", () => {
+  it("enforces zero upward ../db imports in src/storage/*.ts and zero stdout writes across storage modules and src/db.ts", () => {
+    const srcDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const storageDir = path.join(srcDir, "storage");
+    const storageFiles = fs
+      .readdirSync(storageDir)
+      .filter((file) => file.endsWith(".ts"))
+      .sort();
+
+    expect(storageFiles).toEqual(
+      expect.arrayContaining(["SqliteHistoryStore.ts", "filters.ts", "migrations.ts", "pragmas.ts", "types.ts"]),
+    );
+
+    const upwardDbImportRe = /(?:\bfrom\s+|import\s*\(\s*|require\s*\(\s*)["']\.\.\/db(?:\.(?:js|ts))?["']/;
+    const stdoutWriteRe = /\bconsole\.(log|info|debug|dir|table)\s*\(|process\.stdout/;
+
+    for (const file of storageFiles) {
+      const fullPath = path.join(storageDir, file);
+      const source = fs.readFileSync(fullPath, "utf8");
+      expect(source, `${file} must not import upward from ../db`).not.toMatch(upwardDbImportRe);
+      expect(source, `${file} must not write to stdout`).not.toMatch(stdoutWriteRe);
+    }
+
+    const dbBarrelPath = path.join(srcDir, "db.ts");
+    const dbBarrelSource = fs.readFileSync(dbBarrelPath, "utf8");
+    expect(dbBarrelSource, "src/db.ts must not write to stdout").not.toMatch(stdoutWriteRe);
   });
 });
