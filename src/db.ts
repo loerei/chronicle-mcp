@@ -43,3 +43,10 @@ export function getStore(): HistoryStore {
   storeInstance = new SqliteHistoryStore(getDefaultDbPath());
   return storeInstance;
 }
+
+export function closeStore(): void {
+  if (!storeInstance) return;
+  const current = storeInstance;
+  storeInstance = null;
+  current.close();
+}

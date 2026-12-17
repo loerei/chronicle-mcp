@@ -9,7 +9,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { getAntigravityAdapter } from "./adapters/Antigravity.js";
 import { ADAPTERS } from "./adapters/index.js";
 import type { SessionRelationshipNode, SessionRelationshipResult, TurnData } from "./adapters/types.js";
-import { getStore, type StepCategory } from "./db.js";
+import { closeStore, getStore, type StepCategory } from "./db.js";
 import { getEmbeddingClient } from "./embeddings.js";
 import { handleChronicleGuide } from "./guide.js";
 import { formatListSessionsMarkdown, formatToolUsageStatsMarkdown, projectFields } from "./presentation.js";
@@ -2002,6 +2002,31 @@ function isExecutedDirectly(): boolean {
 }
 
 if (isExecutedDirectly()) {
+  const safeCloseStore = () => {
+    try {
+      closeStore();
+    } catch (e: unknown) {
+      console.error("[Chronicle MCP] Error closing store during shutdown:", {
+        operation: "shutdown.closeStore",
+        error: e instanceof Error ? e.message : String(e),
+        stack: e instanceof Error ? e.stack : undefined,
+        timestamp: new Date().toISOString(),
+      });
+    }
+  };
+  let exiting = false;
+  const exitProcess = (exitCode: number) => {
+    if (exiting) return;
+    exiting = true;
+    safeCloseStore();
+    process.exit(exitCode);
+  };
+  process.once("SIGINT", () => exitProcess(130));
+  process.once("SIGTERM", () => exitProcess(0));
+  server.onclose = () => safeCloseStore();
+  process.stdin.once("end", () => safeCloseStore());
+  process.once("beforeExit", () => safeCloseStore());
+
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error("[Chronicle MCP] Unified History Server running on stdio transport.");

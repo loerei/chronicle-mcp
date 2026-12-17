@@ -11,7 +11,6 @@ import type {
   ToolUsageStatsOptions,
   TurnData,
 } from "../adapters/types.js";
-import { blobToVector, cosineSimilarityFloat32, EMBEDDING_DIMENSION, vectorToBlob } from "../embeddings.js";
 import {
   applySqliteTurnFilters,
   buildNormalizedPathLikeClause,
@@ -22,7 +21,7 @@ import {
 } from "./filters.js";
 import { computeTurnTextHash, initDatabaseSchema } from "./migrations.js";
 import { decodePayload, encodePayload } from "./payload-codec.js";
-import { closeDatabase, type OpenDatabaseOptions, openDatabase } from "./pragmas.js";
+import { closeDatabase, openDatabase } from "./pragmas.js";
 import {
   type FTSSearchResult,
   type GetSessionRelationshipOptions,
@@ -32,29 +31,26 @@ import {
   type ListSessionsOptions,
   type SearchHistoryFilter,
   type SessionSaveBatchItem,
+  type SqliteHistoryStoreOptions,
   type TurnEmbeddingMeta,
   turnEmbeddingKey,
   type VectorInput,
   type VectorSearchResult,
 } from "./types.js";
+import {
+  DEFAULT_EMBEDDING_DIMENSION,
+  decodeVectorBlob,
+  encodeVectorBlob,
+  VectorIndex,
+  type VectorIndexMode,
+} from "./vector-index.js";
 
 function normalizePositiveLimit(value: number): number {
   return Number.isFinite(value) ? Math.min(Math.floor(value), Number.MAX_SAFE_INTEGER) : 0;
 }
 
 export function normalizeTurnVector(vector: Float32Array | number[]): Buffer {
-  if (!vector || vector.length === 0) {
-    throw new RangeError("Turn vector must be non-empty");
-  }
-  if (vector.length > EMBEDDING_DIMENSION) {
-    throw new RangeError(`Turn vector length (${vector.length}) exceeds maximum dimension (${EMBEDDING_DIMENSION})`);
-  }
-  if (vector.length === EMBEDDING_DIMENSION) {
-    return vectorToBlob(vector);
-  }
-  const padded = new Float32Array(EMBEDDING_DIMENSION);
-  padded.set(vector);
-  return vectorToBlob(padded);
+  return encodeVectorBlob(vector, DEFAULT_EMBEDDING_DIMENSION);
 }
 
 export function normalizeQueryVector(queryVector: Float32Array | Buffer | number[]): Float32Array {
@@ -62,15 +58,24 @@ export function normalizeQueryVector(queryVector: Float32Array | Buffer | number
   if (queryVector instanceof Float32Array) {
     floatVec = queryVector;
   } else if (Buffer.isBuffer(queryVector)) {
-    floatVec = blobToVector(queryVector);
+    const decoded = decodeVectorBlob(queryVector, DEFAULT_EMBEDDING_DIMENSION);
+    if (!decoded) {
+      throw new RangeError(
+        `Invalid query vector byte length: expected ${DEFAULT_EMBEDDING_DIMENSION * 4}, received ${queryVector.byteLength}`,
+      );
+    }
+    floatVec = decoded;
   } else {
     floatVec = new Float32Array(queryVector);
   }
 
-  if (floatVec.length === EMBEDDING_DIMENSION) {
+  if (floatVec.length > DEFAULT_EMBEDDING_DIMENSION) {
+    throw new RangeError(`Vector dimension ${floatVec.length} exceeds expected ${DEFAULT_EMBEDDING_DIMENSION}`);
+  }
+  if (floatVec.length === DEFAULT_EMBEDDING_DIMENSION) {
     return floatVec;
   }
-  const padded = new Float32Array(EMBEDDING_DIMENSION);
+  const padded = new Float32Array(DEFAULT_EMBEDDING_DIMENSION);
   padded.set(floatVec);
   return padded;
 }
@@ -355,7 +360,9 @@ export function buildToolUsageReport(
 
 export class SqliteHistoryStore implements HistoryStore {
   private readonly db: DatabaseSync;
+  private readonly vectorIndex: VectorIndex;
   private vectorEpoch = 0;
+  private closed = false;
   private readonly stmtSelectExistingSession: StatementSync;
   private readonly stmtSelectSessionCreatedAt: StatementSync;
   private readonly stmtSelectParentSession: StatementSync;
@@ -374,7 +381,8 @@ export class SqliteHistoryStore implements HistoryStore {
   private readonly stmtGetSessionById: StatementSync;
   private readonly stmtGetTurnEmbeddingsMeta: StatementSync;
 
-  constructor(dbPath: string, options?: OpenDatabaseOptions) {
+  constructor(dbPath: string, options?: SqliteHistoryStoreOptions) {
+    this.vectorIndex = new VectorIndex({ sq8Threshold: options?.sq8Threshold });
     const db = openDatabase(dbPath, options);
     try {
       initDatabaseSchema(db);
@@ -502,7 +510,7 @@ export class SqliteHistoryStore implements HistoryStore {
       `);
       this.stmtGetSessionById = db.prepare("SELECT * FROM sessions WHERE id = ?");
       this.stmtGetTurnEmbeddingsMeta = db.prepare(`
-        SELECT t.turn_index, t.is_undone, te.text_hash, te.model, te.vector
+        SELECT t.turn_index, t.is_undone, te.text_hash, te.model, te.dim, te.vector
         FROM transcript_turns t
         INNER JOIN turn_embeddings te ON te.turn_id = t.id
         WHERE t.session_id = ?
@@ -514,6 +522,10 @@ export class SqliteHistoryStore implements HistoryStore {
       } catch {}
       throw err;
     }
+  }
+
+  get vectorIndexMode(): VectorIndexMode {
+    return this.vectorIndex.mode;
   }
 
   saveSession(session: SessionData, turns?: TurnData[], steps?: StepData[]): void {
@@ -718,7 +730,12 @@ export class SqliteHistoryStore implements HistoryStore {
           if (turn.turnVector != null && turn.turnVector.length > 0) {
             const vectorBlob = normalizeTurnVector(turn.turnVector);
             const textHash = computeTurnTextHash(userPrompt, assistantResponse);
-            this.stmtInsertEmbedding.run(Number(info.lastInsertRowid), EMBEDDING_DIMENSION, textHash, vectorBlob);
+            this.stmtInsertEmbedding.run(
+              Number(info.lastInsertRowid),
+              DEFAULT_EMBEDDING_DIMENSION,
+              textHash,
+              vectorBlob,
+            );
             insertedEmbeddingCount += 1;
           }
         }
@@ -1026,19 +1043,32 @@ export class SqliteHistoryStore implements HistoryStore {
       is_undone: number;
       text_hash: string;
       model: string;
-      vector: Uint8Array;
+      dim: number;
+      vector: Uint8Array | null | undefined;
     }>;
 
     const map = new Map<string, TurnEmbeddingMeta>();
     for (const row of rows) {
-      if (!row.vector) continue;
+      const vec = row.vector instanceof Uint8Array ? decodeVectorBlob(row.vector, row.dim) : null;
+      if (!vec) {
+        console.error("[Chronicle DB] Skipping malformed turn embedding vector:", {
+          operation: "getTurnEmbeddingsMeta.decode",
+          sessionId: resolvedId,
+          turnIndex: row.turn_index,
+          isUndone: row.is_undone === 1,
+          expectedBytes: Number.isSafeInteger(row.dim) && row.dim > 0 ? row.dim * 4 : 0,
+          actualBytes: row.vector instanceof Uint8Array ? row.vector.byteLength : 0,
+          timestamp: new Date().toISOString(),
+        });
+        continue;
+      }
       const isUndone = row.is_undone === 1;
       map.set(turnEmbeddingKey(row.turn_index, isUndone), {
         turnIndex: row.turn_index,
         isUndone,
         textHash: row.text_hash,
         model: row.model,
-        vector: blobToVector(row.vector as Buffer),
+        vector: vec,
       });
     }
     return map;
@@ -1440,48 +1470,112 @@ export class SqliteHistoryStore implements HistoryStore {
     } = {},
   ): VectorSearchResult[] {
     const floatVec = normalizeQueryVector(queryVector);
+    const k = Number.isFinite(limit) ? Math.floor(limit) : 0;
+    if (k <= 0) {
+      return [];
+    }
 
     let resolvedProjectPath = options.projectPath;
     if (resolvedProjectPath === undefined && options.scope === "workspace") {
       resolvedProjectPath = this.getActiveProjectPath();
     }
 
-    let sql = `
-      SELECT t.session_id, t.turn_index, SUBSTR(t.user_prompt, 1, 500) AS user_prompt,
-             SUBSTR(t.assistant_response, 1, 200) AS assistant_snippet,
-             te.vector AS turn_vector, t.created_at, s.title, s.role, s.project_path
-      FROM transcript_turns t
-      JOIN turn_embeddings te ON te.turn_id = t.id
-      JOIN sessions s ON t.session_id = s.id
-      WHERE t.is_undone = 0
-    `;
-    const params: any[] = [];
-    sql = applySqliteTurnFilters(resolvedProjectPath, options.filter, sql, params);
+    const filter = options.filter;
+    const hasSqlFilter =
+      resolvedProjectPath !== undefined ||
+      filter?.role !== undefined ||
+      filter?.hasErrors !== undefined ||
+      filter?.onlySubagents === true ||
+      filter?.timeRange !== undefined;
 
-    const rows = this.db.prepare(sql).all(...params) as any[];
+    let allowedTurnIds: Set<number> | null = null;
+    if (hasSqlFilter) {
+      let filterSql = `
+        SELECT t.id
+        FROM transcript_turns t
+        JOIN sessions s ON t.session_id = s.id
+        WHERE t.is_undone = 0
+      `;
+      const filterParams: any[] = [];
+      filterSql = applySqliteTurnFilters(resolvedProjectPath, filter, filterSql, filterParams);
+      const candidateRows = this.db.prepare(filterSql).all(...filterParams) as Array<{ id: number }>;
+      allowedTurnIds = new Set<number>();
+      for (let i = 0; i < candidateRows.length; i++) {
+        allowedTurnIds.add(Number(candidateRows[i].id));
+      }
+      if (allowedTurnIds.size === 0) {
+        return [];
+      }
+    }
+
+    const hits = this.vectorIndex.search(this.db, this.vectorEpoch, floatVec, k, allowedTurnIds);
+    if (hits.length === 0) {
+      return [];
+    }
+
+    const rowById = new Map<
+      number,
+      {
+        id: number;
+        session_id: string;
+        turn_index: number;
+        user_prompt: string;
+        assistant_snippet: string | null;
+        created_at: number;
+        title: string;
+        role: string | null;
+        project_path: string | null;
+      }
+    >();
+
+    const BATCH_SIZE = 500;
+    for (let i = 0; i < hits.length; i += BATCH_SIZE) {
+      const chunk = hits.slice(i, i + BATCH_SIZE);
+      const placeholders = chunk.map(() => "?").join(",");
+      const ids = chunk.map((h) => h.turnId);
+      const hydrateSql = `
+        SELECT t.id, t.session_id, t.turn_index,
+               SUBSTR(t.user_prompt, 1, 500) AS user_prompt,
+               SUBSTR(t.assistant_response, 1, 200) AS assistant_snippet,
+               t.created_at, s.title, s.role, s.project_path
+        FROM transcript_turns t
+        JOIN sessions s ON t.session_id = s.id
+        WHERE t.id IN (${placeholders})
+      `;
+      const rows = this.db.prepare(hydrateSql).all(...ids) as Array<{
+        id: number;
+        session_id: string;
+        turn_index: number;
+        user_prompt: string;
+        assistant_snippet: string | null;
+        created_at: number;
+        title: string;
+        role: string | null;
+        project_path: string | null;
+      }>;
+      for (const row of rows) {
+        rowById.set(Number(row.id), row);
+      }
+    }
+
     const results: VectorSearchResult[] = [];
-
-    for (const row of rows) {
-      if (!row.turn_vector) continue;
-      const turnVec = blobToVector(row.turn_vector);
-      const similarity = cosineSimilarityFloat32(floatVec, turnVec);
-      const safeSimilarity = Number.isNaN(similarity) ? 0 : similarity;
-
+    for (const hit of hits) {
+      const row = rowById.get(hit.turnId);
+      if (!row) continue;
       results.push({
         sessionId: row.session_id,
         turnIndex: row.turn_index,
         title: row.title,
         role: row.role ?? undefined,
         projectPath: row.project_path,
-        similarity: safeSimilarity,
+        similarity: hit.similarity,
         userPrompt: row.user_prompt,
         assistantSnippet: row.assistant_snippet ?? "",
         createdAt: row.created_at,
       });
     }
 
-    results.sort((a, b) => b.similarity - a.similarity);
-    return results.slice(0, limit);
+    return results;
   }
 
   searchTurnsFTS(
@@ -1553,6 +1647,12 @@ export class SqliteHistoryStore implements HistoryStore {
   }
 
   close(): void {
-    closeDatabase(this.db);
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      closeDatabase(this.db);
+    } finally {
+      this.vectorIndex.clear();
+    }
   }
 }
