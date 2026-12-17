@@ -1,12 +1,16 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { setAntigravityAdapter } from "../adapters/Antigravity.js";
-import type { SessionData, StepData, TurnData } from "../adapters/types.js";
+import { AntigravityAdapter, getAntigravityAdapter, setAntigravityAdapter } from "../adapters/Antigravity.js";
+import type { SessionData, SessionInbox, StepData, TurnData } from "../adapters/types.js";
 import { computeTurnTextHash, SqliteHistoryStore, setStore, turnEmbeddingKey } from "../db.js";
 import { EMBEDDING_DIMENSION } from "../embeddings.js";
+import { handleGetSessionRelationship, server } from "../index.js";
 import { queryTranscript } from "../search.js";
 
 function makeSession(id: string, overrides: Partial<SessionData> = {}): SessionData {
@@ -249,21 +253,23 @@ describe("Storage Metadata Hydration, Concurrency, and Adapter Decoupling", () =
     expect(meta.has(undoneKey)).toBe(true);
     expect(meta.has(unvecKey)).toBe(false);
 
-    const activeMeta = meta.get(activeKey)!;
-    expect(activeMeta.turnIndex).toBe(1);
-    expect(activeMeta.isUndone).toBe(false);
-    expect(activeMeta.textHash).toBe(computeTurnTextHash("Active turn 1 prompt", "Active turn 1 response"));
-    expect(activeMeta.model).toBe("Xenova/all-MiniLM-L6-v2");
-    expect(activeMeta.vector).toBeInstanceOf(Float32Array);
-    expect(activeMeta.vector.length).toBe(EMBEDDING_DIMENSION);
-    expect(activeMeta.vector[3]).toBeCloseTo(1.0);
+    const activeMeta = meta.get(activeKey);
+    expect(activeMeta).toBeDefined();
+    expect(activeMeta?.turnIndex).toBe(1);
+    expect(activeMeta?.isUndone).toBe(false);
+    expect(activeMeta?.textHash).toBe(computeTurnTextHash("Active turn 1 prompt", "Active turn 1 response"));
+    expect(activeMeta?.model).toBe("Xenova/all-MiniLM-L6-v2");
+    expect(activeMeta?.vector).toBeInstanceOf(Float32Array);
+    expect(activeMeta?.vector.length).toBe(EMBEDDING_DIMENSION);
+    expect(activeMeta?.vector[3]).toBeCloseTo(1.0);
 
-    const undoneMeta = meta.get(undoneKey)!;
-    expect(undoneMeta.turnIndex).toBe(1);
-    expect(undoneMeta.isUndone).toBe(true);
-    expect(undoneMeta.textHash).toBe(computeTurnTextHash("Undone turn 1 prompt", "Undone turn 1 response"));
-    expect(undoneMeta.model).toBe("Xenova/all-MiniLM-L6-v2");
-    expect(undoneMeta.vector[17]).toBeCloseTo(1.0);
+    const undoneMeta = meta.get(undoneKey);
+    expect(undoneMeta).toBeDefined();
+    expect(undoneMeta?.turnIndex).toBe(1);
+    expect(undoneMeta?.isUndone).toBe(true);
+    expect(undoneMeta?.textHash).toBe(computeTurnTextHash("Undone turn 1 prompt", "Undone turn 1 response"));
+    expect(undoneMeta?.model).toBe("Xenova/all-MiniLM-L6-v2");
+    expect(undoneMeta?.vector[17]).toBeCloseTo(1.0);
 
     expect(store.getTurnEmbeddingsMeta("non-existent-session").size).toBe(0);
   });
@@ -423,5 +429,179 @@ describe("Storage Metadata Hydration, Concurrency, and Adapter Decoupling", () =
     // Subsequent transaction succeeds cleanly (proving ROLLBACK cleared the failed tx)
     expect(() => store.saveSession(makeSession("post-rollback-ok"))).not.toThrow();
     expect(store.getSession("post-rollback-ok")?.id).toBe("post-rollback-ok");
+  });
+
+  it("decouples getSessionRelationship inbox lookup via optional inboxProvider with zero filesystem access", () => {
+    const store = trackStore(new SqliteHistoryStore(":memory:"));
+
+    store.saveSession(makeSession("rel-root", { adapter: "antigravity" }));
+    store.saveSession(
+      makeSession("rel-child", {
+        adapter: "cursor",
+        parentId: "rel-root",
+        rootId: "rel-root",
+        depth: 1,
+        createdAt: 1700000001000,
+      }),
+    );
+
+    const adapterSpy = vi.spyOn(getAntigravityAdapter(), "getInbox");
+
+    // 1. Omitted inboxProvider leaves inbox undefined and never invokes AntigravityAdapter
+    const relWithoutProvider = store.getSessionRelationship("rel-root");
+    expect(relWithoutProvider).not.toBeNull();
+    expect(relWithoutProvider?.current.inbox).toBeUndefined();
+    expect(relWithoutProvider?.children).toHaveLength(1);
+    expect(relWithoutProvider?.children[0].inbox).toBeUndefined();
+    expect(adapterSpy).not.toHaveBeenCalled();
+
+    // 2. Injected inboxProvider receives (sessionId, adapter) and attaches stubbed SessionInbox
+    const stubInbox: SessionInbox = {
+      pendingCount: 2,
+      undelivered: [
+        {
+          id: "stub-msg-1",
+          sender: "rel-root",
+          content: "Ping child",
+          timestamp: "2026-12-17T00:00:00.000Z",
+        },
+      ],
+    };
+    const seenArgs: Array<[string, string]> = [];
+    const relWithProvider = store.getSessionRelationship("rel-root", {
+      inboxProvider: (id, adapter) => {
+        seenArgs.push([id, adapter]);
+        return id === "rel-child" ? stubInbox : undefined;
+      },
+    });
+
+    expect(relWithProvider?.current.inbox).toBeUndefined();
+    expect(relWithProvider?.children[0].inbox).toEqual(stubInbox);
+    expect(seenArgs).toContainEqual(["rel-root", "antigravity"]);
+    expect(seenArgs).toContainEqual(["rel-child", "cursor"]);
+    expect(adapterSpy).not.toHaveBeenCalled();
+  });
+
+  it("honors 4-way includeInbox precedence in handleGetSessionRelationship and exposes includeInbox in tools/list", async () => {
+    const store = trackStore(new SqliteHistoryStore(":memory:"));
+    const tmpDir = makeTempDir("chronicle-inbox-prec-");
+    const brainDir = path.join(tmpDir, "brain");
+    const childId = "rel-child-1";
+    const messagesDir = path.join(brainDir, childId, ".system_generated", "messages");
+    const undeliveredDir = path.join(messagesDir, "undelivered");
+    fs.mkdirSync(undeliveredDir, { recursive: true });
+
+    const msgUuid = "msg-prec-001";
+    fs.writeFileSync(path.join(undeliveredDir, msgUuid), "");
+    fs.writeFileSync(
+      path.join(messagesDir, `${msgUuid}.json`),
+      JSON.stringify({
+        id: msgUuid,
+        sender: "rel-root-1",
+        message: "Check status",
+        timestamp: "2026-12-17T01:00:00.000Z",
+      }),
+    );
+
+    setAntigravityAdapter(new AntigravityAdapter(brainDir));
+    setStore(store);
+
+    store.saveSession(makeSession("rel-root-1", { adapter: "antigravity" }));
+    store.saveSession(
+      makeSession(childId, {
+        adapter: "antigravity",
+        parentId: "rel-root-1",
+        rootId: "rel-root-1",
+        depth: 1,
+        createdAt: 1700000001000,
+      }),
+    );
+
+    const getInboxSpy = vi.spyOn(getAntigravityAdapter(), "getInbox");
+
+    // 1. compact (default includeInbox = false) -> 0 getInbox calls, compact ID-only JSON
+    const compactDefault = await handleGetSessionRelationship({
+      sessionId: "rel-root-1",
+      format: "json",
+      detailLevel: "compact",
+    });
+    expect(getInboxSpy).toHaveBeenCalledTimes(0);
+    const compactDefaultJson = JSON.parse(compactDefault.content[0].text);
+    expect(compactDefaultJson.childIds).toEqual([childId]);
+    expect(compactDefaultJson.children).toBeUndefined();
+    expect(compactDefaultJson.inbox).toBeUndefined();
+
+    // 2. compact + includeInbox: true -> getInbox called >= 1 time, preserves compact ID-only JSON DTO
+    getInboxSpy.mockClear();
+    const compactInclude = await handleGetSessionRelationship({
+      sessionId: "rel-root-1",
+      format: "json",
+      detailLevel: "compact",
+      includeInbox: true,
+    });
+    expect(getInboxSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
+    const compactIncludeJson = JSON.parse(compactInclude.content[0].text);
+    expect(compactIncludeJson.childIds).toEqual([childId]);
+    expect(compactIncludeJson.children).toBeUndefined();
+    expect(compactIncludeJson.inbox).toBeUndefined();
+
+    // 3. full (default includeInbox = true) -> getInbox called >= 1 time AND child inbox populated
+    getInboxSpy.mockClear();
+    const fullDefault = await handleGetSessionRelationship({
+      sessionId: "rel-root-1",
+      format: "json",
+      detailLevel: "full",
+    });
+    expect(getInboxSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
+    const fullDefaultJson = JSON.parse(fullDefault.content[0].text);
+    expect(fullDefaultJson.children).toHaveLength(1);
+    expect(fullDefaultJson.children[0].inbox?.pendingCount).toBe(1);
+    expect(fullDefaultJson.children[0].inbox?.undelivered[0].id).toBe(msgUuid);
+
+    // 4. full + includeInbox: false -> 0 getInbox calls AND current/child inbox undefined
+    getInboxSpy.mockClear();
+    const fullOptOut = await handleGetSessionRelationship({
+      sessionId: "rel-root-1",
+      format: "json",
+      detailLevel: "full",
+      includeInbox: false,
+    });
+    expect(getInboxSpy).toHaveBeenCalledTimes(0);
+    const fullOptOutJson = JSON.parse(fullOptOut.content[0].text);
+    expect(fullOptOutJson.current.inbox).toBeUndefined();
+    expect(fullOptOutJson.children[0].inbox).toBeUndefined();
+
+    // 5. MCP tools/list exposes inputSchema.properties.includeInbox with type: "boolean"
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "storage-concurrency-test-client", version: "1.0.0" });
+    try {
+      await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+      const listRes = await client.listTools();
+      const relTool = listRes.tools.find((t) => t.name === "get_session_relationship");
+      expect(relTool).toBeDefined();
+      const props = relTool?.inputSchema?.properties as Record<string, { type?: string }> | undefined;
+      expect(props?.includeInbox).toBeDefined();
+      expect(props?.includeInbox?.type).toBe("boolean");
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("enforces static import boundary: src/storage/*.ts has zero imports from concrete adapters", () => {
+    const testDir = path.dirname(fileURLToPath(import.meta.url));
+    const storageDir = path.resolve(testDir, "..", "storage");
+    const files = fs.readdirSync(storageDir).filter((f) => f.endsWith(".ts"));
+    expect(files.length).toBeGreaterThan(0);
+
+    for (const file of files) {
+      const source = fs.readFileSync(path.join(storageDir, file), "utf8");
+      expect(source, `${file} must not import AntigravityAdapter`).not.toMatch(
+        /from\s+["']\.\.\/adapters\/Antigravity(?:\.[jt]s)?["']/,
+      );
+      expect(source, `${file} must not import CursorAdapter`).not.toMatch(
+        /from\s+["']\.\.\/adapters\/Cursor(?:\.[jt]s)?["']/,
+      );
+    }
   });
 });
