@@ -222,7 +222,7 @@ export function buildToolUsageStatsSql(sessionSubquery: string): string {
           WHEN COUNT(*) > 0 THEN ROUND(SUM(CASE WHEN st.status = 'ERROR' THEN 1 ELSE 0 END) * 100.0 / COUNT(*), 1)
           ELSE 0.0
         END AS failure_rate,
-        ROUND(AVG(COALESCE(st.tool_duration_ms, 0)), 1) AS avg_duration_ms
+        ROUND(COALESCE(AVG(st.tool_duration_ms), 0), 1) AS avg_duration_ms
       FROM transcript_steps st INDEXED BY idx_steps_exec_stats
       WHERE st.session_id IN (${sessionSubquery})
         AND st.category = 'execution'
@@ -232,6 +232,109 @@ export function buildToolUsageStatsSql(sessionSubquery: string): string {
       ORDER BY total_calls DESC
     `;
 }
+
+export function buildThrashStatsSql(sessionSubquery: string): string {
+  return `
+    WITH target_sessions AS MATERIALIZED (
+      ${sessionSubquery}
+    ),
+    candidate_err_tools AS MATERIALIZED (
+      SELECT
+        st.session_id,
+        st.turn_index,
+        COALESCE(st.server_name, 'native') AS server_name,
+        st.tool_name
+      FROM transcript_steps st INDEXED BY idx_steps_exec_err
+      WHERE st.session_id IN (SELECT id FROM target_sessions)
+        AND st.category = 'execution'
+        AND st.status = 'ERROR'
+        AND st.is_undone = 0
+        AND st.tool_name IS NOT NULL
+      GROUP BY st.session_id, st.turn_index, COALESCE(st.server_name, 'native'), st.tool_name
+      HAVING COUNT(*) >= 3
+    ),
+    ordered_exec AS (
+      SELECT
+        st.id,
+        st.session_id,
+        st.turn_index,
+        COALESCE(st.server_name, 'native') AS server_name,
+        st.tool_name,
+        st.status,
+        ROW_NUMBER() OVER (
+          PARTITION BY st.session_id, st.turn_index, COALESCE(st.server_name, 'native'), st.tool_name
+          ORDER BY st.step_order, st.id
+        ) - ROW_NUMBER() OVER (
+          PARTITION BY st.session_id, st.turn_index, COALESCE(st.server_name, 'native'), st.tool_name, st.status
+          ORDER BY st.step_order, st.id
+        ) AS grp
+      FROM candidate_err_tools c
+      CROSS JOIN transcript_steps st INDEXED BY idx_steps_session_turn
+      WHERE st.session_id = c.session_id
+        AND st.turn_index = c.turn_index
+        AND COALESCE(st.server_name, 'native') = c.server_name
+        AND st.tool_name = c.tool_name
+        AND st.category = 'execution'
+        AND st.is_undone = 0
+        AND st.tool_name IS NOT NULL
+    ),
+    error_runs AS (
+      SELECT
+        o.session_id,
+        o.turn_index,
+        o.server_name,
+        o.tool_name,
+        COUNT(*) AS run_len,
+        SUBSTR(MAX(sp.error_message), 1, 500) AS sample_error
+      FROM ordered_exec o
+      LEFT JOIN step_payloads sp ON sp.step_id = o.id
+      WHERE o.status = 'ERROR'
+      GROUP BY o.session_id, o.turn_index, o.server_name, o.tool_name, o.grp
+      HAVING COUNT(*) >= 3
+    )
+    SELECT
+      session_id,
+      turn_index,
+      tool_name,
+      server_name,
+      MAX(run_len) AS consecutive_failures,
+      MAX(sample_error) AS sample_error
+    FROM error_runs
+    GROUP BY session_id, turn_index, server_name, tool_name
+    ORDER BY consecutive_failures DESC
+  `;
+}
+
+export const SESSION_CHILDREN_CTE_SQL = `
+  WITH RECURSIVE children_cte(id, parent_id, depth, path) AS MATERIALIZED (
+    SELECT id, parent_id, 1, ',' || ?1 || ',' || id || ',' FROM sessions WHERE parent_id = ?1 AND id != ?1
+    UNION ALL
+    SELECT s.id, s.parent_id, c.depth + 1, c.path || s.id || ','
+    FROM sessions s
+    JOIN children_cte c ON s.parent_id = c.id
+    WHERE c.depth < ?2 AND INSTR(c.path, ',' || s.id || ',') = 0
+  )
+  SELECT s.*, c.depth as tree_depth
+  FROM children_cte c
+  CROSS JOIN sessions s ON s.id = c.id
+  ORDER BY c.depth ASC, s.created_at ASC
+`;
+
+export const SESSION_ANCESTORS_CTE_SQL = `
+  WITH RECURSIVE ancestors_cte(id, parent_id, depth, path) AS MATERIALIZED (
+    SELECT id, parent_id, 1, ',' || ?2 || ',' || id || ',' FROM sessions WHERE id = ?1
+    UNION ALL
+    SELECT s.id, s.parent_id, a.depth + 1, a.path || s.id || ','
+    FROM sessions s
+    JOIN ancestors_cte a ON s.id = a.parent_id
+    WHERE a.depth < 10 AND INSTR(a.path, ',' || s.id || ',') = 0
+  )
+  SELECT s.*, a.depth as tree_depth
+  FROM ancestors_cte a
+  CROSS JOIN sessions s ON s.id = a.id
+  WHERE s.id != ?2
+  ORDER BY a.depth DESC
+`;
 
 export function buildToolUsageReport(
   tools: PerToolStat[],
@@ -336,9 +439,14 @@ export class SqliteHistoryStore implements HistoryStore {
           ? Math.max(...stepTimestamps)
           : (session.lastActiveAt ?? session.createdAt ?? Date.now());
 
-      const totalTurns = turns !== undefined ? turns.length : (session.totalTurns ?? existing?.total_turns ?? 0);
+      const totalTurns =
+        turns !== undefined
+          ? turns.filter((t) => !t.isUndone).length
+          : (session.totalTurns ?? existing?.total_turns ?? 0);
       const totalSteps =
-        steps !== undefined ? steps.length : (session.totalSteps ?? existing?.total_steps ?? safeSteps.length);
+        steps !== undefined
+          ? steps.filter((s) => !s.isUndone).length
+          : (session.totalSteps ?? existing?.total_steps ?? safeSteps.filter((s) => !s.isUndone).length);
       const errorCount =
         turns !== undefined
           ? turns.reduce((acc, t) => (!t.isUndone ? acc + (t.errorCount ?? 0) : acc), 0)
@@ -439,7 +547,7 @@ export class SqliteHistoryStore implements HistoryStore {
         SET parent_id = ?,
             root_id = ?,
             depth = CASE WHEN depth = 0 AND ? > 0 THEN ? ELSE depth END
-        WHERE id = ? AND (created_at >= ? OR created_at IS NULL)
+        WHERE id = ? AND parent_id IS NULL AND (created_at >= ? OR created_at IS NULL)
       `);
       const referencedChildIds = new Set<string>([
         ...(Array.isArray(session.subagentIds) ? session.subagentIds : []),
@@ -469,137 +577,141 @@ export class SqliteHistoryStore implements HistoryStore {
 
       // 4. Depth-bounded recursive multi-level hierarchy descendant cascade
       const cascadeDescendantsStmt = db.prepare(`
-        WITH RECURSIVE descendants(id, new_root, new_depth) AS (
-          SELECT id, ?, ? + 1
+        WITH RECURSIVE descendants(id, new_root, new_depth, path) AS (
+          SELECT id, ?, ? + 1, ',' || ? || ',' || id || ','
           FROM sessions
-          WHERE parent_id = ?
+          WHERE parent_id = ? AND id != ?
           UNION ALL
-          SELECT s.id, d.new_root, d.new_depth + 1
+          SELECT s.id, d.new_root, d.new_depth + 1, d.path || s.id || ','
           FROM sessions s
           JOIN descendants d ON s.parent_id = d.id
-          WHERE d.new_depth < 20
+          WHERE d.new_depth < 20 AND INSTR(d.path, ',' || s.id || ',') = 0
         )
         UPDATE sessions
         SET root_id = (SELECT new_root FROM descendants WHERE descendants.id = sessions.id),
             depth = (SELECT new_depth FROM descendants WHERE descendants.id = sessions.id)
         WHERE id IN (SELECT id FROM descendants);
       `);
-      cascadeDescendantsStmt.run(resolvedRootId || session.id, resolvedDepth, session.id);
+      cascadeDescendantsStmt.run(resolvedRootId || session.id, resolvedDepth, session.id, session.id, session.id);
 
       // 5. Insert transcript_turns and sparse turn_embeddings
-      if (turns && turns.length > 0) {
+      if (turns !== undefined) {
         db.prepare("DELETE FROM transcript_turns WHERE session_id = ?").run(session.id);
 
-        const insertTurn = db.prepare(`
-          INSERT INTO transcript_turns (
-            session_id, turn_index, user_prompt, assistant_response,
-            input_tokens, output_tokens, thinking_tokens,
-            tool_count, error_count, duration_ms, is_undone, created_at
-          )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `);
+        if (turns.length > 0) {
+          const insertTurn = db.prepare(`
+            INSERT INTO transcript_turns (
+              session_id, turn_index, user_prompt, assistant_response,
+              input_tokens, output_tokens, thinking_tokens,
+              tool_count, error_count, duration_ms, is_undone, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `);
 
-        const insertEmbedding = db.prepare(`
-          INSERT INTO turn_embeddings (turn_id, model, dim, text_hash, vector)
-          VALUES (?, 'Xenova/all-MiniLM-L6-v2', ?, ?, ?)
-        `);
+          const insertEmbedding = db.prepare(`
+            INSERT INTO turn_embeddings (turn_id, model, dim, text_hash, vector)
+            VALUES (?, 'Xenova/all-MiniLM-L6-v2', ?, ?, ?)
+          `);
 
-        for (const turn of turns) {
-          const userPrompt = turn.userPrompt ?? "";
-          const assistantResponse = turn.assistantResponse ?? null;
-          const info = insertTurn.run(
-            session.id,
-            turn.turnIndex,
-            userPrompt,
-            assistantResponse,
-            turn.inputTokens ?? 0,
-            turn.outputTokens ?? 0,
-            turn.thinkingTokens ?? 0,
-            turn.toolCount ?? 0,
-            turn.errorCount ?? 0,
-            turn.durationMs ?? 0,
-            turn.isUndone ? 1 : 0,
-            turn.createdAt ?? session.createdAt ?? Date.now(),
-          );
+          for (const turn of turns) {
+            const userPrompt = turn.userPrompt ?? "";
+            const assistantResponse = turn.assistantResponse ?? null;
+            const info = insertTurn.run(
+              session.id,
+              turn.turnIndex,
+              userPrompt,
+              assistantResponse,
+              turn.inputTokens ?? 0,
+              turn.outputTokens ?? 0,
+              turn.thinkingTokens ?? 0,
+              turn.toolCount ?? 0,
+              turn.errorCount ?? 0,
+              turn.durationMs ?? 0,
+              turn.isUndone ? 1 : 0,
+              turn.createdAt ?? session.createdAt ?? Date.now(),
+            );
 
-          if (turn.turnVector != null && turn.turnVector.length > 0) {
-            const vectorBlob = normalizeTurnVector(turn.turnVector);
-            const textHash = computeTurnTextHash(userPrompt, assistantResponse);
-            insertEmbedding.run(Number(info.lastInsertRowid), EMBEDDING_DIMENSION, textHash, vectorBlob);
+            if (turn.turnVector != null && turn.turnVector.length > 0) {
+              const vectorBlob = normalizeTurnVector(turn.turnVector);
+              const textHash = computeTurnTextHash(userPrompt, assistantResponse);
+              insertEmbedding.run(Number(info.lastInsertRowid), EMBEDDING_DIMENSION, textHash, vectorBlob);
+            }
           }
         }
       }
 
       // 6. Insert transcript_steps and sparse zstd step_payloads
-      if (steps && steps.length > 0) {
+      if (steps !== undefined) {
         db.prepare("DELETE FROM transcript_steps WHERE session_id = ?").run(session.id);
 
-        const insertStep = db.prepare(`
-          INSERT INTO transcript_steps (
-            session_id, turn_index, step_index, step_order, category, type, kind,
-            status, tool_name, server_name, file_path,
-            exit_code, tool_duration_ms, subagent_session_id, created_at, is_undone,
-            input_tokens, cache_read_tokens, cache_write_tokens, context_tokens,
-            thinking_tokens, output_tokens, token_source
-          )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `);
+        if (steps.length > 0) {
+          const insertStep = db.prepare(`
+            INSERT INTO transcript_steps (
+              session_id, turn_index, step_index, step_order, category, type, kind,
+              status, tool_name, server_name, file_path,
+              exit_code, tool_duration_ms, subagent_session_id, created_at, is_undone,
+              input_tokens, cache_read_tokens, cache_write_tokens, context_tokens,
+              thinking_tokens, output_tokens, token_source
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `);
 
-        const insertStepPayload = db.prepare(`
-          INSERT INTO step_payloads (
-            step_id, error_message, content_z, thinking_z, tool_args_z, tool_result_z
-          )
-          VALUES (?, ?, ?, ?, ?, ?)
-        `);
+          const insertStepPayload = db.prepare(`
+            INSERT INTO step_payloads (
+              step_id, error_message, content_z, thinking_z, tool_args_z, tool_result_z
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+          `);
 
-        for (const step of steps) {
-          const info = insertStep.run(
-            session.id,
-            step.turnIndex ?? 1,
-            step.stepIndex,
-            step.stepOrder ?? step.stepIndex,
-            step.category ?? "agent",
-            step.type ?? null,
-            step.kind ?? null,
-            step.status ?? "DONE",
-            step.toolName ?? null,
-            step.serverName ?? null,
-            step.filePath ?? null,
-            step.exitCode ?? null,
-            step.toolDurationMs ?? null,
-            step.subagentSessionId ?? null,
-            step.createdAt ?? session.createdAt ?? Date.now(),
-            step.isUndone ? 1 : 0,
-            step.inputTokens ?? null,
-            step.cacheReadTokens ?? null,
-            step.cacheWriteTokens ?? null,
-            step.contextTokens ?? null,
-            step.thinkingTokens ?? null,
-            step.outputTokens ?? null,
-            step.tokenSource ?? null,
-          );
-
-          const errorMessage = step.errorMessage && step.errorMessage.length > 0 ? step.errorMessage : null;
-          const contentZ = encodePayload(step.content);
-          const thinkingZ = encodePayload(step.thinking);
-          const toolArgsZ = encodePayload(step.toolArgs);
-          const toolResultZ = encodePayload(step.toolResult);
-
-          if (
-            errorMessage !== null ||
-            contentZ !== null ||
-            thinkingZ !== null ||
-            toolArgsZ !== null ||
-            toolResultZ !== null
-          ) {
-            insertStepPayload.run(
-              Number(info.lastInsertRowid),
-              errorMessage,
-              contentZ,
-              thinkingZ,
-              toolArgsZ,
-              toolResultZ,
+          for (const step of steps) {
+            const info = insertStep.run(
+              session.id,
+              step.turnIndex ?? 1,
+              step.stepIndex,
+              step.stepOrder ?? step.stepIndex,
+              step.category ?? "agent",
+              step.type ?? null,
+              step.kind ?? null,
+              step.status ?? "DONE",
+              step.toolName ?? null,
+              step.serverName ?? null,
+              step.filePath ?? null,
+              step.exitCode ?? null,
+              step.toolDurationMs ?? null,
+              step.subagentSessionId ?? null,
+              step.createdAt ?? session.createdAt ?? Date.now(),
+              step.isUndone ? 1 : 0,
+              step.inputTokens ?? null,
+              step.cacheReadTokens ?? null,
+              step.cacheWriteTokens ?? null,
+              step.contextTokens ?? null,
+              step.thinkingTokens ?? null,
+              step.outputTokens ?? null,
+              step.tokenSource ?? null,
             );
+
+            const errorMessage = step.errorMessage && step.errorMessage.length > 0 ? step.errorMessage : null;
+            const contentZ = encodePayload(step.content);
+            const thinkingZ = encodePayload(step.thinking);
+            const toolArgsZ = encodePayload(step.toolArgs);
+            const toolResultZ = encodePayload(step.toolResult);
+
+            if (
+              errorMessage !== null ||
+              contentZ !== null ||
+              thinkingZ !== null ||
+              toolArgsZ !== null ||
+              toolResultZ !== null
+            ) {
+              insertStepPayload.run(
+                Number(info.lastInsertRowid),
+                errorMessage,
+                contentZ,
+                thinkingZ,
+                toolArgsZ,
+                toolResultZ,
+              );
+            }
           }
         }
       }
@@ -942,15 +1054,15 @@ export class SqliteHistoryStore implements HistoryStore {
     const resolvedSessionId = this.resolveSessionId(sessionId);
     if (!resolvedSessionId) return [];
     const sql = `
-      WITH RECURSIVE subtree_cte(id, depth) AS (
-        SELECT id, 0 FROM sessions WHERE id = ?
+      WITH RECURSIVE subtree_cte(id, depth, path) AS (
+        SELECT id, 0, ',' || id || ',' FROM sessions WHERE id = ?
         UNION ALL
-        SELECT s.id, st.depth + 1
+        SELECT s.id, st.depth + 1, st.path || s.id || ','
         FROM sessions s
         JOIN subtree_cte st ON s.parent_id = st.id
-        WHERE st.depth < 10
+        WHERE st.depth < 10 AND INSTR(st.path, ',' || s.id || ',') = 0
       )
-      SELECT id FROM sessions WHERE id IN (SELECT id FROM subtree_cte);
+      SELECT DISTINCT id FROM subtree_cte;
     `;
     const rows = this.db.prepare(sql).all(resolvedSessionId) as { id: string }[];
     return rows.map((r) => r.id);
@@ -1001,21 +1113,7 @@ export class SqliteHistoryStore implements HistoryStore {
     let rootSessionId = current.rootId || current.parentId || current.id;
 
     if (includeAncestors && current.parentId) {
-      const ancestorSql = `
-        WITH RECURSIVE ancestors_cte(id, parent_id, depth) AS (
-          SELECT id, parent_id, 1 FROM sessions WHERE id = ?
-          UNION ALL
-          SELECT s.id, s.parent_id, a.depth + 1
-          FROM sessions s
-          JOIN ancestors_cte a ON s.id = a.parent_id
-          WHERE a.depth < 10
-        )
-        SELECT s.*, a.depth as tree_depth FROM sessions s
-        JOIN ancestors_cte a ON s.id = a.id
-        WHERE s.id != ?
-        ORDER BY a.depth DESC
-      `;
-      const ancRows = this.db.prepare(ancestorSql).all(current.parentId, current.id) as any[];
+      const ancRows = this.db.prepare(SESSION_ANCESTORS_CTE_SQL).all(current.parentId, current.id) as any[];
       for (const row of ancRows) {
         ancestors.push(buildSqliteNode(row, row.tree_depth ?? row.depth));
       }
@@ -1036,21 +1134,15 @@ export class SqliteHistoryStore implements HistoryStore {
     }
 
     // Children recursive query up to effectiveMaxDepth
-    const childCteSql = `
-      WITH RECURSIVE children_cte(id, parent_id, depth) AS (
-        SELECT id, parent_id, 1 FROM sessions WHERE parent_id = ?
-        UNION ALL
-        SELECT s.id, s.parent_id, c.depth + 1
-        FROM sessions s
-        JOIN children_cte c ON s.parent_id = c.id
-        WHERE c.depth < ?
-      )
-      SELECT s.*, c.depth as tree_depth
-      FROM sessions s
-      JOIN children_cte c ON s.id = c.id
-      ORDER BY c.depth ASC, s.created_at ASC
-    `;
-    const childRows = this.db.prepare(childCteSql).all(current.id, effectiveMaxDepth) as any[];
+    const rawChildRows = this.db.prepare(SESSION_CHILDREN_CTE_SQL).all(current.id, effectiveMaxDepth) as any[];
+    const seenChildIds = new Set<string>();
+    const childRows: any[] = [];
+    for (const r of rawChildRows) {
+      if (!seenChildIds.has(r.id)) {
+        seenChildIds.add(r.id);
+        childRows.push(r);
+      }
+    }
 
     const childrenByParent = new Map<string, any[]>();
     for (const r of childRows) {
@@ -1213,24 +1305,7 @@ export class SqliteHistoryStore implements HistoryStore {
 
     const rows = this.db.prepare(statsSql).all(...subParams) as any[];
 
-    const thrashSql = `
-      SELECT
-        st.session_id,
-        st.turn_index,
-        COALESCE(st.tool_name, 'unknown') AS tool_name,
-        COALESCE(st.server_name, 'native') AS server_name,
-        COUNT(*) AS consecutive_failures,
-        SUBSTR(MAX(sp.error_message), 1, 500) AS sample_error
-      FROM transcript_steps st
-      LEFT JOIN step_payloads sp ON sp.step_id = st.id
-      WHERE st.session_id IN (${sessionSubquery})
-        AND st.category = 'execution'
-        AND st.status = 'ERROR'
-        AND st.is_undone = 0
-      GROUP BY st.session_id, st.turn_index, server_name, tool_name
-      HAVING COUNT(*) >= 3
-      ORDER BY consecutive_failures DESC
-    `;
+    const thrashSql = buildThrashStatsSql(sessionSubquery);
 
     const thrashRows = this.db.prepare(thrashSql).all(...subParams) as any[];
 
