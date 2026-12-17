@@ -8,7 +8,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { ADAPTERS } from "./adapters/index.js";
 import type { SessionRelationshipNode, SessionRelationshipResult, TurnData } from "./adapters/types.js";
-import { getDb, getStore, type StepCategory } from "./db.js";
+import { getStore, type StepCategory } from "./db.js";
 import { getEmbeddingClient } from "./embeddings.js";
 import { handleChronicleGuide } from "./guide.js";
 import { formatListSessionsMarkdown, formatToolUsageStatsMarkdown, projectFields } from "./presentation.js";
@@ -95,13 +95,14 @@ export async function syncSingleSession(s: any, store: any): Promise<boolean> {
     const existingSession = store.getSession(s.id);
     if (existingSession) {
       const existingTurns = store.getTurns(s.id, { includeUndone: true });
-      const existingSteps = store.getSteps(s.id, { includeUndone: true });
+      const existingSteps = store.getSteps(s.id, { includeUndone: true, includePayloads: false });
 
       const turnsCountChanged = turns.length !== existingTurns.length;
       const stepsCountChanged = steps.length !== existingSteps.length;
       const promptChanged = existingSession.firstPrompt !== s.firstPrompt;
       const titleChanged = existingSession.title !== s.title;
-      const lifecycleChanged = existingSession.lifecycle?.status !== s.lifecycle?.status;
+      const lifecycleChanged =
+        (existingSession.lifecycle?.status ?? "completed") !== (s.lifecycle?.status ?? "completed");
 
       if (!turnsCountChanged && !stepsCountChanged && !promptChanged && !titleChanged && !lifecycleChanged) {
         return false;
@@ -121,19 +122,18 @@ export async function syncSingleSession(s: any, store: any): Promise<boolean> {
     }
   }
 
-  // Fallback to legacy chunk-based session save
-  const checkResult = store.query({ sessionId: s.id });
-  if (checkResult.sessions.length > 0) {
-    const existingSession = checkResult.sessions[0];
+  // Fallback for zero-turn non-stat sessions
+  const existingSession = store.getSession(s.id);
+  if (existingSession) {
     const existingChunkIndices = new Set((existingSession.chunks || []).map((c: any) => c.stepIndex));
 
-    const stepsResult = store.query({ sessionId: s.id, includeSteps: true, includeUndone: true });
-    const existingStepIndices = new Set(stepsResult.steps.map((step: any) => step.stepIndex));
+    const existingSteps = store.getSteps(s.id, { includeUndone: true, includePayloads: false });
+    const existingStepIndices = new Set(existingSteps.map((step: any) => step.stepIndex));
 
     const newChunks = (s.chunks || []).filter((c: any) => !existingChunkIndices.has(c.stepIndex));
     const newSteps = (s.steps || []).filter((step: any) => !existingStepIndices.has(step.stepIndex));
 
-    const stepsCountChanged = (s.steps || []).length !== stepsResult.steps.length;
+    const stepsCountChanged = (s.steps || []).length !== existingSteps.length;
     const promptChanged = existingSession.firstPrompt !== s.firstPrompt;
     const titleChanged = existingSession.title !== s.title;
 
@@ -142,7 +142,7 @@ export async function syncSingleSession(s: any, store: any): Promise<boolean> {
     }
 
     try {
-      store.save(s);
+      store.saveSession(s, [], s.steps ?? []);
       return true;
     } catch (e: any) {
       console.error(
@@ -154,7 +154,7 @@ export async function syncSingleSession(s: any, store: any): Promise<boolean> {
   }
 
   try {
-    store.save(s);
+    store.saveSession(s, [], s.steps ?? []);
     return true;
   } catch (e: any) {
     console.error(`[Chronicle MCP] Failed to persist session "${s.title}" (${s.id}) to store:`, e?.message || e);
@@ -1394,9 +1394,9 @@ async function handleGetSessionDetails(args: any): Promise<any> {
   md += `* **Adapter**: \`${details.adapter}\`\n`;
   md += `* **Project**: \`${details.project_path || "N/A"}\`\n`;
   md += `* **Created**: ${new Date(details.created_at).toLocaleString()}\n`;
+  const store = getStore();
   if (details.parent_id) {
-    const db = getDb();
-    const parent = db.prepare("SELECT title FROM sessions WHERE id = ?").get(details.parent_id) as any;
+    const parent = store.getSession(details.parent_id);
     if (parent) {
       const homedir = os.homedir();
       md += `* **Parent Session**: **[${parent.title}](file:///${homedir.replaceAll("\\", "/")}/.gemini/antigravity/brain/${details.parent_id})** (\`${details.parent_id}\`)\n`;
@@ -1421,8 +1421,7 @@ async function handleGetSessionDetails(args: any): Promise<any> {
     }
   }
 
-  const db = getDb();
-  const subagents = db.prepare("SELECT id, title FROM sessions WHERE parent_id = ?").all(sessionId) as any[];
+  const subagents = store.listSessions({ parentId: details.id });
   if (subagents && subagents.length > 0) {
     md += `### Subagents Spawned\n`;
     const homedir = os.homedir();
