@@ -1,7 +1,7 @@
 import assert from "node:assert";
 import { afterEach, beforeEach, describe, it } from "vitest";
 import type { SessionData, StepData, TurnData } from "../adapters/types.js";
-import { InMemoryHistoryStore, SqliteHistoryStore, setStore } from "../db.js";
+import { SqliteHistoryStore, setStore } from "../db.js";
 import { type EmbeddingClient, getEmbeddingClient, setEmbeddingClient } from "../embeddings.js";
 import { computeSessionBenchmarks, searchHistory } from "../search.js";
 import { MockEmbeddingClient } from "./doubles/MockEmbeddingClient.js";
@@ -22,7 +22,7 @@ describe("Benchmarking Logic", () => {
   });
 
   it("should calculate session benchmark metrics and caching simulation correctly", async () => {
-    const store = new InMemoryHistoryStore();
+    const store = sqliteStore;
     setStore(store);
 
     const sessionId = "bench-session-1";
@@ -56,6 +56,7 @@ describe("Benchmarking Logic", () => {
       {
         stepIndex: 0,
         turnIndex: 1,
+        category: "user",
         type: "USER_INPUT",
         source: "USER_EXPLICIT",
         status: "DONE",
@@ -65,16 +66,18 @@ describe("Benchmarking Logic", () => {
       {
         stepIndex: 1,
         turnIndex: 1,
+        category: "execution",
         type: "PLANNER_RESPONSE",
-        source: "MODEL",
+        toolName: "test_tool",
+        toolArgs: JSON.stringify({}),
         status: "DONE",
         content: "ResponseOne",
-        toolCalls: JSON.stringify([{ name: "test_tool", args: {} }]),
         createdAt: 1700000002000,
       },
       {
         stepIndex: 2,
         turnIndex: 2,
+        category: "user",
         type: "USER_INPUT",
         source: "USER_EXPLICIT",
         status: "DONE",
@@ -84,6 +87,7 @@ describe("Benchmarking Logic", () => {
       {
         stepIndex: 3,
         turnIndex: 2,
+        category: "agent",
         type: "PLANNER_RESPONSE",
         source: "MODEL",
         status: "ERROR",
@@ -126,7 +130,7 @@ describe("Benchmarking Logic", () => {
   });
 
   it("should fallback to turn metrics estimation when no steps are present", async () => {
-    const store = new InMemoryHistoryStore();
+    const store = sqliteStore;
     setStore(store);
 
     const sessionId = "bench-session-2";
@@ -170,7 +174,7 @@ describe("Benchmarking Logic", () => {
   });
 
   it("should calculate tool usage statistics correctly", async () => {
-    const store = new InMemoryHistoryStore();
+    const store = sqliteStore;
     setStore(store);
 
     const session: SessionData = {
@@ -242,7 +246,7 @@ describe("Benchmarking Logic", () => {
   });
 
   it("should correctly handle CHECKPOINT steps in caching simulation and peakContextSize", async () => {
-    const store = new InMemoryHistoryStore();
+    const store = sqliteStore;
     setStore(store);
 
     const sessionId = "checkpoint-session-1";
@@ -333,7 +337,7 @@ describe("Benchmarking Logic", () => {
   });
 
   it("should accurately calculate 2-layer category StepData benchmark metrics (cumulative input, peak context, cache hit rate)", async () => {
-    const store = new InMemoryHistoryStore();
+    const store = sqliteStore;
     setStore(store);
 
     const sessionId = "2layer-bench-session";

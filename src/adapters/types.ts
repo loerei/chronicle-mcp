@@ -41,7 +41,7 @@ export interface TurnData {
   userPrompt: string;
   assistantResponse: string;
   turnSummary?: string;
-  turnText: string;
+  turnText?: string;
   turnVector?: Float32Array | number[];
   inputTokens?: number;
   outputTokens?: number;
@@ -74,6 +74,13 @@ export interface StepData {
   subagentSessionId?: string;
   createdAt?: number;
   isUndone?: boolean;
+  inputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  contextTokens?: number;
+  thinkingTokens?: number;
+  outputTokens?: number;
+  tokenSource?: "exact" | "estimated";
 
   /** Transitional property for legacy step compatibility during S1 */
   type?: any;

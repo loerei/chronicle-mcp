@@ -1,0 +1,1658 @@
+import type { DatabaseSync, StatementSync } from "node:sqlite";
+import type {
+  ArtifactDescriptor,
+  PerToolStat,
+  SessionData,
+  SessionRelationshipNode,
+  SessionRelationshipResult,
+  StepData,
+  ThrashingTool,
+  ToolUsageReport,
+  ToolUsageStatsOptions,
+  TurnData,
+} from "../adapters/types.js";
+import {
+  applySqliteTurnFilters,
+  buildNormalizedPathLikeClause,
+  buildStepFilterClauses,
+  escapeLikePattern,
+  parseTimeRange,
+  sanitizeFts5Query,
+} from "./filters.js";
+import { computeTurnTextHash, initDatabaseSchema } from "./migrations.js";
+import { decodePayload, encodePayload } from "./payload-codec.js";
+import { closeDatabase, openDatabase } from "./pragmas.js";
+import {
+  type FTSSearchResult,
+  type GetSessionRelationshipOptions,
+  type GetStepsOptions,
+  type GetTurnsOptions,
+  type HistoryStore,
+  type ListSessionsOptions,
+  type SearchHistoryFilter,
+  type SessionSaveBatchItem,
+  type SqliteHistoryStoreOptions,
+  type TurnEmbeddingMeta,
+  turnEmbeddingKey,
+  type VectorInput,
+  type VectorSearchResult,
+} from "./types.js";
+import {
+  DEFAULT_EMBEDDING_DIMENSION,
+  decodeVectorBlob,
+  encodeVectorBlob,
+  VectorIndex,
+  type VectorIndexMode,
+} from "./vector-index.js";
+
+function normalizePositiveLimit(value: number): number {
+  return Number.isFinite(value) ? Math.min(Math.floor(value), Number.MAX_SAFE_INTEGER) : 0;
+}
+
+export function normalizeTurnVector(vector: Float32Array | number[]): Buffer {
+  return encodeVectorBlob(vector, DEFAULT_EMBEDDING_DIMENSION);
+}
+
+export function normalizeQueryVector(queryVector: Float32Array | Buffer | number[]): Float32Array {
+  let floatVec: Float32Array;
+  if (queryVector instanceof Float32Array) {
+    floatVec = queryVector;
+  } else if (Buffer.isBuffer(queryVector)) {
+    const decoded = decodeVectorBlob(queryVector, DEFAULT_EMBEDDING_DIMENSION);
+    if (!decoded) {
+      throw new RangeError(
+        `Invalid query vector byte length: expected ${DEFAULT_EMBEDDING_DIMENSION * 4}, received ${queryVector.byteLength}`,
+      );
+    }
+    floatVec = decoded;
+  } else {
+    floatVec = new Float32Array(queryVector);
+  }
+
+  if (floatVec.length > DEFAULT_EMBEDDING_DIMENSION) {
+    throw new RangeError(`Vector dimension ${floatVec.length} exceeds expected ${DEFAULT_EMBEDDING_DIMENSION}`);
+  }
+  if (floatVec.length === DEFAULT_EMBEDDING_DIMENSION) {
+    return floatVec;
+  }
+  const padded = new Float32Array(DEFAULT_EMBEDDING_DIMENSION);
+  padded.set(floatVec);
+  return padded;
+}
+
+function decodeStepPayloadColumn(
+  row: { session_id: string; turn_index: number; step_order: number },
+  column: "content_z" | "thinking_z" | "tool_args_z" | "tool_result_z",
+  value: Uint8Array | Buffer | null | undefined,
+): string | undefined {
+  try {
+    return decodePayload(value) ?? undefined;
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Failed to decode step_payloads.${column} (session_id=${row.session_id}, turn_index=${row.turn_index}, step_order=${row.step_order}): ${detail}`,
+      { cause: err },
+    );
+  }
+}
+
+export function mapRowToStepData(r: any): StepData {
+  return {
+    stepIndex: r.step_index,
+    turnIndex: r.turn_index,
+    stepOrder: r.step_order,
+    category: r.category,
+    type: r.type ?? undefined,
+    kind: r.kind ?? undefined,
+    status: r.status,
+    content: decodeStepPayloadColumn(r, "content_z", r.content_z),
+    thinking: decodeStepPayloadColumn(r, "thinking_z", r.thinking_z),
+    toolName: r.tool_name ?? undefined,
+    serverName: r.server_name ?? undefined,
+    filePath: r.file_path ?? undefined,
+    exitCode: r.exit_code ?? undefined,
+    errorMessage: r.error_message ?? undefined,
+    toolArgs: decodeStepPayloadColumn(r, "tool_args_z", r.tool_args_z),
+    toolResult: decodeStepPayloadColumn(r, "tool_result_z", r.tool_result_z),
+    toolDurationMs: r.tool_duration_ms ?? undefined,
+    subagentSessionId: r.subagent_session_id ?? undefined,
+    createdAt: r.created_at,
+    isUndone: r.is_undone === 1,
+    inputTokens: r.input_tokens ?? undefined,
+    cacheReadTokens: r.cache_read_tokens ?? undefined,
+    cacheWriteTokens: r.cache_write_tokens ?? undefined,
+    contextTokens: r.context_tokens ?? undefined,
+    thinkingTokens: r.thinking_tokens ?? undefined,
+    outputTokens: r.output_tokens ?? undefined,
+    tokenSource: (r.token_source as StepData["tokenSource"]) ?? undefined,
+  };
+}
+
+export function buildListSessionsSql(
+  options: ListSessionsOptions = {},
+  resolvedProjectPath?: string,
+): { sql: string; params: (string | number)[] } {
+  let sql = `SELECT s.* FROM sessions s`;
+  const where: string[] = [];
+  const params: (string | number)[] = [];
+
+  if (options.adapter !== undefined) {
+    where.push("s.adapter = ?");
+    params.push(options.adapter);
+  }
+
+  if (options.parentId !== undefined) {
+    if (options.parentId === "root" || options.parentId === "null") {
+      where.push("s.parent_id IS NULL");
+    } else {
+      where.push("s.parent_id = ?");
+      params.push(options.parentId);
+    }
+  }
+
+  if (options.role !== undefined) {
+    where.push("s.role = ?");
+    params.push(options.role);
+  }
+
+  if (resolvedProjectPath !== undefined) {
+    const { clause, param } = buildNormalizedPathLikeClause("s.project_path", resolvedProjectPath);
+    where.push(clause);
+    params.push(param);
+  }
+
+  if (options.hasErrors === true) {
+    where.push("s.error_count > 0");
+  } else if (options.hasErrors === false) {
+    where.push("s.error_count = 0");
+  }
+
+  if (options.timeRange !== undefined) {
+    const range = parseTimeRange(options.timeRange);
+    if (range) {
+      if (range.start !== null) {
+        where.push("s.last_active_at >= ?");
+        params.push(range.start);
+      }
+      if (range.end !== null) {
+        where.push("s.last_active_at <= ?");
+        params.push(range.end);
+      }
+    }
+  }
+
+  if (where.length > 0) {
+    sql += ` WHERE ${where.join(" AND ")}`;
+  }
+
+  const sortBy = options.sortBy || "active";
+  sql += sortBy === "created" ? " ORDER BY s.created_at DESC" : " ORDER BY s.last_active_at DESC";
+
+  let limit: number | undefined;
+  if (typeof options.limit === "number" && Number.isFinite(options.limit)) {
+    limit = Math.min(Number.MAX_SAFE_INTEGER, Math.max(1, Math.floor(options.limit)));
+  } else if (options.offset !== undefined) {
+    limit = 10;
+  }
+
+  const offset =
+    typeof options.offset === "number" && Number.isFinite(options.offset)
+      ? Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.floor(options.offset)))
+      : undefined;
+
+  if (limit !== undefined) {
+    sql += " LIMIT ?";
+    params.push(limit);
+  }
+
+  if (offset !== undefined) {
+    sql += " OFFSET ?";
+    params.push(offset);
+  }
+
+  return { sql, params };
+}
+
+export function buildToolUsageStatsSql(sessionSubquery: string): string {
+  return `
+      SELECT
+        COALESCE(st.server_name, 'native') AS server_name,
+        COALESCE(st.tool_name, 'unknown') AS tool_name,
+        COUNT(*) AS total_calls,
+        SUM(CASE WHEN st.status = 'ERROR' THEN 1 ELSE 0 END) AS error_count,
+        SUM(CASE WHEN st.status = 'DONE' THEN 1 ELSE 0 END) AS success_count,
+        CASE
+          WHEN COUNT(*) > 0 THEN ROUND(SUM(CASE WHEN st.status = 'ERROR' THEN 1 ELSE 0 END) * 100.0 / COUNT(*), 1)
+          ELSE 0.0
+        END AS failure_rate,
+        ROUND(COALESCE(AVG(st.tool_duration_ms), 0), 1) AS avg_duration_ms
+      FROM transcript_steps st INDEXED BY idx_steps_exec_stats
+      WHERE st.session_id IN (${sessionSubquery})
+        AND st.category = 'execution'
+        AND st.is_undone = 0
+        AND st.tool_name IS NOT NULL
+      GROUP BY server_name, tool_name
+      ORDER BY total_calls DESC
+    `;
+}
+
+export function buildThrashStatsSql(sessionSubquery: string): string {
+  return `
+    WITH target_sessions AS MATERIALIZED (
+      ${sessionSubquery}
+    ),
+    candidate_err_tools AS MATERIALIZED (
+      SELECT
+        st.session_id,
+        st.turn_index,
+        COALESCE(st.server_name, 'native') AS server_name,
+        st.tool_name
+      FROM transcript_steps st INDEXED BY idx_steps_exec_err
+      WHERE st.session_id IN (SELECT id FROM target_sessions)
+        AND st.category = 'execution'
+        AND st.status = 'ERROR'
+        AND st.is_undone = 0
+        AND st.tool_name IS NOT NULL
+      GROUP BY st.session_id, st.turn_index, COALESCE(st.server_name, 'native'), st.tool_name
+      HAVING COUNT(*) >= 3
+    ),
+    ordered_exec AS (
+      SELECT
+        st.id,
+        st.session_id,
+        st.turn_index,
+        COALESCE(st.server_name, 'native') AS server_name,
+        st.tool_name,
+        st.status,
+        ROW_NUMBER() OVER (
+          PARTITION BY st.session_id, st.turn_index, COALESCE(st.server_name, 'native'), st.tool_name
+          ORDER BY st.step_order, st.id
+        ) - ROW_NUMBER() OVER (
+          PARTITION BY st.session_id, st.turn_index, COALESCE(st.server_name, 'native'), st.tool_name, st.status
+          ORDER BY st.step_order, st.id
+        ) AS grp
+      FROM candidate_err_tools c
+      CROSS JOIN transcript_steps st INDEXED BY idx_steps_session_turn
+      WHERE st.session_id = c.session_id
+        AND st.turn_index = c.turn_index
+        AND COALESCE(st.server_name, 'native') = c.server_name
+        AND st.tool_name = c.tool_name
+        AND st.category = 'execution'
+        AND st.is_undone = 0
+        AND st.tool_name IS NOT NULL
+    ),
+    error_runs AS (
+      SELECT
+        o.session_id,
+        o.turn_index,
+        o.server_name,
+        o.tool_name,
+        COUNT(*) AS run_len,
+        SUBSTR(MAX(sp.error_message), 1, 500) AS sample_error
+      FROM ordered_exec o
+      LEFT JOIN step_payloads sp ON sp.step_id = o.id
+      WHERE o.status = 'ERROR'
+      GROUP BY o.session_id, o.turn_index, o.server_name, o.tool_name, o.grp
+      HAVING COUNT(*) >= 3
+    )
+    SELECT
+      session_id,
+      turn_index,
+      tool_name,
+      server_name,
+      MAX(run_len) AS consecutive_failures,
+      MAX(sample_error) AS sample_error
+    FROM error_runs
+    GROUP BY session_id, turn_index, server_name, tool_name
+    ORDER BY consecutive_failures DESC
+  `;
+}
+
+export const SESSION_CHILDREN_CTE_SQL = `
+  WITH RECURSIVE children_cte(id, parent_id, depth, path) AS MATERIALIZED (
+    SELECT id, parent_id, 1, ',' || ?1 || ',' || id || ',' FROM sessions WHERE parent_id = ?1 AND id != ?1
+    UNION ALL
+    SELECT s.id, s.parent_id, c.depth + 1, c.path || s.id || ','
+    FROM sessions s
+    JOIN children_cte c ON s.parent_id = c.id
+    WHERE c.depth < ?2 AND INSTR(c.path, ',' || s.id || ',') = 0
+  )
+  SELECT s.*, c.depth as tree_depth
+  FROM children_cte c
+  CROSS JOIN sessions s ON s.id = c.id
+  ORDER BY c.depth ASC, s.created_at ASC
+`;
+
+export const SESSION_ANCESTORS_CTE_SQL = `
+  WITH RECURSIVE ancestors_cte(id, parent_id, depth, path) AS MATERIALIZED (
+    SELECT id, parent_id, 1, ',' || ?2 || ',' || id || ',' FROM sessions WHERE id = ?1
+    UNION ALL
+    SELECT s.id, s.parent_id, a.depth + 1, a.path || s.id || ','
+    FROM sessions s
+    JOIN ancestors_cte a ON s.id = a.parent_id
+    WHERE a.depth < 10 AND INSTR(a.path, ',' || s.id || ',') = 0
+  )
+  SELECT s.*, a.depth as tree_depth
+  FROM ancestors_cte a
+  CROSS JOIN sessions s ON s.id = a.id
+  WHERE s.id != ?2
+  ORDER BY a.depth DESC
+`;
+
+export function buildToolUsageReport(
+  tools: PerToolStat[],
+  thrashingTools: ThrashingTool[],
+  totalCalls: number,
+  totalErrors: number,
+): ToolUsageReport {
+  const overallFailureRate = totalCalls > 0 ? Math.round((totalErrors * 1000.0) / totalCalls) / 10.0 : 0.0;
+
+  return {
+    summary: {
+      totalCalls,
+      totalErrors,
+      overallFailureRate,
+    },
+    tools,
+    thrashingTools,
+  };
+}
+
+export class SqliteHistoryStore implements HistoryStore {
+  private readonly db: DatabaseSync;
+  private readonly vectorIndex: VectorIndex;
+  private vectorEpoch = 0;
+  private closed = false;
+  private readonly stmtSelectExistingSession: StatementSync;
+  private readonly stmtSelectSessionCreatedAt: StatementSync;
+  private readonly stmtSelectParentSession: StatementSync;
+  private readonly stmtInsertParentRootStub: StatementSync;
+  private readonly stmtUpsertSession: StatementSync;
+  private readonly stmtInsertChildStub: StatementSync;
+  private readonly stmtUpdateChildLink: StatementSync;
+  private readonly stmtCountDirectChildren: StatementSync;
+  private readonly stmtCascadeDescendants: StatementSync;
+  private readonly stmtDeleteTurns: StatementSync;
+  private readonly stmtInsertTurn: StatementSync;
+  private readonly stmtInsertEmbedding: StatementSync;
+  private readonly stmtDeleteSteps: StatementSync;
+  private readonly stmtInsertStep: StatementSync;
+  private readonly stmtInsertStepPayload: StatementSync;
+  private readonly stmtGetSessionById: StatementSync;
+  private readonly stmtGetTurnEmbeddingsMeta: StatementSync;
+
+  constructor(dbPath: string, options?: SqliteHistoryStoreOptions) {
+    this.vectorIndex = new VectorIndex({ sq8Threshold: options?.sq8Threshold });
+    const db = openDatabase(dbPath, options);
+    try {
+      initDatabaseSchema(db);
+      this.db = db;
+      this.stmtSelectExistingSession = db.prepare(
+        "SELECT parent_id, root_id, depth, title, error_count, total_turns, total_steps FROM sessions WHERE id = ?",
+      );
+      this.stmtSelectSessionCreatedAt = db.prepare("SELECT created_at FROM sessions WHERE id = ?");
+      this.stmtSelectParentSession = db.prepare("SELECT id, root_id, depth FROM sessions WHERE id = ?");
+      this.stmtInsertParentRootStub = db.prepare(`
+        INSERT OR IGNORE INTO sessions (id, adapter, title, created_at, last_active_at, first_prompt)
+        VALUES (?, ?, 'Unknown Session', ?, ?, '')
+      `);
+      this.stmtUpsertSession = db.prepare(`
+        INSERT INTO sessions (
+          id, adapter, title, role, project_path, created_at, last_active_at,
+          parent_id, root_id, depth, total_turns, total_steps, total_tokens, error_count,
+          artifacts, files_touched, first_prompt, metadata, log_mtime, log_size,
+          lifecycle_status, has_turn_completion, last_step_index, last_tool_executed
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          adapter = excluded.adapter,
+          title = CASE
+            WHEN excluded.title NOT LIKE 'Session %' AND excluded.title NOT LIKE 'Untitled%' AND excluded.title NOT LIKE 'Unknown%' AND excluded.title != ''
+            THEN excluded.title
+            WHEN title NOT LIKE 'Session %' AND title NOT LIKE 'Untitled%' AND title NOT LIKE 'Unknown%' AND title != ''
+            THEN title
+            ELSE excluded.title
+          END,
+          role = COALESCE(excluded.role, role),
+          project_path = COALESCE(excluded.project_path, project_path),
+          created_at = excluded.created_at,
+          last_active_at = excluded.last_active_at,
+          parent_id = COALESCE(excluded.parent_id, parent_id),
+          root_id = COALESCE(excluded.root_id, root_id),
+          depth = excluded.depth,
+          total_turns = excluded.total_turns,
+          total_steps = excluded.total_steps,
+          total_tokens = excluded.total_tokens,
+          error_count = excluded.error_count,
+          artifacts = CASE
+            WHEN excluded.artifacts IS NOT NULL AND excluded.artifacts != '[]'
+            THEN excluded.artifacts
+            ELSE artifacts
+          END,
+          files_touched = CASE
+            WHEN excluded.files_touched IS NOT NULL AND excluded.files_touched != '[]'
+            THEN excluded.files_touched
+            ELSE files_touched
+          END,
+          first_prompt = CASE
+            WHEN excluded.first_prompt IS NOT NULL AND excluded.first_prompt != ''
+            THEN excluded.first_prompt
+            ELSE first_prompt
+          END,
+          metadata = CASE
+            WHEN excluded.metadata IS NOT NULL AND excluded.metadata != '{}'
+            THEN excluded.metadata
+            ELSE metadata
+          END,
+          log_mtime = COALESCE(excluded.log_mtime, log_mtime),
+          log_size = COALESCE(excluded.log_size, log_size),
+          lifecycle_status = excluded.lifecycle_status,
+          has_turn_completion = excluded.has_turn_completion,
+          last_step_index = excluded.last_step_index,
+          last_tool_executed = excluded.last_tool_executed;
+      `);
+      this.stmtInsertChildStub = db.prepare(`
+        INSERT OR IGNORE INTO sessions (id, adapter, title, created_at, last_active_at, first_prompt, parent_id, root_id, depth)
+        VALUES (?, ?, 'Unknown Subagent', ?, ?, '', ?, ?, ?)
+      `);
+      this.stmtUpdateChildLink = db.prepare(`
+        UPDATE sessions
+        SET parent_id = ?,
+            root_id = ?,
+            depth = CASE WHEN depth = 0 AND ? > 0 THEN ? ELSE depth END
+        WHERE id = ? AND parent_id IS NULL AND (created_at >= ? OR created_at IS NULL)
+      `);
+      this.stmtCountDirectChildren = db.prepare("SELECT COUNT(*) AS cnt FROM sessions WHERE parent_id = ? AND id != ?");
+      this.stmtCascadeDescendants = db.prepare(`
+        WITH RECURSIVE descendants(id, new_root, new_depth, path) AS (
+          SELECT id, ?, ? + 1, ',' || ? || ',' || id || ','
+          FROM sessions
+          WHERE parent_id = ? AND id != ?
+          UNION ALL
+          SELECT s.id, d.new_root, d.new_depth + 1, d.path || s.id || ','
+          FROM sessions s
+          JOIN descendants d ON s.parent_id = d.id
+          WHERE d.new_depth < 20 AND INSTR(d.path, ',' || s.id || ',') = 0
+        )
+        UPDATE sessions
+        SET root_id = (SELECT new_root FROM descendants WHERE descendants.id = sessions.id),
+            depth = (SELECT new_depth FROM descendants WHERE descendants.id = sessions.id)
+        WHERE id IN (SELECT id FROM descendants);
+      `);
+      this.stmtDeleteTurns = db.prepare("DELETE FROM transcript_turns WHERE session_id = ?");
+      this.stmtInsertTurn = db.prepare(`
+        INSERT INTO transcript_turns (
+          session_id, turn_index, user_prompt, assistant_response,
+          input_tokens, output_tokens, thinking_tokens,
+          tool_count, error_count, duration_ms, is_undone, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      this.stmtInsertEmbedding = db.prepare(`
+        INSERT INTO turn_embeddings (turn_id, model, dim, text_hash, vector)
+        VALUES (?, 'Xenova/all-MiniLM-L6-v2', ?, ?, ?)
+      `);
+      this.stmtDeleteSteps = db.prepare("DELETE FROM transcript_steps WHERE session_id = ?");
+      this.stmtInsertStep = db.prepare(`
+        INSERT INTO transcript_steps (
+          session_id, turn_index, step_index, step_order, category, type, kind,
+          status, tool_name, server_name, file_path,
+          exit_code, tool_duration_ms, subagent_session_id, created_at, is_undone,
+          input_tokens, cache_read_tokens, cache_write_tokens, context_tokens,
+          thinking_tokens, output_tokens, token_source
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      this.stmtInsertStepPayload = db.prepare(`
+        INSERT INTO step_payloads (
+          step_id, error_message, content_z, thinking_z, tool_args_z, tool_result_z
+        )
+        VALUES (?, ?, ?, ?, ?, ?)
+      `);
+      this.stmtGetSessionById = db.prepare("SELECT * FROM sessions WHERE id = ?");
+      this.stmtGetTurnEmbeddingsMeta = db.prepare(`
+        SELECT t.turn_index, t.is_undone, te.text_hash, te.model, te.dim, te.vector
+        FROM transcript_turns t
+        INNER JOIN turn_embeddings te ON te.turn_id = t.id
+        WHERE t.session_id = ?
+        ORDER BY t.turn_index ASC, t.is_undone ASC
+      `);
+    } catch (err) {
+      try {
+        db.close();
+      } catch {}
+      throw err;
+    }
+  }
+
+  get vectorIndexMode(): VectorIndexMode {
+    return this.vectorIndex.mode;
+  }
+
+  saveSession(session: SessionData, turns?: TurnData[], steps?: StepData[]): void {
+    this.saveSessions([{ session, turns, steps }]);
+  }
+
+  saveSessions(items: readonly SessionSaveBatchItem[]): void {
+    if (items.length === 0) {
+      return;
+    }
+    const db = this.db;
+    let vectorsModified = false;
+    db.exec("BEGIN IMMEDIATE;");
+    try {
+      for (const item of items) {
+        if (this.saveSessionInTx(item.session, item.turns, item.steps)) {
+          vectorsModified = true;
+        }
+      }
+      db.exec("COMMIT;");
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK;");
+      } catch {}
+      throw err;
+    }
+    if (vectorsModified) {
+      this.vectorEpoch += 1;
+    }
+  }
+
+  private saveSessionInTx(session: SessionData, turns?: TurnData[], steps?: StepData[]): boolean {
+    let vectorsModified = false;
+    const safeSteps = steps || session.steps || [];
+    const artifactsJson = session.artifacts && session.artifacts.length > 0 ? JSON.stringify(session.artifacts) : null;
+    const filesTouchedJson =
+      session.filesTouched && session.filesTouched.length > 0 ? JSON.stringify(session.filesTouched) : null;
+    const metadataJson =
+      session.metadata && Object.keys(session.metadata).length > 0 ? JSON.stringify(session.metadata) : null;
+
+    const existing = this.stmtSelectExistingSession.get(session.id) as any;
+    let effectiveParentId = session.parentId || null;
+    if (!effectiveParentId && existing?.parent_id) {
+      const pCheck = this.stmtSelectSessionCreatedAt.get(existing.parent_id) as any;
+      if (pCheck && pCheck.created_at <= (session.createdAt ?? Date.now())) {
+        effectiveParentId = existing.parent_id;
+      }
+    }
+    if (effectiveParentId === session.id || session.rootId === session.id) {
+      effectiveParentId = null;
+    }
+
+    let parentRow: any;
+    if (effectiveParentId) {
+      parentRow = this.stmtSelectParentSession.get(effectiveParentId) as any;
+    }
+
+    let resolvedDepth = session.depth && session.depth > 0 ? session.depth : 0;
+    if (!resolvedDepth) {
+      resolvedDepth = parentRow ? (parentRow.depth ?? 0) + 1 : (existing?.depth ?? 0);
+    }
+    const resolvedRootId =
+      session.rootId || parentRow?.root_id || parentRow?.id || effectiveParentId || existing?.root_id || null;
+
+    // 1. Pre-insert stub records for parent and root before primary upsert
+    if (effectiveParentId) {
+      this.stmtInsertParentRootStub.run(
+        effectiveParentId,
+        session.adapter || "unknown",
+        session.createdAt || Date.now(),
+        session.lastActiveAt || Date.now(),
+      );
+    }
+    if (resolvedRootId && resolvedRootId !== effectiveParentId && resolvedRootId !== session.id) {
+      this.stmtInsertParentRootStub.run(
+        resolvedRootId,
+        session.adapter || "unknown",
+        session.createdAt || Date.now(),
+        session.lastActiveAt || Date.now(),
+      );
+    }
+
+    let maxStepTs = -Infinity;
+    for (let i = 0; i < safeSteps.length; i++) {
+      const ts = safeSteps[i].createdAt;
+      if (ts !== undefined && ts > maxStepTs) {
+        maxStepTs = ts;
+      }
+    }
+    const lastActiveAt =
+      maxStepTs !== -Infinity ? maxStepTs : (session.lastActiveAt ?? session.createdAt ?? Date.now());
+
+    const totalTurns =
+      turns !== undefined
+        ? turns.filter((t) => !t.isUndone).length
+        : (session.totalTurns ?? existing?.total_turns ?? 0);
+    const totalSteps =
+      steps !== undefined
+        ? steps.filter((s) => !s.isUndone).length
+        : (session.totalSteps ?? existing?.total_steps ?? safeSteps.filter((s) => !s.isUndone).length);
+    const errorCount =
+      turns !== undefined
+        ? turns.reduce((acc, t) => (!t.isUndone ? acc + (t.errorCount ?? 0) : acc), 0)
+        : (session.errorCount ?? existing?.error_count ?? 0);
+    const lifecycleStatus = session.lifecycle?.status ?? "completed";
+    const hasTurnCompletion = session.lifecycle?.hasTurnCompletion !== false ? 1 : 0;
+    const lastStepIndex = session.lifecycle?.lastStepIndex ?? null;
+    const lastToolExecuted = session.lifecycle?.lastToolExecuted ?? null;
+
+    // 2. Primary session upsert
+    this.stmtUpsertSession.run(
+      session.id,
+      session.adapter ?? "unknown",
+      session.title ?? "Untitled Session",
+      session.role ?? null,
+      session.projectPath ?? null,
+      session.createdAt ?? Date.now(),
+      lastActiveAt,
+      effectiveParentId,
+      resolvedRootId,
+      resolvedDepth,
+      totalTurns,
+      totalSteps,
+      session.totalTokens ?? 0,
+      errorCount,
+      artifactsJson,
+      filesTouchedJson,
+      session.firstPrompt ?? "",
+      metadataJson,
+      session.logMtime ?? null,
+      session.logSize ?? null,
+      lifecycleStatus,
+      hasTurnCompletion,
+      lastStepIndex,
+      lastToolExecuted,
+    );
+
+    // 3. Pre-insert child stubs AND resolve backward linkage strictly before transcript_steps
+    const referencedChildIds = new Set<string>();
+    if (Array.isArray(session.subagentIds)) {
+      for (const id of session.subagentIds) {
+        if (id) referencedChildIds.add(id);
+      }
+    }
+    for (let i = 0; i < safeSteps.length; i++) {
+      const subId = safeSteps[i]?.subagentSessionId;
+      if (subId) referencedChildIds.add(subId);
+    }
+    for (const childId of referencedChildIds) {
+      if (childId && childId !== session.id) {
+        this.stmtInsertChildStub.run(
+          childId,
+          session.adapter || "unknown",
+          session.createdAt || Date.now(),
+          session.lastActiveAt || Date.now(),
+          session.id,
+          resolvedRootId || session.id,
+          resolvedDepth + 1,
+        );
+        this.stmtUpdateChildLink.run(
+          session.id,
+          resolvedRootId || session.id,
+          resolvedDepth + 1,
+          resolvedDepth + 1,
+          childId,
+          session.createdAt || 0,
+        );
+      }
+    }
+
+    // 4. Depth-bounded recursive multi-level hierarchy descendant cascade (skipped on leaf sessions)
+    const childCountRow = this.stmtCountDirectChildren.get(session.id, session.id) as { cnt: number } | undefined;
+    if ((childCountRow?.cnt ?? 0) > 0) {
+      this.stmtCascadeDescendants.run(resolvedRootId || session.id, resolvedDepth, session.id, session.id, session.id);
+    }
+
+    // 5. Insert transcript_turns and sparse turn_embeddings
+    if (turns !== undefined) {
+      const delInfo = this.stmtDeleteTurns.run(session.id);
+      const deleteTurnsChanges = Number(delInfo.changes ?? 0);
+      let insertedEmbeddingCount = 0;
+
+      if (turns.length > 0) {
+        for (const turn of turns) {
+          const userPrompt = turn.userPrompt ?? "";
+          const assistantResponse = turn.assistantResponse ?? null;
+          const info = this.stmtInsertTurn.run(
+            session.id,
+            turn.turnIndex,
+            userPrompt,
+            assistantResponse,
+            turn.inputTokens ?? 0,
+            turn.outputTokens ?? 0,
+            turn.thinkingTokens ?? 0,
+            turn.toolCount ?? 0,
+            turn.errorCount ?? 0,
+            turn.durationMs ?? 0,
+            turn.isUndone ? 1 : 0,
+            turn.createdAt ?? session.createdAt ?? Date.now(),
+          );
+
+          if (turn.turnVector != null && turn.turnVector.length > 0) {
+            const vectorBlob = normalizeTurnVector(turn.turnVector);
+            const textHash = computeTurnTextHash(userPrompt, assistantResponse);
+            this.stmtInsertEmbedding.run(
+              Number(info.lastInsertRowid),
+              DEFAULT_EMBEDDING_DIMENSION,
+              textHash,
+              vectorBlob,
+            );
+            insertedEmbeddingCount += 1;
+          }
+        }
+      }
+
+      if (deleteTurnsChanges > 0 || insertedEmbeddingCount > 0) {
+        vectorsModified = true;
+      }
+    }
+
+    // 6. Insert transcript_steps and sparse zstd step_payloads
+    if (steps !== undefined) {
+      this.stmtDeleteSteps.run(session.id);
+
+      if (steps.length > 0) {
+        for (const step of steps) {
+          const info = this.stmtInsertStep.run(
+            session.id,
+            step.turnIndex ?? 1,
+            step.stepIndex,
+            step.stepOrder ?? step.stepIndex,
+            step.category ?? "agent",
+            step.type ?? null,
+            step.kind ?? null,
+            step.status ?? "DONE",
+            step.toolName ?? null,
+            step.serverName ?? null,
+            step.filePath ?? null,
+            step.exitCode ?? null,
+            step.toolDurationMs ?? null,
+            step.subagentSessionId ?? null,
+            step.createdAt ?? session.createdAt ?? Date.now(),
+            step.isUndone ? 1 : 0,
+            step.inputTokens ?? null,
+            step.cacheReadTokens ?? null,
+            step.cacheWriteTokens ?? null,
+            step.contextTokens ?? null,
+            step.thinkingTokens ?? null,
+            step.outputTokens ?? null,
+            step.tokenSource ?? null,
+          );
+
+          const errorMessage = step.errorMessage && step.errorMessage.length > 0 ? step.errorMessage : null;
+          const contentZ = encodePayload(step.content);
+          const thinkingZ = encodePayload(step.thinking);
+          const toolArgsZ = encodePayload(step.toolArgs);
+          const toolResultZ = encodePayload(step.toolResult);
+
+          if (
+            errorMessage !== null ||
+            contentZ !== null ||
+            thinkingZ !== null ||
+            toolArgsZ !== null ||
+            toolResultZ !== null
+          ) {
+            this.stmtInsertStepPayload.run(
+              Number(info.lastInsertRowid),
+              errorMessage,
+              contentZ,
+              thinkingZ,
+              toolArgsZ,
+              toolResultZ,
+            );
+          }
+        }
+      }
+    }
+
+    return vectorsModified;
+  }
+
+  getSessionLogStats(): Map<string, { logMtime: number; logSize: number }> {
+    const rows = this.db
+      .prepare("SELECT id, log_mtime, log_size FROM sessions WHERE log_mtime IS NOT NULL AND log_size IS NOT NULL")
+      .all() as Array<{ id: string; log_mtime: number; log_size: number }>;
+    const map = new Map<string, { logMtime: number; logSize: number }>();
+    for (const row of rows) {
+      map.set(row.id, { logMtime: row.log_mtime, logSize: row.log_size });
+    }
+    return map;
+  }
+
+  getSession(id: string): SessionData | null {
+    const resolvedId = this.resolveSessionId(id);
+    if (!resolvedId) return null;
+    const row = this.stmtGetSessionById.get(resolvedId) as any;
+    if (!row) return null;
+
+    return {
+      id: row.id,
+      adapter: row.adapter,
+      title: row.title,
+      role: row.role ?? undefined,
+      projectPath: row.project_path,
+      createdAt: row.created_at,
+      lastActiveAt: row.last_active_at,
+      parentId: row.parent_id,
+      rootId: row.root_id,
+      depth: row.depth,
+      totalTurns: row.total_turns,
+      totalSteps: row.total_steps,
+      totalTokens: row.total_tokens,
+      errorCount: row.error_count ?? 0,
+      artifacts: row.artifacts ? JSON.parse(row.artifacts) : [],
+      filesTouched: row.files_touched ? JSON.parse(row.files_touched) : [],
+      firstPrompt: row.first_prompt,
+      metadata: row.metadata ? JSON.parse(row.metadata) : {},
+      logMtime: row.log_mtime ?? undefined,
+      logSize: row.log_size ?? undefined,
+      lifecycle: {
+        status: row.lifecycle_status || "completed",
+        hasTurnCompletion: row.has_turn_completion !== 0,
+        lastStepIndex: row.last_step_index ?? undefined,
+        lastToolExecuted: row.last_tool_executed ?? undefined,
+      },
+    };
+  }
+
+  listSessions(options: ListSessionsOptions = {}): SessionData[] {
+    let resolvedProjectPath = options.projectPath;
+    if (resolvedProjectPath === undefined && options.scope === "workspace") {
+      resolvedProjectPath = this.getActiveProjectPath();
+    }
+
+    const { sql, params } = buildListSessionsSql(options, resolvedProjectPath);
+    const rows = this.db.prepare(sql).all(...params) as any[];
+    return rows.map((r) => ({
+      id: r.id,
+      adapter: r.adapter,
+      title: r.title,
+      role: r.role ?? undefined,
+      projectPath: r.project_path,
+      createdAt: r.created_at,
+      lastActiveAt: r.last_active_at,
+      parentId: r.parent_id,
+      rootId: r.root_id,
+      depth: r.depth,
+      totalTurns: r.total_turns,
+      totalSteps: r.total_steps,
+      totalTokens: r.total_tokens,
+      errorCount: Number(r.error_count || 0),
+      artifacts: r.artifacts ? JSON.parse(r.artifacts) : [],
+      filesTouched: r.files_touched ? JSON.parse(r.files_touched) : [],
+      firstPrompt: r.first_prompt,
+      metadata: r.metadata ? JSON.parse(r.metadata) : {},
+      logMtime: r.log_mtime ?? undefined,
+      logSize: r.log_size ?? undefined,
+      lifecycle: {
+        status: r.lifecycle_status || "completed",
+        hasTurnCompletion: r.has_turn_completion !== 0,
+        lastStepIndex: r.last_step_index ?? undefined,
+        lastToolExecuted: r.last_tool_executed ?? undefined,
+      },
+    }));
+  }
+
+  private resolveSessionId(sessionId: string): string | null {
+    if (!sessionId || typeof sessionId !== "string") return null;
+    const trimmed = sessionId.trim();
+    if (!trimmed) return null;
+    const cleanId = trimmed.toLowerCase();
+
+    const exact = this.db.prepare("SELECT id FROM sessions WHERE id = ?").get(trimmed) as { id: string } | undefined;
+    if (exact?.id) return exact.id;
+
+    const ciExact = this.db
+      .prepare("SELECT id FROM sessions WHERE LOWER(id) = ? ORDER BY last_active_at DESC LIMIT 1")
+      .get(cleanId) as { id: string } | undefined;
+    if (ciExact?.id) return ciExact.id;
+
+    if (cleanId.length >= 6) {
+      const lastCode = cleanId.charCodeAt(cleanId.length - 1);
+      if (lastCode < 0xffff) {
+        const nextPrefix = cleanId.slice(0, -1) + String.fromCharCode(lastCode + 1);
+        const prefixRow = this.db
+          .prepare(
+            "SELECT id FROM sessions WHERE LOWER(id) >= ? AND LOWER(id) < ? ORDER BY last_active_at DESC, created_at DESC LIMIT 1",
+          )
+          .get(cleanId, nextPrefix) as { id: string } | undefined;
+        if (prefixRow?.id) return prefixRow.id;
+      } else {
+        const likeRow = this.db
+          .prepare(
+            "SELECT id FROM sessions WHERE LOWER(id) LIKE ? ESCAPE '\\' ORDER BY last_active_at DESC, created_at DESC LIMIT 1",
+          )
+          .get(`${escapeLikePattern(cleanId)}%`) as { id: string } | undefined;
+        if (likeRow?.id) return likeRow.id;
+      }
+    }
+
+    return null;
+  }
+
+  getTurns(sessionId: string, options: GetTurnsOptions = {}): TurnData[] {
+    const resolvedSessionId = this.resolveSessionId(sessionId);
+    if (!resolvedSessionId) return [];
+
+    let lastN: number | undefined;
+    if (options.lastTurns !== undefined) {
+      lastN = normalizePositiveLimit(options.lastTurns);
+      if (lastN <= 0) return [];
+    }
+
+    let maxRows: number | undefined;
+    if (options.limit !== undefined) {
+      maxRows = normalizePositiveLimit(options.limit);
+      if (maxRows <= 0) return [];
+    }
+
+    const needsMaxTurn =
+      (options.turnIndex !== undefined && options.turnIndex < 0) ||
+      (options.startTurn !== undefined && options.startTurn < 0) ||
+      (options.endTurn !== undefined && options.endTurn < 0);
+
+    let maxTurnIndex = 0;
+    if (needsMaxTurn) {
+      const maxSql = options.includeUndone
+        ? "SELECT MAX(turn_index) as max_idx FROM transcript_turns WHERE session_id = ?"
+        : "SELECT MAX(turn_index) as max_idx FROM transcript_turns WHERE session_id = ? AND is_undone = 0";
+      const maxRow = this.db.prepare(maxSql).get(resolvedSessionId) as { max_idx: number | null } | undefined;
+      maxTurnIndex = maxRow?.max_idx ?? 0;
+    }
+
+    let targetTurn = options.turnIndex;
+    if (targetTurn !== undefined && targetTurn < 0) {
+      targetTurn = maxTurnIndex + 1 + targetTurn;
+    }
+
+    let startTurn = options.startTurn;
+    if (startTurn !== undefined && startTurn < 0) {
+      startTurn = maxTurnIndex + 1 + startTurn;
+    }
+
+    let endTurn = options.endTurn;
+    if (endTurn !== undefined && endTurn < 0) {
+      endTurn = maxTurnIndex + 1 + endTurn;
+    }
+
+    const whereClauses: string[] = ["session_id = ?"];
+    const params: any[] = [resolvedSessionId];
+
+    if (!options.includeUndone) {
+      whereClauses.push("is_undone = 0");
+    }
+
+    if (targetTurn !== undefined) {
+      whereClauses.push("turn_index = ?");
+      params.push(targetTurn);
+    }
+    if (startTurn !== undefined) {
+      whereClauses.push("turn_index >= ?");
+      params.push(startTurn);
+    }
+    if (endTurn !== undefined) {
+      whereClauses.push("turn_index <= ?");
+      params.push(endTurn);
+    }
+
+    const orderClause =
+      options.order === "reverse_chronological" ? "ORDER BY turn_index DESC" : "ORDER BY turn_index ASC";
+    let sql: string;
+    if (lastN !== undefined) {
+      sql = `
+        SELECT * FROM (
+          SELECT * FROM transcript_turns
+          WHERE ${whereClauses.join(" AND ")}
+          ORDER BY turn_index DESC
+          LIMIT ?
+        )
+        ${orderClause}
+      `;
+      params.push(lastN);
+    } else {
+      sql = `SELECT * FROM transcript_turns WHERE ${whereClauses.join(" AND ")} ${orderClause}`;
+    }
+
+    if (maxRows !== undefined) {
+      sql += " LIMIT ?";
+      params.push(maxRows);
+    }
+
+    const rows = this.db.prepare(sql).all(...params) as any[];
+    return rows.map((r) => ({
+      turnIndex: r.turn_index,
+      userPrompt: r.user_prompt,
+      assistantResponse: r.assistant_response ?? "",
+      turnVector: undefined,
+      inputTokens: r.input_tokens,
+      outputTokens: r.output_tokens,
+      thinkingTokens: r.thinking_tokens,
+      toolCount: r.tool_count,
+      errorCount: r.error_count,
+      durationMs: r.duration_ms,
+      isUndone: r.is_undone === 1,
+      createdAt: r.created_at,
+    }));
+  }
+
+  getTurnEmbeddingsMeta(sessionId: string): Map<string, TurnEmbeddingMeta> {
+    const resolvedId = this.resolveSessionId(sessionId);
+    if (!resolvedId) return new Map();
+
+    const rows = this.stmtGetTurnEmbeddingsMeta.all(resolvedId) as Array<{
+      turn_index: number;
+      is_undone: number;
+      text_hash: string;
+      model: string;
+      dim: number;
+      vector: Uint8Array | null | undefined;
+    }>;
+
+    const map = new Map<string, TurnEmbeddingMeta>();
+    for (const row of rows) {
+      const vec = row.vector instanceof Uint8Array ? decodeVectorBlob(row.vector, row.dim) : null;
+      if (!vec) {
+        console.error("[Chronicle DB] Skipping malformed turn embedding vector:", {
+          operation: "getTurnEmbeddingsMeta.decode",
+          sessionId: resolvedId,
+          turnIndex: row.turn_index,
+          isUndone: row.is_undone === 1,
+          expectedBytes: Number.isSafeInteger(row.dim) && row.dim > 0 ? row.dim * 4 : 0,
+          actualBytes: row.vector instanceof Uint8Array ? row.vector.byteLength : 0,
+          timestamp: new Date().toISOString(),
+        });
+        continue;
+      }
+      const isUndone = row.is_undone === 1;
+      map.set(turnEmbeddingKey(row.turn_index, isUndone), {
+        turnIndex: row.turn_index,
+        isUndone,
+        textHash: row.text_hash,
+        model: row.model,
+        vector: vec,
+      });
+    }
+    return map;
+  }
+
+  getSteps(sessionId: string, options: GetStepsOptions = {}): StepData[] {
+    const resolvedSessionId = this.resolveSessionId(sessionId);
+    if (!resolvedSessionId) return [];
+
+    let maxRows: number | undefined;
+    if (options.limit !== undefined) {
+      maxRows = normalizePositiveLimit(options.limit);
+      if (maxRows <= 0) return [];
+    }
+
+    const selectClause =
+      options.includePayloads === false
+        ? "SELECT st.*, sp.error_message"
+        : "SELECT st.*, sp.error_message, sp.content_z, sp.thinking_z, sp.tool_args_z, sp.tool_result_z";
+    let sql = `${selectClause} FROM transcript_steps st LEFT JOIN step_payloads sp ON sp.step_id = st.id WHERE st.session_id = ?`;
+    const params: any[] = [resolvedSessionId];
+
+    if (!options.includeUndone) {
+      sql += ` AND st.is_undone = 0`;
+    }
+
+    if (options.turnIndex !== undefined) {
+      let resolvedTurn = options.turnIndex;
+      if (options.turnIndex < 0) {
+        const maxSql = options.includeUndone
+          ? "SELECT MAX(turn_index) as max_idx FROM transcript_turns WHERE session_id = ?"
+          : "SELECT MAX(turn_index) as max_idx FROM transcript_turns WHERE session_id = ? AND is_undone = 0";
+        const maxRow = this.db.prepare(maxSql).get(resolvedSessionId) as { max_idx: number | null } | undefined;
+        const maxTurn = maxRow?.max_idx ?? 0;
+        resolvedTurn = maxTurn + 1 + options.turnIndex;
+      }
+      sql += ` AND st.turn_index = ?`;
+      params.push(resolvedTurn);
+    }
+
+    if (options.stepIndex !== undefined) {
+      sql += ` AND st.step_index = ?`;
+      params.push(options.stepIndex);
+    }
+
+    sql = buildStepFilterClauses(options, sql, params);
+
+    sql += ` ORDER BY st.turn_index ASC, st.step_order ASC`;
+
+    if (maxRows !== undefined) {
+      sql += ` LIMIT ?`;
+      params.push(maxRows);
+    }
+
+    const rows = this.db.prepare(sql).all(...params) as any[];
+    return rows.map((r) => mapRowToStepData(r));
+  }
+
+  getStepsForTurns(sessionId: string, turnIndices: number[], options: GetStepsOptions = {}): Map<number, StepData[]> {
+    const result = new Map<number, StepData[]>();
+    if (!turnIndices || turnIndices.length === 0) {
+      return result;
+    }
+    const uniqueTurnIndices = Array.from(new Set(turnIndices));
+    for (const tIdx of uniqueTurnIndices) {
+      result.set(tIdx, []);
+    }
+
+    const resolvedSessionId = this.resolveSessionId(sessionId);
+    if (!resolvedSessionId) {
+      return result;
+    }
+
+    const selectClause =
+      options.includePayloads === false
+        ? "SELECT st.*, sp.error_message"
+        : "SELECT st.*, sp.error_message, sp.content_z, sp.thinking_z, sp.tool_args_z, sp.tool_result_z";
+
+    const BATCH_SIZE = 500;
+    for (let i = 0; i < uniqueTurnIndices.length; i += BATCH_SIZE) {
+      const chunk = uniqueTurnIndices.slice(i, i + BATCH_SIZE);
+      const placeholders = chunk.map(() => "?").join(",");
+      let sql = `${selectClause} FROM transcript_steps st LEFT JOIN step_payloads sp ON sp.step_id = st.id WHERE st.session_id = ? AND st.turn_index IN (${placeholders})`;
+      const params: any[] = [resolvedSessionId, ...chunk];
+
+      if (!options.includeUndone) {
+        sql += ` AND st.is_undone = 0`;
+      }
+
+      sql = buildStepFilterClauses(options, sql, params);
+
+      sql += ` ORDER BY st.turn_index ASC, st.step_order ASC`;
+
+      const rows = this.db.prepare(sql).all(...params) as any[];
+      for (const r of rows) {
+        const step = mapRowToStepData(r);
+        result.get(r.turn_index)?.push(step);
+      }
+    }
+    return result;
+  }
+
+  getSubtreeSessionIds(sessionId: string): string[] {
+    const resolvedSessionId = this.resolveSessionId(sessionId);
+    if (!resolvedSessionId) return [];
+    const sql = `
+      WITH RECURSIVE subtree_cte(id, depth, path) AS (
+        SELECT id, 0, ',' || id || ',' FROM sessions WHERE id = ?
+        UNION ALL
+        SELECT s.id, st.depth + 1, st.path || s.id || ','
+        FROM sessions s
+        JOIN subtree_cte st ON s.parent_id = st.id
+        WHERE st.depth < 10 AND INSTR(st.path, ',' || s.id || ',') = 0
+      )
+      SELECT DISTINCT id FROM subtree_cte;
+    `;
+    const rows = this.db.prepare(sql).all(resolvedSessionId) as { id: string }[];
+    return rows.map((r) => r.id);
+  }
+
+  getSessionRelationship(
+    sessionId: string,
+    options: GetSessionRelationshipOptions = {},
+  ): SessionRelationshipResult | null {
+    const current = this.getSession(sessionId);
+    if (!current) return null;
+
+    const maxDepth = options.maxDepth ?? 3;
+    const includeAncestors = options.includeAncestors ?? true;
+    const includeMandate = options.includeMandate ?? false;
+    const inboxProvider = options.inboxProvider;
+
+    const effectiveMaxDepth = Math.min(Math.max(1, maxDepth || 3), 10);
+
+    const buildSqliteNode = (row: any, depth: number): SessionRelationshipNode => {
+      const node: SessionRelationshipNode = {
+        id: row.id,
+        adapter: row.adapter,
+        title: row.title,
+        role: row.role ?? undefined,
+        projectPath: row.project_path,
+        createdAt: row.created_at,
+        lastActiveAt: row.last_active_at,
+        parentId: row.parent_id,
+        rootId: row.root_id,
+        depth,
+        totalTurns: row.total_turns,
+        artifacts: row.artifacts ? (typeof row.artifacts === "string" ? JSON.parse(row.artifacts) : row.artifacts) : [],
+        lifecycle: {
+          status: row.lifecycle_status || "completed",
+          hasTurnCompletion: row.has_turn_completion !== 0,
+          lastStepIndex: row.last_step_index ?? undefined,
+          lastToolExecuted: row.last_tool_executed ?? undefined,
+        },
+      };
+      if (includeMandate && row.first_prompt) {
+        node.mandate = row.first_prompt;
+      }
+      if (inboxProvider) {
+        const inbox = inboxProvider(row.id, row.adapter);
+        if (inbox !== undefined) {
+          node.inbox = inbox;
+        }
+      }
+      return node;
+    };
+
+    const ancestors: SessionRelationshipNode[] = [];
+    let rootSessionId = current.rootId || current.parentId || current.id;
+
+    if (includeAncestors && current.parentId) {
+      const ancRows = this.db.prepare(SESSION_ANCESTORS_CTE_SQL).all(current.parentId, current.id) as any[];
+      for (const row of ancRows) {
+        ancestors.push(buildSqliteNode(row, row.tree_depth ?? row.depth));
+      }
+      if (ancestors.length > 0) {
+        rootSessionId = ancestors[0].id;
+      }
+    }
+
+    let parentNode: SessionRelationshipNode | null = null;
+    if (current.parentId) {
+      parentNode = ancestors.find((a) => a.id === current.parentId) || null;
+      if (!parentNode) {
+        const pRow = this.db.prepare("SELECT * FROM sessions WHERE id = ?").get(current.parentId) as any;
+        if (pRow) {
+          parentNode = buildSqliteNode(pRow, 1);
+        }
+      }
+    }
+
+    // Children recursive query up to effectiveMaxDepth
+    const rawChildRows = this.db.prepare(SESSION_CHILDREN_CTE_SQL).all(current.id, effectiveMaxDepth) as any[];
+    const seenChildIds = new Set<string>();
+    const childRows: any[] = [];
+    for (const r of rawChildRows) {
+      if (!seenChildIds.has(r.id)) {
+        seenChildIds.add(r.id);
+        childRows.push(r);
+      }
+    }
+
+    const childrenByParent = new Map<string, any[]>();
+    for (const r of childRows) {
+      const pId = r.parent_id || "";
+      if (!childrenByParent.has(pId)) {
+        childrenByParent.set(pId, []);
+      }
+      childrenByParent.get(pId)!.push(r);
+    }
+
+    const buildChildrenTree = (
+      parentId: string,
+      currentDepth: number,
+      visited: Set<string>,
+    ): SessionRelationshipNode[] => {
+      if (currentDepth > effectiveMaxDepth) return [];
+      const directChildren = childrenByParent.get(parentId) || [];
+      const nodes: SessionRelationshipNode[] = [];
+
+      for (const r of directChildren) {
+        if (visited.has(r.id)) continue;
+        const branchVisited = new Set(visited);
+        branchVisited.add(r.id);
+
+        const childNode = buildSqliteNode(r, r.tree_depth ?? currentDepth);
+        const subChildren = buildChildrenTree(r.id, currentDepth + 1, branchVisited);
+        if (subChildren.length > 0) {
+          childNode.children = subChildren;
+        }
+        nodes.push(childNode);
+      }
+      return nodes;
+    };
+
+    const visitedRoot = new Set<string>([current.id]);
+    const childrenNodes = buildChildrenTree(current.id, 1, visitedRoot);
+
+    // Siblings
+    let siblings: SessionRelationshipNode[] = [];
+    if (current.parentId) {
+      const sibRows = this.db
+        .prepare("SELECT * FROM sessions WHERE parent_id = ? AND id != ?")
+        .all(current.parentId, current.id) as any[];
+      siblings = sibRows.map((r) => buildSqliteNode(r, 0));
+    }
+
+    const currentNode: SessionRelationshipNode = {
+      id: current.id,
+      adapter: current.adapter,
+      title: current.title,
+      role: current.role,
+      projectPath: current.projectPath,
+      createdAt: current.createdAt,
+      lastActiveAt: current.lastActiveAt,
+      parentId: current.parentId,
+      rootId: current.rootId,
+      depth: 0,
+      totalTurns: current.totalTurns,
+      ...(includeMandate && current.firstPrompt ? { mandate: current.firstPrompt } : {}),
+      artifacts: current.artifacts,
+      lifecycle: current.lifecycle || { status: "completed", hasTurnCompletion: true },
+      inbox: inboxProvider ? inboxProvider(current.id, current.adapter) : undefined,
+    };
+
+    return {
+      sessionId: current.id,
+      rootSessionId,
+      parent: parentNode,
+      ancestors,
+      current: currentNode,
+      children: childrenNodes,
+      siblings,
+    };
+  }
+
+  getArtifactDescriptors(sessionId: string, includeSubtree = false, artifactName?: string): ArtifactDescriptor[] {
+    const resolvedSessionId = this.resolveSessionId(sessionId);
+    if (!resolvedSessionId) return [];
+
+    const targetSessionIds = includeSubtree ? this.getSubtreeSessionIds(resolvedSessionId) : [resolvedSessionId];
+
+    if (targetSessionIds.length === 0) return [];
+
+    const placeholders = targetSessionIds.map(() => "?").join(",");
+    const rows = this.db
+      .prepare(`SELECT id, artifacts FROM sessions WHERE id IN (${placeholders}) AND artifacts IS NOT NULL`)
+      .all(...targetSessionIds) as { id: string; artifacts: string }[];
+
+    const descriptors: ArtifactDescriptor[] = [];
+    const filterName = artifactName ? artifactName.toLowerCase() : undefined;
+
+    for (const r of rows) {
+      try {
+        const arr = JSON.parse(r.artifacts);
+        if (Array.isArray(arr)) {
+          for (const a of arr) {
+            if (typeof a === "string") {
+              if (!filterName || a.toLowerCase().includes(filterName)) {
+                descriptors.push({ sessionId: r.id, filename: a });
+              }
+            }
+          }
+        }
+      } catch {}
+    }
+
+    return descriptors;
+  }
+
+  getToolUsageStats(options: ToolUsageStatsOptions = {}): ToolUsageReport {
+    let sessionSubquery = `SELECT id FROM sessions`;
+    const subWhere: string[] = [];
+    const subParams: any[] = [];
+
+    let resolvedProjectPath = options.projectPath;
+    if (resolvedProjectPath === undefined && options.scope === "workspace") {
+      resolvedProjectPath = this.getActiveProjectPath();
+    }
+
+    if (resolvedProjectPath !== undefined) {
+      const { clause, param } = buildNormalizedPathLikeClause("project_path", resolvedProjectPath);
+      subWhere.push(clause);
+      subParams.push(param);
+    }
+
+    if (options.timeRange !== undefined) {
+      const range = parseTimeRange(options.timeRange);
+      if (range) {
+        if (range.start !== null) {
+          subWhere.push("last_active_at >= ?");
+          subParams.push(range.start);
+        }
+        if (range.end !== null) {
+          subWhere.push("last_active_at <= ?");
+          subParams.push(range.end);
+        }
+      }
+    }
+
+    if (subWhere.length > 0) {
+      sessionSubquery += " WHERE " + subWhere.join(" AND ");
+    }
+
+    sessionSubquery += " ORDER BY last_active_at DESC";
+
+    const sessionLimit =
+      typeof options.limit === "number" && Number.isFinite(options.limit)
+        ? Math.min(Math.max(1, Math.floor(options.limit)), Number.MAX_SAFE_INTEGER)
+        : 30;
+
+    sessionSubquery += " LIMIT ?";
+    subParams.push(sessionLimit);
+
+    const statsSql = buildToolUsageStatsSql(sessionSubquery);
+
+    const rows = this.db.prepare(statsSql).all(...subParams) as any[];
+
+    const thrashSql = buildThrashStatsSql(sessionSubquery);
+
+    const thrashRows = this.db.prepare(thrashSql).all(...subParams) as any[];
+
+    let totalCalls = 0;
+    let totalErrors = 0;
+
+    const tools: PerToolStat[] = rows.map((r) => {
+      totalCalls += Number(r.total_calls || 0);
+      totalErrors += Number(r.error_count || 0);
+      return {
+        serverName: r.server_name,
+        toolName: r.tool_name,
+        totalCalls: Number(r.total_calls || 0),
+        errorCount: Number(r.error_count || 0),
+        successCount: Number(r.success_count || 0),
+        failureRate: Number(r.failure_rate || 0),
+        avgDurationMs: Number(r.avg_duration_ms || 0),
+      };
+    });
+
+    const thrashingTools: ThrashingTool[] = thrashRows.map((r) => ({
+      sessionId: r.session_id,
+      turnIndex: r.turn_index,
+      serverName: r.server_name,
+      toolName: r.tool_name,
+      consecutiveFailures: Number(r.consecutive_failures || 0),
+      sampleError: r.sample_error ?? undefined,
+    }));
+
+    return buildToolUsageReport(tools, thrashingTools, totalCalls, totalErrors);
+  }
+
+  searchTurnsVector(
+    queryVector: VectorInput,
+    limit: number,
+    options: {
+      projectPath?: string;
+      scope?: "workspace" | "all";
+      filter?: SearchHistoryFilter;
+    } = {},
+  ): VectorSearchResult[] {
+    const floatVec = normalizeQueryVector(queryVector);
+    const k = Number.isFinite(limit) ? Math.floor(limit) : 0;
+    if (k <= 0) {
+      return [];
+    }
+
+    let resolvedProjectPath = options.projectPath;
+    if (resolvedProjectPath === undefined && options.scope === "workspace") {
+      resolvedProjectPath = this.getActiveProjectPath();
+    }
+
+    const filter = options.filter;
+    const hasSqlFilter =
+      resolvedProjectPath !== undefined ||
+      filter?.role !== undefined ||
+      filter?.hasErrors !== undefined ||
+      filter?.onlySubagents === true ||
+      filter?.timeRange !== undefined;
+
+    let allowedTurnIds: Set<number> | null = null;
+    if (hasSqlFilter) {
+      let filterSql = `
+        SELECT t.id
+        FROM transcript_turns t
+        JOIN sessions s ON t.session_id = s.id
+        WHERE t.is_undone = 0
+      `;
+      const filterParams: any[] = [];
+      filterSql = applySqliteTurnFilters(resolvedProjectPath, filter, filterSql, filterParams);
+      const candidateRows = this.db.prepare(filterSql).all(...filterParams) as Array<{ id: number }>;
+      allowedTurnIds = new Set<number>();
+      for (let i = 0; i < candidateRows.length; i++) {
+        allowedTurnIds.add(Number(candidateRows[i].id));
+      }
+      if (allowedTurnIds.size === 0) {
+        return [];
+      }
+    }
+
+    const hits = this.vectorIndex.search(this.db, this.vectorEpoch, floatVec, k, allowedTurnIds);
+    if (hits.length === 0) {
+      return [];
+    }
+
+    const rowById = new Map<
+      number,
+      {
+        id: number;
+        session_id: string;
+        turn_index: number;
+        user_prompt: string;
+        assistant_snippet: string | null;
+        created_at: number;
+        title: string;
+        role: string | null;
+        project_path: string | null;
+      }
+    >();
+
+    const BATCH_SIZE = 500;
+    for (let i = 0; i < hits.length; i += BATCH_SIZE) {
+      const chunk = hits.slice(i, i + BATCH_SIZE);
+      const placeholders = chunk.map(() => "?").join(",");
+      const ids = chunk.map((h) => h.turnId);
+      const hydrateSql = `
+        SELECT t.id, t.session_id, t.turn_index,
+               SUBSTR(t.user_prompt, 1, 500) AS user_prompt,
+               SUBSTR(t.assistant_response, 1, 200) AS assistant_snippet,
+               t.created_at, s.title, s.role, s.project_path
+        FROM transcript_turns t
+        JOIN sessions s ON t.session_id = s.id
+        WHERE t.id IN (${placeholders})
+      `;
+      const rows = this.db.prepare(hydrateSql).all(...ids) as Array<{
+        id: number;
+        session_id: string;
+        turn_index: number;
+        user_prompt: string;
+        assistant_snippet: string | null;
+        created_at: number;
+        title: string;
+        role: string | null;
+        project_path: string | null;
+      }>;
+      for (const row of rows) {
+        rowById.set(Number(row.id), row);
+      }
+    }
+
+    const results: VectorSearchResult[] = [];
+    for (const hit of hits) {
+      const row = rowById.get(hit.turnId);
+      if (!row) continue;
+      results.push({
+        sessionId: row.session_id,
+        turnIndex: row.turn_index,
+        title: row.title,
+        role: row.role ?? undefined,
+        projectPath: row.project_path,
+        similarity: hit.similarity,
+        userPrompt: row.user_prompt,
+        assistantSnippet: row.assistant_snippet ?? "",
+        createdAt: row.created_at,
+      });
+    }
+
+    return results;
+  }
+
+  searchTurnsFTS(
+    queryText: string,
+    limit: number,
+    options: {
+      projectPath?: string;
+      scope?: "workspace" | "all";
+      filter?: SearchHistoryFilter;
+    } = {},
+  ): FTSSearchResult[] {
+    const k = normalizePositiveLimit(limit);
+    if (k <= 0) {
+      return [];
+    }
+
+    const onlyUserPrompts = options.filter?.onlyUserPrompts === true;
+    const ftsExpression = sanitizeFts5Query(queryText, onlyUserPrompts);
+    if (!ftsExpression) {
+      return [];
+    }
+
+    let resolvedProjectPath = options.projectPath;
+    if (resolvedProjectPath === undefined && options.scope === "workspace") {
+      resolvedProjectPath = this.getActiveProjectPath();
+    }
+
+    let sql = `
+      SELECT f.rowid, SUBSTR(t.user_prompt, 1, 500) AS user_prompt,
+             SUBSTR(t.assistant_response, 1, 200) AS assistant_snippet,
+             bm25(transcript_turns_fts, 2.0, 1.0) as rank,
+             t.session_id, t.turn_index, t.created_at,
+             s.title, s.role, s.project_path
+      FROM transcript_turns_fts f
+      JOIN transcript_turns t ON f.rowid = t.id
+      JOIN sessions s ON t.session_id = s.id
+      WHERE transcript_turns_fts MATCH ? AND t.is_undone = 0
+    `;
+    const params: any[] = [ftsExpression];
+    sql = applySqliteTurnFilters(resolvedProjectPath, options.filter, sql, params);
+
+    sql += " ORDER BY rank LIMIT ?";
+    params.push(k);
+
+    try {
+      const rows = this.db.prepare(sql).all(...params) as any[];
+      return rows.map((r) => ({
+        sessionId: r.session_id,
+        turnIndex: r.turn_index,
+        title: r.title,
+        role: r.role ?? undefined,
+        projectPath: r.project_path,
+        rank: r.rank,
+        userPrompt: r.user_prompt,
+        assistantSnippet: r.assistant_snippet ?? "",
+        createdAt: r.created_at,
+      }));
+    } catch (e: any) {
+      console.error("[Chronicle DB] FTS query execution fallback:", e?.message || String(e));
+      return [];
+    }
+  }
+
+  getActiveProjectPath(): string | undefined {
+    const row = this.db
+      .prepare("SELECT project_path FROM sessions WHERE project_path IS NOT NULL ORDER BY last_active_at DESC LIMIT 1")
+      .get() as { project_path: string } | undefined;
+    return row?.project_path;
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      closeDatabase(this.db);
+    } finally {
+      this.vectorIndex.clear();
+    }
+  }
+}

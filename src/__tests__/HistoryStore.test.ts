@@ -3,10 +3,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterAll, describe, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import type { PerToolStat, SessionData, StepData, TurnData } from "../adapters/types.js";
-import { type HistoryStore, InMemoryHistoryStore, initDatabaseSchema, SqliteHistoryStore } from "../db.js";
+import { type HistoryStore, initDatabaseSchema, SqliteHistoryStore, setStore } from "../db.js";
 import { EMBEDDING_DIMENSION } from "../embeddings.js";
+import { handleListSessions } from "../index.js";
+import { buildNormalizedPathLikeClause, type NormalizedPathColumn, parseTimeRange } from "../storage/filters.js";
+import {
+  buildThrashStatsSql,
+  SESSION_ANCESTORS_CTE_SQL,
+  SESSION_CHILDREN_CTE_SQL,
+} from "../storage/SqliteHistoryStore.js";
 
 function createDenseVector(fillValue: number): Float32Array {
   const vec = new Float32Array(EMBEDDING_DIMENSION);
@@ -451,7 +458,11 @@ function runTestSuite(name: string, storeFactory: () => HistoryStore) {
       });
 
       // Verify includeMandate: true restores mandate
-      const relChild2WithMandate = store.getSessionRelationship("child-2", 3, true, true);
+      const relChild2WithMandate = store.getSessionRelationship("child-2", {
+        maxDepth: 3,
+        includeAncestors: true,
+        includeMandate: true,
+      });
       assert.strictEqual(relChild2WithMandate?.current.mandate, "Implement SQLite 2-layer DDL");
       assert.strictEqual(relChild2WithMandate?.children[0].mandate, "Setup FTS5 triggers and ranking");
       assert.strictEqual(relChild2WithMandate?.parent?.mandate, "Coordinate tickets 1 to 6");
@@ -466,7 +477,11 @@ function runTestSuite(name: string, storeFactory: () => HistoryStore) {
       assert.strictEqual(relGrand?.ancestors[1].id, "child-2");
 
       // Verify includeAncestors: false does NOT leak turns/steps and preserves rootSessionId
-      const relWithoutAncestors = store.getSessionRelationship("grandchild-1", 3, false, false);
+      const relWithoutAncestors = store.getSessionRelationship("grandchild-1", {
+        maxDepth: 3,
+        includeAncestors: false,
+        includeMandate: false,
+      });
       assert.ok(relWithoutAncestors);
       assert.strictEqual(relWithoutAncestors?.ancestors.length, 0);
       assert.strictEqual(relWithoutAncestors?.rootSessionId, "root-sess");
@@ -569,11 +584,13 @@ function runTestSuite(name: string, storeFactory: () => HistoryStore) {
       store.saveSession(grandchild);
 
       // 1. Direct artifacts only
-      const rootDirect = store.getArtifacts("sess-root-art", false);
+      const rootDirect = store.getArtifactDescriptors("sess-root-art", false).map((d) => d.filename);
       assert.deepStrictEqual(rootDirect, ["brain/root/prd.md"]);
 
       // 2. Subtree artifacts (recursive, deduplicated)
-      const rootSubtree = store.getArtifacts("sess-root-art", true);
+      const rootSubtree = Array.from(
+        new Set(store.getArtifactDescriptors("sess-root-art", true).map((d) => d.filename)),
+      );
       assert.strictEqual(rootSubtree.length, 4);
       assert.ok(rootSubtree.includes("brain/root/prd.md"));
       assert.ok(rootSubtree.includes("brain/child/plan.md"));
@@ -676,54 +693,6 @@ function runTestSuite(name: string, storeFactory: () => HistoryStore) {
       assert.strictEqual(report.thrashingTools.length, 1);
       assert.strictEqual(report.thrashingTools[0].toolName, "patch_file");
       assert.strictEqual(report.thrashingTools[0].consecutiveFailures, 3);
-
-      store.close();
-    });
-
-    it("should support transitional compatibility shims without throwing", () => {
-      const store = storeFactory();
-
-      const session: SessionData = {
-        id: "sess-compat",
-        adapter: "antigravity",
-        title: "Compat Session",
-        projectPath: "d:/projects/compat",
-        createdAt: 1700000000000,
-        firstPrompt: "init",
-        secondPrompt: "",
-        chunks: [
-          { stepIndex: 0, text: "Chunk 0 text" },
-          { stepIndex: 1, text: "Chunk 1 text" },
-        ],
-        steps: [
-          {
-            stepIndex: 0,
-            type: "USER_INPUT",
-            source: "USER_EXPLICIT",
-            status: "DONE",
-            content: "init",
-          },
-        ],
-      };
-
-      // Call legacy save
-      store.save(session, {
-        summary: [0.5, 0.5],
-        chunks: new Map([
-          [0, [1.0, 0.0]],
-          [1, [0.0, 1.0]],
-        ]),
-      });
-
-      // Call legacy query
-      const queryRes = store.query({ sessionId: "sess-compat", includeSteps: true });
-      assert.strictEqual(queryRes.sessions.length, 1);
-      assert.strictEqual(queryRes.sessions[0].id, "sess-compat");
-      assert.strictEqual(queryRes.steps.length, 1);
-
-      // Call legacy search
-      const searchRes = store.search([1.0, 0.0], 5);
-      assert.ok(searchRes.length > 0);
 
       store.close();
     });
@@ -953,10 +922,7 @@ function runTestSuite(name: string, storeFactory: () => HistoryStore) {
   });
 }
 
-// 1. Run test suite against InMemoryHistoryStore
-runTestSuite("InMemoryHistoryStore", () => new InMemoryHistoryStore());
-
-// 2. Run test suite against SqliteHistoryStore
+// Run test suite against SqliteHistoryStore
 const tempDbDir = path.join(os.tmpdir(), "chronicle-mcp-tests-" + Date.now());
 if (!fs.existsSync(tempDbDir)) {
   fs.mkdirSync(tempDbDir, { recursive: true });
@@ -1007,6 +973,1050 @@ describe("SqliteHistoryStore Auto-Migration & Schema Introspection", () => {
     assert.ok(columnSet.has("root_id"), "Should have migrated root_id");
 
     db.close();
+  });
+});
+
+describe("SqliteHistoryStore Regression Tests & EXPLAIN QUERY PLAN", () => {
+  const openStores: SqliteHistoryStore[] = [];
+
+  function createMemoryStore(): SqliteHistoryStore {
+    const store = new SqliteHistoryStore(":memory:");
+    openStores.push(store);
+    return store;
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    setStore(null as unknown as SqliteHistoryStore);
+    while (openStores.length > 0) {
+      const store = openStores.pop();
+      try {
+        store?.close();
+      } catch {}
+    }
+  });
+
+  it("resolves negative turnIndex/startTurn/endTurn over active turns only when includeUndone is false", () => {
+    const store = createMemoryStore();
+    store.saveSession(
+      {
+        id: "neg-turn-sess",
+        adapter: "antigravity",
+        title: "Negative Turn Indexing",
+        createdAt: 1000,
+        lastActiveAt: 4000,
+        firstPrompt: "t1",
+      },
+      [
+        { turnIndex: 1, userPrompt: "turn 1", assistantResponse: "resp 1", isUndone: false, createdAt: 1000 },
+        { turnIndex: 2, userPrompt: "turn 2", assistantResponse: "resp 2", isUndone: false, createdAt: 2000 },
+        { turnIndex: 3, userPrompt: "turn 3 undone", assistantResponse: "resp 3", isUndone: true, createdAt: 3000 },
+      ],
+      [
+        { stepIndex: 1, turnIndex: 1, stepOrder: 1, category: "agent", status: "DONE", content: "s1", createdAt: 1000 },
+        { stepIndex: 2, turnIndex: 2, stepOrder: 1, category: "agent", status: "DONE", content: "s2", createdAt: 2000 },
+        {
+          stepIndex: 3,
+          turnIndex: 3,
+          stepOrder: 1,
+          category: "agent",
+          status: "DONE",
+          content: "s3 undone",
+          isUndone: true,
+          createdAt: 3000,
+        },
+      ],
+    );
+
+    const lastActiveTurn = store.getTurns("neg-turn-sess", { turnIndex: -1 });
+    expect(lastActiveTurn.map((t) => t.turnIndex)).toEqual([2]);
+
+    const startNeg = store.getTurns("neg-turn-sess", { startTurn: -1 });
+    expect(startNeg.map((t) => t.turnIndex)).toEqual([2]);
+
+    const endNeg = store.getTurns("neg-turn-sess", { endTurn: -2 });
+    expect(endNeg.map((t) => t.turnIndex)).toEqual([1]);
+
+    const lastActiveSteps = store.getSteps("neg-turn-sess", { turnIndex: -1 });
+    expect(lastActiveSteps.map((s) => s.turnIndex)).toEqual([2]);
+    expect(lastActiveSteps[0]?.content).toBe("s2");
+
+    const lastIncludingUndone = store.getTurns("neg-turn-sess", { turnIndex: -1, includeUndone: true });
+    expect(lastIncludingUndone.map((t) => t.turnIndex)).toEqual([3]);
+
+    const stepsIncludingUndone = store.getSteps("neg-turn-sess", { turnIndex: -1, includeUndone: true });
+    expect(stepsIncludingUndone.map((s) => s.turnIndex)).toEqual([3]);
+  });
+
+  it("preserves order, startTurn, endTurn, and limit when lastTurns is set", () => {
+    const store = createMemoryStore();
+    store.saveSession(
+      {
+        id: "last-turns-sess",
+        adapter: "antigravity",
+        title: "Last Turns Ordering",
+        createdAt: 1000,
+        lastActiveAt: 5000,
+        firstPrompt: "p1",
+      },
+      [1, 2, 3, 4, 5].map((idx) => ({
+        turnIndex: idx,
+        userPrompt: `prompt ${idx}`,
+        assistantResponse: `reply ${idx}`,
+        isUndone: false,
+        createdAt: idx * 1000,
+      })),
+    );
+
+    const revLast2 = store.getTurns("last-turns-sess", { lastTurns: 2, order: "reverse_chronological" });
+    expect(revLast2.map((t) => t.turnIndex)).toEqual([5, 4]);
+
+    const chronLast2 = store.getTurns("last-turns-sess", { lastTurns: 2, order: "chronological" });
+    expect(chronLast2.map((t) => t.turnIndex)).toEqual([4, 5]);
+
+    const boundedRevLimited = store.getTurns("last-turns-sess", {
+      startTurn: 1,
+      endTurn: 4,
+      lastTurns: 2,
+      order: "reverse_chronological",
+      limit: 1,
+    });
+    expect(boundedRevLimited.map((t) => t.turnIndex)).toEqual([4]);
+
+    const boundedChron = store.getTurns("last-turns-sess", {
+      startTurn: 2,
+      endTurn: 4,
+      lastTurns: 2,
+    });
+    expect(boundedChron.map((t) => t.turnIndex)).toEqual([3, 4]);
+  });
+
+  it("resolves mixed-case, whitespace, prefix, wildcard, and \\uffff boundaries via resolveSessionId across all callers", () => {
+    const store = createMemoryStore();
+    store.saveSession(
+      {
+        id: "Session-ABC123-Mixed",
+        adapter: "antigravity",
+        title: "Mixed Case Session",
+        createdAt: 1000,
+        lastActiveAt: 2000,
+        firstPrompt: "mixed",
+        artifacts: ["plan.md"],
+      },
+      [{ turnIndex: 1, userPrompt: "hello mixed", assistantResponse: "world", isUndone: false, createdAt: 1000 }],
+      [
+        {
+          stepIndex: 1,
+          turnIndex: 1,
+          stepOrder: 1,
+          category: "agent",
+          status: "DONE",
+          content: "step-1",
+          createdAt: 1000,
+        },
+        {
+          stepIndex: 2,
+          turnIndex: 1,
+          stepOrder: 2,
+          category: "agent",
+          status: "DONE",
+          content: "step-2-undone",
+          isUndone: true,
+          createdAt: 1500,
+        },
+      ],
+    );
+    store.saveSession({
+      id: "SessionX12345",
+      adapter: "antigravity",
+      title: "Wildcard Decoy Session",
+      createdAt: 1000,
+      lastActiveAt: 3000,
+      firstPrompt: "decoy",
+    });
+    store.saveSession({
+      id: "Session-Child-01",
+      adapter: "antigravity",
+      title: "Child of Mixed",
+      parentId: "Session-ABC123-Mixed",
+      createdAt: 2500,
+      lastActiveAt: 2600,
+      firstPrompt: "child",
+      artifacts: ["child-report.md"],
+    });
+
+    expect(store.getSession("session-abc123")?.id).toBe("Session-ABC123-Mixed");
+    expect(store.getSession("  session-abc123  ")?.id).toBe("Session-ABC123-Mixed");
+    expect(store.getTurns("SESSION-ABC123").map((t) => t.turnIndex)).toEqual([1]);
+    expect(store.getSteps("session-abc123").map((s) => s.stepIndex)).toEqual([1]);
+
+    // Prefix lookup + duplicate turnIndices deduplication in getStepsForTurns
+    const stepsMap = store.getStepsForTurns("session-abc123", [1, 1], { includeUndone: true });
+    expect(stepsMap.get(1)?.map((s) => s.stepIndex)).toEqual([1, 2]);
+
+    // Prefix lookup in getArtifactDescriptors (single & subtree) and getSubtreeSessionIds
+    expect(store.getArtifactDescriptors("session-abc123")).toEqual([
+      { sessionId: "Session-ABC123-Mixed", filename: "plan.md" },
+    ]);
+    const subtreeArtifacts = store.getArtifactDescriptors("session-abc123", true);
+    expect(subtreeArtifacts).toEqual(
+      expect.arrayContaining([
+        { sessionId: "Session-ABC123-Mixed", filename: "plan.md" },
+        { sessionId: "Session-Child-01", filename: "child-report.md" },
+      ]),
+    );
+    expect(new Set(store.getSubtreeSessionIds("session-abc123"))).toEqual(
+      new Set(["Session-ABC123-Mixed", "Session-Child-01"]),
+    );
+
+    // Negative-control LIKE wildcard escaping
+    expect(store.getSession("session_123")).toBeNull();
+    expect(store.getSession("%%%%%%")).toBeNull();
+
+    // Whitespace and \uffff boundary inputs
+    expect(store.getSession("   ")).toBeNull();
+    expect(store.getSession("prefix\uffff")).toBeNull();
+    expect(store.getStepsForTurns("   ", [1])).toEqual(new Map([[1, []]]));
+  });
+
+  it("ignores NULL tool_duration_ms when computing avgDurationMs in getToolUsageStats", () => {
+    const store = createMemoryStore();
+    store.saveSession(
+      {
+        id: "dur-sess",
+        adapter: "antigravity",
+        title: "Duration Stats",
+        createdAt: 1000,
+        lastActiveAt: 5000,
+        firstPrompt: "dur",
+      },
+      [{ turnIndex: 1, userPrompt: "run", assistantResponse: "done", isUndone: false, createdAt: 1000 }],
+      [
+        {
+          stepIndex: 1,
+          turnIndex: 1,
+          stepOrder: 1,
+          category: "execution",
+          status: "DONE",
+          serverName: "native",
+          toolName: "tool_alpha",
+          toolDurationMs: 100,
+          createdAt: 1000,
+        },
+        {
+          stepIndex: 2,
+          turnIndex: 1,
+          stepOrder: 2,
+          category: "execution",
+          status: "DONE",
+          serverName: "native",
+          toolName: "tool_alpha",
+          toolDurationMs: 200,
+          createdAt: 2000,
+        },
+        {
+          stepIndex: 3,
+          turnIndex: 1,
+          stepOrder: 3,
+          category: "execution",
+          status: "DONE",
+          serverName: "native",
+          toolName: "tool_alpha",
+          createdAt: 3000,
+        },
+        {
+          stepIndex: 4,
+          turnIndex: 1,
+          stepOrder: 4,
+          category: "execution",
+          status: "DONE",
+          serverName: "native",
+          toolName: "tool_null_only",
+          createdAt: 4000,
+        },
+      ],
+    );
+
+    const report = store.getToolUsageStats();
+    const alpha = report.tools.find((t) => t.toolName === "tool_alpha");
+    const nullOnly = report.tools.find((t) => t.toolName === "tool_null_only");
+    expect(alpha?.avgDurationMs).toBe(150);
+    expect(nullOnly?.avgDurationMs).toBe(0);
+  });
+
+  it("clears prior turns/steps on empty array update and tracks active error_count/total_turns/total_steps invariants", () => {
+    const store = createMemoryStore();
+    const baseSession: SessionData = {
+      id: "err-counter-sess",
+      adapter: "antigravity",
+      title: "Error Counter Session",
+      createdAt: 1000,
+      lastActiveAt: 3000,
+      firstPrompt: "check counters",
+    };
+
+    // (a) 1 active turn (errorCount: 2) + 1 undone turn (errorCount: 5), 1 active step + 1 undone step
+    store.saveSession(
+      baseSession,
+      [
+        {
+          turnIndex: 1,
+          userPrompt: "active",
+          assistantResponse: "err",
+          errorCount: 2,
+          isUndone: false,
+          createdAt: 1000,
+        },
+        {
+          turnIndex: 2,
+          userPrompt: "undone",
+          assistantResponse: "err5",
+          errorCount: 5,
+          isUndone: true,
+          createdAt: 2000,
+        },
+      ],
+      [
+        {
+          stepIndex: 1,
+          turnIndex: 1,
+          stepOrder: 1,
+          category: "agent",
+          status: "DONE",
+          content: "active step",
+          isUndone: false,
+          createdAt: 1000,
+        },
+        {
+          stepIndex: 2,
+          turnIndex: 2,
+          stepOrder: 1,
+          category: "agent",
+          status: "DONE",
+          content: "undone step",
+          isUndone: true,
+          createdAt: 2000,
+        },
+      ],
+    );
+
+    const fetchedA = store.getSession("err-counter-sess");
+    expect(fetchedA?.errorCount).toBe(2);
+    expect(fetchedA?.totalTurns).toBe(1);
+    expect(fetchedA?.totalSteps).toBe(1);
+    expect(store.listSessions({ hasErrors: true }).map((s) => s.id)).toEqual(["err-counter-sess"]);
+    expect(store.listSessions({ hasErrors: false })).toEqual([]);
+
+    // (b) Metadata-only saveSession (turns === undefined, steps === undefined) preserves errorCount, totalTurns, totalSteps
+    store.saveSession({
+      ...baseSession,
+      title: "Error Counter Session Renamed",
+      lastActiveAt: 4000,
+    });
+    const fetchedB = store.getSession("err-counter-sess");
+    expect(fetchedB?.title).toBe("Error Counter Session Renamed");
+    expect(fetchedB?.errorCount).toBe(2);
+    expect(fetchedB?.totalTurns).toBe(1);
+    expect(fetchedB?.totalSteps).toBe(1);
+
+    // (c) Updating with turns: [] and steps: [] clears rows and resets counters to 0
+    store.saveSession(baseSession, [], []);
+    const fetchedC = store.getSession("err-counter-sess");
+    expect(fetchedC?.errorCount).toBe(0);
+    expect(fetchedC?.totalTurns).toBe(0);
+    expect(fetchedC?.totalSteps).toBe(0);
+    expect(store.getTurns("err-counter-sess", { includeUndone: true })).toEqual([]);
+    expect(store.getSteps("err-counter-sess", { includeUndone: true })).toEqual([]);
+    expect(store.listSessions({ hasErrors: false }).map((s) => s.id)).toEqual(["err-counter-sess"]);
+    expect(store.listSessions({ hasErrors: true })).toEqual([]);
+  });
+
+  it("handles 2-node parent cycles safely across cascadeDescendantsStmt, getSessionRelationship, and getSubtreeSessionIds", () => {
+    const store = createMemoryStore();
+    const sessionB: SessionData = {
+      id: "B",
+      adapter: "antigravity",
+      title: "Node B",
+      parentId: "A",
+      depth: 1,
+      createdAt: 1000,
+      lastActiveAt: 2000,
+      firstPrompt: "node b",
+    };
+    const sessionA: SessionData = {
+      id: "A",
+      adapter: "antigravity",
+      title: "Node A",
+      parentId: "B",
+      depth: 1,
+      createdAt: 1000,
+      lastActiveAt: 2000,
+      firstPrompt: "node a",
+    };
+
+    store.saveSession(sessionB);
+    store.saveSession({ ...sessionA, parentId: "B", depth: 1 });
+
+    // cascadeDescendantsStmt must not overwrite A's depth via A -> B -> A loop
+    expect(store.getSession("A")?.depth).toBe(1);
+    expect(store.getSession("B")?.depth).toBe(2);
+
+    // getSessionRelationship must terminate and deduplicate nodes
+    const rel = store.getSessionRelationship("A", { maxDepth: 5, includeAncestors: true });
+    expect(rel).not.toBeNull();
+    expect(rel?.ancestors.map((a) => a.id)).toEqual(["B"]);
+    expect(rel?.children.map((c) => c.id)).toEqual(["B"]);
+    expect(rel?.children[0]?.children).toBeUndefined();
+
+    // getSubtreeSessionIds must return deduplicated ["A", "B"] order-independently
+    const subtreeIds = store.getSubtreeSessionIds("A");
+    expect(subtreeIds.length).toBe(2);
+    expect(new Set(subtreeIds)).toEqual(new Set(["A", "B"]));
+  });
+
+  it("prevents unrelated sessions from hijacking existing parent links via updateChildLinkStmt", () => {
+    const store = createMemoryStore();
+    store.saveSession({
+      id: "parent-1",
+      adapter: "antigravity",
+      title: "Original Parent",
+      createdAt: 1000,
+      lastActiveAt: 2000,
+      firstPrompt: "p1",
+    });
+    store.saveSession({
+      id: "child-1",
+      adapter: "antigravity",
+      title: "Original Child",
+      parentId: "parent-1",
+      rootId: "parent-1",
+      depth: 1,
+      createdAt: 2000,
+      lastActiveAt: 2500,
+      firstPrompt: "c1",
+    });
+
+    store.saveSession(
+      {
+        id: "hijacker",
+        adapter: "antigravity",
+        title: "Unrelated Hijacker",
+        createdAt: 1500,
+        lastActiveAt: 3000,
+        firstPrompt: "hijack",
+        subagentIds: ["child-1"],
+      },
+      undefined,
+      [
+        {
+          stepIndex: 1,
+          turnIndex: 1,
+          stepOrder: 1,
+          category: "execution",
+          kind: "subagent",
+          status: "DONE",
+          subagentSessionId: "child-1",
+          createdAt: 1600,
+        },
+      ],
+    );
+
+    const child = store.getSession("child-1");
+    expect(child?.parentId).toBe("parent-1");
+    expect(child?.rootId).toBe("parent-1");
+    expect(child?.depth).toBe(1);
+  });
+
+  it("parses valid ISO-8601/numeric timeRange formats and rejects calendar rollovers, overflow, and malformed ranges", () => {
+    // Unambiguous .. delimiter
+    expect(parseTimeRange("2026-06-20T00:00:00Z..2026-06-22T23:59:59Z")).toEqual({
+      start: Date.parse("2026-06-20T00:00:00Z"),
+      end: Date.parse("2026-06-22T23:59:59Z"),
+    });
+
+    // Colon-separated ISO-8601 timestamps & explicit timezone offsets
+    expect(parseTimeRange("2026-06-20T00:00:00Z:2026-06-22T23:59:59Z")).toEqual({
+      start: Date.parse("2026-06-20T00:00:00Z"),
+      end: Date.parse("2026-06-22T23:59:59Z"),
+    });
+    expect(parseTimeRange("2026-06-20T00:00:00+05:30:2026-06-22T23:59:59-04:00")).toEqual({
+      start: Date.parse("2026-06-20T00:00:00+05:30"),
+      end: Date.parse("2026-06-22T23:59:59-04:00"),
+    });
+
+    // Date-only end-of-day expansion
+    expect(parseTimeRange("2026-06-20:2026-06-22")).toEqual({
+      start: Date.parse("2026-06-20T00:00:00.000Z"),
+      end: Date.parse("2026-06-22T23:59:59.999Z"),
+    });
+    expect(parseTimeRange("2026-06-20..2026-06-22")).toEqual({
+      start: Date.parse("2026-06-20T00:00:00.000Z"),
+      end: Date.parse("2026-06-22T23:59:59.999Z"),
+    });
+
+    // Open-ended ISO bounds
+    expect(parseTimeRange("2026-06-20T00:00:00Z:")).toEqual({
+      start: Date.parse("2026-06-20T00:00:00Z"),
+      end: null,
+    });
+    expect(parseTimeRange(":2026-06-22T23:59:59Z")).toEqual({
+      start: null,
+      end: Date.parse("2026-06-22T23:59:59Z"),
+    });
+    expect(parseTimeRange("2026-06-20T00:00:00+05:30:")).toEqual({
+      start: Date.parse("2026-06-20T00:00:00+05:30"),
+      end: null,
+    });
+
+    // Numeric epoch milliseconds & 10-digit Unix seconds * 1000
+    expect(parseTimeRange("2500:5000")).toEqual({ start: 2500, end: 5000 });
+    expect(parseTimeRange("2500..5000")).toEqual({ start: 2500, end: 5000 });
+    expect(parseTimeRange("1781298371:1781308371")).toEqual({
+      start: 1781298371000,
+      end: 1781308371000,
+    });
+    expect(parseTimeRange("1781298371..1781308371")).toEqual({
+      start: 1781298371000,
+      end: 1781308371000,
+    });
+
+    // Rejections: unsafe integer overflow, calendar rollovers (date-only & full ISO-8601), malformed, empty-both-sides, inverted
+    expect(() => parseTimeRange("99999999999999999999:99999999999999999999")).toThrow(Error);
+    expect(() => parseTimeRange("2026-02-30..2026-03-01")).toThrow(Error);
+    expect(() => parseTimeRange("2026-02-30T10:00:00Z..2026-03-01T00:00:00Z")).toThrow(Error);
+    expect(() => parseTimeRange("not-a-range")).toThrow(Error);
+    expect(() => parseTimeRange("2026-06-20T00:00:00Z")).toThrow(Error);
+    expect(() => parseTimeRange(":")).toThrow(Error);
+    expect(() => parseTimeRange("..")).toThrow(Error);
+    expect(() => parseTimeRange("2026-06-22..2026-06-20")).toThrow(Error);
+    expect(() => parseTimeRange("5000:2500")).toThrow(Error);
+  });
+
+  it("returns direct table snippets with column-weighted BM25 ranking in searchTurnsFTS", () => {
+    const store = createMemoryStore();
+    const longPrompt = `chronicle_signal ${"p".repeat(600)}`;
+    const longAssistant = `${"a".repeat(300)}`;
+    store.saveSession(
+      {
+        id: "fts-rank-sess",
+        adapter: "antigravity",
+        title: "FTS Ranking",
+        createdAt: 1000,
+        lastActiveAt: 2000,
+        firstPrompt: "fts",
+      },
+      [
+        {
+          turnIndex: 1,
+          userPrompt: "generic question",
+          assistantResponse: "chronicle_signal appears only in assistant response",
+          isUndone: false,
+          createdAt: 1000,
+        },
+        {
+          turnIndex: 2,
+          userPrompt: longPrompt,
+          assistantResponse: longAssistant,
+          isUndone: false,
+          createdAt: 2000,
+        },
+      ],
+    );
+
+    const hits = store.searchTurnsFTS("chronicle_signal", 10);
+    expect(hits.length).toBe(2);
+    expect(hits[0]?.turnIndex).toBe(2);
+    expect(hits[0]?.userPrompt.length).toBe(500);
+    expect(hits[0]?.assistantSnippet.length).toBe(200);
+    expect(hits[0]?.rank).toBeLessThan(hits[1]?.rank ?? 0);
+  });
+
+  it("normalizes invalid, fractional, and large finite LIMIT/OFFSET/lastTurns bounds across SQLite and MCP ingress", async () => {
+    const store = createMemoryStore();
+    store.saveSession(
+      {
+        id: "bounds-sess-1",
+        adapter: "antigravity",
+        title: "Bounds Session 1",
+        createdAt: 1000,
+        lastActiveAt: 2000,
+        firstPrompt: "bounds_token alpha",
+      },
+      [
+        { turnIndex: 1, userPrompt: "bounds_token one", assistantResponse: "r1", isUndone: false, createdAt: 1000 },
+        { turnIndex: 2, userPrompt: "bounds_token two", assistantResponse: "r2", isUndone: false, createdAt: 2000 },
+      ],
+      [
+        {
+          stepIndex: 1,
+          turnIndex: 1,
+          stepOrder: 1,
+          category: "execution",
+          status: "DONE",
+          serverName: "native",
+          toolName: "bounds_tool",
+          toolDurationMs: 10,
+          createdAt: 1000,
+        },
+        {
+          stepIndex: 2,
+          turnIndex: 2,
+          stepOrder: 1,
+          category: "execution",
+          status: "DONE",
+          serverName: "native",
+          toolName: "bounds_tool",
+          toolDurationMs: 20,
+          createdAt: 2000,
+        },
+      ],
+    );
+    store.saveSession({
+      id: "bounds-sess-2",
+      adapter: "antigravity",
+      title: "Bounds Session 2",
+      createdAt: 1500,
+      lastActiveAt: 2500,
+      firstPrompt: "bounds_token beta",
+    });
+
+    // Invalid searchTurnsFTS limits short-circuit without hitting catch fallback / console.error
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    for (const badLimit of [-5, 0, 0.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(store.searchTurnsFTS("bounds_token", badLimit)).toEqual([]);
+    }
+    expect(errorSpy).not.toHaveBeenCalled();
+
+    // Non-positive / NaN limits on getTurns & getSteps return []
+    expect(store.getTurns("bounds-sess-1", { limit: -5 })).toEqual([]);
+    expect(store.getTurns("bounds-sess-1", { limit: 0.5 })).toEqual([]);
+    expect(store.getTurns("bounds-sess-1", { lastTurns: -1 })).toEqual([]);
+    expect(store.getTurns("bounds-sess-1", { lastTurns: 0.5 })).toEqual([]);
+    expect(store.getSteps("bounds-sess-1", { limit: -5 })).toEqual([]);
+    expect(store.getSteps("bounds-sess-1", { limit: Number.NaN })).toEqual([]);
+
+    // Positive fractional limits truncate cleanly to 1 (non-vacuous against 2 seeded rows)
+    expect(store.searchTurnsFTS("bounds_token", 1.9)).toHaveLength(1);
+    expect(store.getTurns("bounds-sess-1", { limit: 1.9 })).toHaveLength(1);
+    expect(store.getTurns("bounds-sess-1", { lastTurns: 1.9 })).toHaveLength(1);
+    expect(store.getSteps("bounds-sess-1", { limit: 1.9 })).toHaveLength(1);
+
+    // Large finite limits & offsets clamp cleanly without SQLite datatype mismatch
+    expect(store.searchTurnsFTS("bounds_token", 1e20)).toHaveLength(2);
+    expect(store.getTurns("bounds-sess-1", { limit: 1e20 })).toHaveLength(2);
+    expect(store.getSteps("bounds-sess-1", { limit: 1e20 })).toHaveLength(2);
+    expect(store.listSessions({ limit: 1e20 })).toHaveLength(2);
+    expect(store.listSessions({ offset: 1e20 })).toEqual([]);
+    expect(store.listSessions({ offset: Number.POSITIVE_INFINITY })).toHaveLength(2);
+    expect(store.getToolUsageStats({ limit: 1e20 }).tools.map((t) => t.toolName)).toEqual(["bounds_tool"]);
+
+    // MCP handleListSessions ingress offset clamping
+    setStore(store);
+    const res1e20 = await handleListSessions({ offset: 1e20, format: "json" });
+    expect(res1e20.isError).not.toBe(true);
+    expect(JSON.parse(res1e20.content[0].text)).toHaveLength(0);
+
+    const resInf = await handleListSessions({ offset: Number.POSITIVE_INFINITY, format: "json" });
+    expect(resInf.isError).not.toBe(true);
+    expect(JSON.parse(resInf.content[0].text).length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("detects true consecutive ERROR runs in thrashingTools across interleaved agent steps and ignores runs broken by DONE", () => {
+    const store = createMemoryStore();
+    store.saveSession(
+      {
+        id: "thrash-sess",
+        adapter: "antigravity",
+        title: "Thrash Detection",
+        createdAt: 1000,
+        lastActiveAt: 10000,
+        firstPrompt: "thrash",
+      },
+      [
+        { turnIndex: 1, userPrompt: "t1", assistantResponse: "r1", isUndone: false, createdAt: 1000 },
+        { turnIndex: 2, userPrompt: "t2", assistantResponse: "r2", isUndone: false, createdAt: 5000 },
+      ],
+      [
+        // Turn 1: consecutive ERRORs separated by non-execution agent steps -> thrashing (3 consecutive)
+        { stepIndex: 1, turnIndex: 1, stepOrder: 1, category: "user", status: "DONE", content: "u", createdAt: 1000 },
+        { stepIndex: 2, turnIndex: 1, stepOrder: 2, category: "agent", status: "DONE", content: "a1", createdAt: 1100 },
+        {
+          stepIndex: 3,
+          turnIndex: 1,
+          stepOrder: 3,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "flaky_tool",
+          errorMessage: "err-alpha-1",
+          createdAt: 1200,
+        },
+        { stepIndex: 4, turnIndex: 1, stepOrder: 4, category: "agent", status: "DONE", content: "a2", createdAt: 1300 },
+        {
+          stepIndex: 5,
+          turnIndex: 1,
+          stepOrder: 5,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "flaky_tool",
+          errorMessage: "err-alpha-2",
+          createdAt: 1400,
+        },
+        { stepIndex: 6, turnIndex: 1, stepOrder: 6, category: "agent", status: "DONE", content: "a3", createdAt: 1500 },
+        {
+          stepIndex: 7,
+          turnIndex: 1,
+          stepOrder: 7,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "flaky_tool",
+          errorMessage: "err-alpha-3",
+          createdAt: 1600,
+        },
+        // Turn 2: ERROR, ERROR, DONE, ERROR -> NOT thrashing
+        {
+          stepIndex: 8,
+          turnIndex: 2,
+          stepOrder: 1,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "interleaved_tool",
+          errorMessage: "broken-1",
+          createdAt: 5100,
+        },
+        {
+          stepIndex: 9,
+          turnIndex: 2,
+          stepOrder: 2,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "interleaved_tool",
+          errorMessage: "broken-2",
+          createdAt: 5200,
+        },
+        {
+          stepIndex: 10,
+          turnIndex: 2,
+          stepOrder: 3,
+          category: "execution",
+          status: "DONE",
+          serverName: "native",
+          toolName: "interleaved_tool",
+          createdAt: 5300,
+        },
+        {
+          stepIndex: 11,
+          turnIndex: 2,
+          stepOrder: 4,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "interleaved_tool",
+          errorMessage: "broken-3",
+          createdAt: 5400,
+        },
+      ],
+    );
+
+    const report = store.getToolUsageStats();
+    expect(report.thrashingTools).toHaveLength(1);
+    expect(report.thrashingTools[0]).toMatchObject({
+      sessionId: "thrash-sess",
+      turnIndex: 1,
+      serverName: "native",
+      toolName: "flaky_tool",
+      consecutiveFailures: 3,
+      sampleError: "err-alpha-3",
+    });
+  });
+
+  it("normalizes Windows backslashes and escapes LIKE wildcards across all 5 filter sites and enforces column allowlist", () => {
+    const store = createMemoryStore();
+
+    // Literal underscore match vs decoy
+    store.saveSession(
+      {
+        id: "like-underscore-match",
+        adapter: "antigravity",
+        title: "Underscore Match",
+        role: "qa_agent",
+        projectPath: "C:/work/my_proj",
+        createdAt: 1000,
+        lastActiveAt: 2000,
+        firstPrompt: "wildcard_test_token",
+      },
+      [
+        {
+          turnIndex: 1,
+          userPrompt: "wildcard_test_token underscore",
+          assistantResponse: "ok",
+          isUndone: false,
+          createdAt: 1000,
+        },
+      ],
+      [
+        {
+          stepIndex: 1,
+          turnIndex: 1,
+          stepOrder: 1,
+          category: "execution",
+          status: "DONE",
+          serverName: "native",
+          toolName: "tool_match",
+          filePath: "src/my_file.ts",
+          createdAt: 1000,
+        },
+        {
+          stepIndex: 2,
+          turnIndex: 1,
+          stepOrder: 2,
+          category: "execution",
+          status: "DONE",
+          serverName: "native",
+          toolName: "tool_match",
+          filePath: "src/myXfile.ts",
+          createdAt: 1100,
+        },
+      ],
+    );
+    store.saveSession(
+      {
+        id: "like-underscore-decoy",
+        adapter: "antigravity",
+        title: "Underscore Decoy",
+        role: "qa_agent",
+        projectPath: "C:/work/myXproj",
+        createdAt: 1000,
+        lastActiveAt: 2000,
+        firstPrompt: "wildcard_test_token",
+      },
+      [
+        {
+          turnIndex: 1,
+          userPrompt: "wildcard_test_token decoy path",
+          assistantResponse: "ok",
+          isUndone: false,
+          createdAt: 1000,
+        },
+      ],
+      [
+        {
+          stepIndex: 1,
+          turnIndex: 1,
+          stepOrder: 1,
+          category: "execution",
+          status: "DONE",
+          serverName: "native",
+          toolName: "tool_decoy",
+          createdAt: 1000,
+        },
+      ],
+    );
+    store.saveSession(
+      {
+        id: "like-role-decoy",
+        adapter: "antigravity",
+        title: "Role Decoy",
+        role: "qaXagent",
+        projectPath: "C:/work/my_proj",
+        createdAt: 1000,
+        lastActiveAt: 2000,
+        firstPrompt: "wildcard_test_token",
+      },
+      [
+        {
+          turnIndex: 1,
+          userPrompt: "wildcard_test_token decoy role",
+          assistantResponse: "ok",
+          isUndone: false,
+          createdAt: 1000,
+        },
+      ],
+    );
+
+    // Literal percent match vs decoy
+    store.saveSession(
+      {
+        id: "like-percent-match",
+        adapter: "antigravity",
+        title: "Percent Match",
+        projectPath: "C:/work/100%proj",
+        createdAt: 1000,
+        lastActiveAt: 2000,
+        firstPrompt: "pct",
+      },
+      [{ turnIndex: 1, userPrompt: "pct match", assistantResponse: "ok", isUndone: false, createdAt: 1000 }],
+      [
+        {
+          stepIndex: 1,
+          turnIndex: 1,
+          stepOrder: 1,
+          category: "execution",
+          status: "DONE",
+          serverName: "native",
+          toolName: "tool_match",
+          createdAt: 1000,
+        },
+      ],
+    );
+    store.saveSession(
+      {
+        id: "like-percent-decoy",
+        adapter: "antigravity",
+        title: "Percent Decoy",
+        projectPath: "C:/work/100Xproj",
+        createdAt: 1000,
+        lastActiveAt: 2000,
+        firstPrompt: "pct",
+      },
+      [{ turnIndex: 1, userPrompt: "pct decoy", assistantResponse: "ok", isUndone: false, createdAt: 1000 }],
+      [
+        {
+          stepIndex: 1,
+          turnIndex: 1,
+          stepOrder: 1,
+          category: "execution",
+          status: "DONE",
+          serverName: "native",
+          toolName: "tool_decoy",
+          createdAt: 1000,
+        },
+      ],
+    );
+
+    // 1. listSessions({ projectPath })
+    expect(store.listSessions({ projectPath: "C:\\work\\my_proj" }).map((s) => s.id)).toEqual(
+      expect.arrayContaining(["like-underscore-match", "like-role-decoy"]),
+    );
+    expect(store.listSessions({ projectPath: "C:\\work\\my_proj" }).map((s) => s.id)).not.toContain(
+      "like-underscore-decoy",
+    );
+    expect(store.listSessions({ projectPath: "C:\\work\\100%proj" }).map((s) => s.id)).toEqual(["like-percent-match"]);
+
+    // 2. getToolUsageStats({ projectPath })
+    const statsUnder = store.getToolUsageStats({ projectPath: "C:\\work\\my_proj" });
+    expect(statsUnder.tools.map((t) => t.toolName)).toEqual(["tool_match"]);
+    const statsPct = store.getToolUsageStats({ projectPath: "C:\\work\\100%proj" });
+    expect(statsPct.tools.map((t) => t.toolName)).toEqual(["tool_match"]);
+
+    // 3. getSteps({ filePath })
+    const matchedSteps = store.getSteps("like-underscore-match", { filePath: "src\\my_file.ts" });
+    expect(matchedSteps.map((s) => s.filePath)).toEqual(["src/my_file.ts"]);
+
+    // 4 & 5. searchTurnsFTS({ role, projectPath })
+    const ftsHits = store.searchTurnsFTS("wildcard_test_token", 10, {
+      projectPath: "C:\\Work\\My_Proj",
+      filter: { role: "qa_agent" },
+    });
+    expect(ftsHits.map((h) => h.sessionId)).toEqual(["like-underscore-match"]);
+
+    // Allowlist guard on buildNormalizedPathLikeClause
+    expect(() => buildNormalizedPathLikeClause("invalid" as unknown as NormalizedPathColumn, "x")).toThrow(RangeError);
+    expect(() => buildNormalizedPathLikeClause("toString" as unknown as NormalizedPathColumn, "x")).toThrow(RangeError);
+  });
+
+  it("verifies EXPLAIN QUERY PLAN for SESSION_CHILDREN_CTE_SQL, SESSION_ANCESTORS_CTE_SQL, and idx_sessions_id_lower before and after ANALYZE", () => {
+    const db = new DatabaseSync(":memory:");
+    try {
+      initDatabaseSchema(db);
+      const insertSess = db.prepare(`
+        INSERT INTO sessions (id, adapter, title, parent_id, root_id, depth, created_at, last_active_at)
+        VALUES (?, 'antigravity', ?, ?, ?, ?, ?, ?)
+      `);
+      insertSess.run("sess-root", "Root", null, "sess-root", 0, 1000, 1000);
+      insertSess.run("sess-child", "Child", "sess-root", "sess-root", 1, 2000, 2000);
+      insertSess.run("sess-grandchild", "Grandchild", "sess-child", "sess-root", 2, 3000, 3000);
+      for (let i = 0; i < 20; i++) {
+        insertSess.run(`sess-other-${i}`, `Other ${i}`, null, null, 0, 4000 + i, 4000 + i);
+      }
+
+      const readPlanDetails = (sql: string, ...params: Array<string | number>): string[] => {
+        const rows = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>;
+        return rows.map((r) => r.detail);
+      };
+
+      const assertPlans = () => {
+        const childrenPlan = readPlanDetails(SESSION_CHILDREN_CTE_SQL, "sess-root", 3);
+        expect(childrenPlan.some((d) => d.includes("SEARCH s USING INDEX sqlite_autoindex_sessions_1 (id=?)"))).toBe(
+          true,
+        );
+        expect(childrenPlan.some((d) => /\bSCAN s\b/.test(d))).toBe(false);
+        expect(childrenPlan.some((d) => d.includes("AUTOMATIC"))).toBe(false);
+
+        const ancestorsPlan = readPlanDetails(SESSION_ANCESTORS_CTE_SQL, "sess-child", "sess-grandchild");
+        expect(ancestorsPlan.some((d) => d.includes("SEARCH s USING INDEX sqlite_autoindex_sessions_1 (id=?)"))).toBe(
+          true,
+        );
+        expect(ancestorsPlan.some((d) => /\bSCAN s\b/.test(d))).toBe(false);
+        expect(ancestorsPlan.some((d) => d.includes("AUTOMATIC"))).toBe(false);
+
+        const ciExactPlan = readPlanDetails(
+          "SELECT id FROM sessions WHERE LOWER(id) = ? ORDER BY last_active_at DESC LIMIT 1",
+          "sess-root",
+        );
+        expect(ciExactPlan.some((d) => d.includes("SEARCH sessions USING INDEX idx_sessions_id_lower"))).toBe(true);
+        expect(ciExactPlan.some((d) => /\bSCAN sessions\b/.test(d))).toBe(false);
+
+        const prefixRangePlan = readPlanDetails(
+          "SELECT id FROM sessions WHERE LOWER(id) >= ? AND LOWER(id) < ? ORDER BY last_active_at DESC, created_at DESC LIMIT 1",
+          "sess-r",
+          "sess-s",
+        );
+        expect(prefixRangePlan.some((d) => d.includes("SEARCH sessions USING INDEX idx_sessions_id_lower"))).toBe(true);
+        expect(prefixRangePlan.some((d) => /\bSCAN sessions\b/.test(d))).toBe(false);
+      };
+
+      assertPlans();
+      db.exec("ANALYZE;");
+      assertPlans();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("verifies EXPLAIN QUERY PLAN for buildThrashStatsSql before and after ANALYZE under DONE skew", () => {
+    const db = new DatabaseSync(":memory:");
+    try {
+      initDatabaseSchema(db);
+      db.prepare(`
+        INSERT INTO sessions (id, adapter, title, created_at, last_active_at)
+        VALUES ('thrash-eqp-1', 'antigravity', 'Thrash EQP', 1000, 10000)
+      `).run();
+
+      const insertStep = db.prepare(`
+        INSERT INTO transcript_steps (
+          session_id, turn_index, step_index, step_order, category, status,
+          tool_name, server_name, created_at, is_undone
+        ) VALUES ('thrash-eqp-1', 1, ?, ?, 'execution', ?, ?, 'native', ?, 0)
+      `);
+      for (let i = 1; i <= 60; i++) {
+        insertStep.run(i, i, "DONE", "healthy_tool", 1000 + i);
+      }
+      for (let i = 61; i <= 63; i++) {
+        insertStep.run(i, i, "ERROR", "broken_tool", 1000 + i);
+      }
+
+      const thrashSql = buildThrashStatsSql("SELECT id FROM sessions ORDER BY last_active_at DESC LIMIT ?");
+
+      const assertThrashPlan = () => {
+        const rows = db.prepare(`EXPLAIN QUERY PLAN ${thrashSql}`).all(30) as Array<{ detail: string }>;
+        const details = rows.map((r) => r.detail);
+        expect(details.some((d) => d.includes("USING INDEX idx_steps_exec_err"))).toBe(true);
+        expect(details.some((d) => d.includes("SEARCH st USING INDEX idx_steps_session_turn"))).toBe(true);
+        expect(details.some((d) => /\bSCAN st\b/.test(d))).toBe(false);
+        expect(details.some((d) => d.includes("AUTOMATIC"))).toBe(false);
+      };
+
+      assertThrashPlan();
+      db.exec("ANALYZE;");
+      assertThrashPlan();
+    } finally {
+      db.close();
+    }
   });
 });
 

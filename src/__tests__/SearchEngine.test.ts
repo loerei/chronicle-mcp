@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "vitest";
 import type { SessionData, StepData, TurnData } from "../adapters/types.js";
-import { InMemoryHistoryStore, SqliteHistoryStore, sanitizeFts5Query, setStore } from "../db.js";
+import { SqliteHistoryStore, sanitizeFts5Query, setStore } from "../db.js";
 import { EMBEDDING_DIMENSION, type EmbeddingClient, getEmbeddingClient, setEmbeddingClient } from "../embeddings.js";
 import { queryTranscript, searchHistory } from "../search.js";
 import { MockEmbeddingClient } from "./doubles/MockEmbeddingClient.js";
@@ -641,10 +641,6 @@ describe("SearchEngine & Progressive Disclosure Test Suite", () => {
   it("9. Multi-Session Batch Step Loading and empty array guard", () => {
     const emptyMap = store.getStepsForTurns("sess-any", []);
     assert.strictEqual(emptyMap.size, 0);
-
-    const inMemStore = new InMemoryHistoryStore();
-    const inMemEmpty = inMemStore.getStepsForTurns("sess-any", []);
-    assert.strictEqual(inMemEmpty.size, 0);
   });
 
   // Scenario 10: Execution Filtering (filePath and toolFilter)
