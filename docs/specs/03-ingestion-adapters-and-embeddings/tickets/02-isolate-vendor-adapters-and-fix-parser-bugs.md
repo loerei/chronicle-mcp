@@ -7,7 +7,7 @@ PRD: Ingestion Pipeline, Vendor Adapter Isolation, and Embedding Hardening
 planned
 
 ## Blocked by
-- `01` — Extract shared lazy tokenizer and cross-platform parsing utilities
+- `01` — Remove `js-tiktoken`, add fallback token estimator and cross-platform parsing utilities
 
 ## What to Build
 > **Scope Guard:** Implement only what is explicitly specified; preserve initial intended UXUI and all unmentioned existing behaviors. Do NOT alter, restyle, or remove anything unasked.
@@ -18,7 +18,7 @@ Split the monolithic parser into self-contained vendor adapter modules behind an
   - **Target Area / Seam:** Domain types and adapter registry boundary (TBD post-`!REC`)
   - Extend the host adapter interface with optional vendor capabilities (inbox lookup, message delivery verification, artifact path resolution, session URI/link formatting) so no downstream storage, search, or MCP module imports concrete vendor adapters.
   - Refactor `StepData` into a discriminated union keyed on `category` (`user | agent | execution | system`) and `SessionLifecycle` into a valid discriminated union eliminating contradictory status/boolean combinations.
-  - Include precomputed per-step token fields (`contextTokens`, `thinkingTokens`, `outputTokens`) computed once during parsing via the Ticket 01 tokenizer seam so query-time benchmarking avoids re-tokenizing megabytes of text.
+  - Include persisted per-step token telemetry fields (`inputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `contextTokens`, `thinkingTokens`, `outputTokens`, `tokenSource`) populated once during ingestion (exact server-side usage for Antigravity; byte-length fallback estimation for Cursor or missing telemetry) so query-time benchmarking avoids re-tokenizing megabytes of text.
 
 - [ ] 2. **Isolate Antigravity adapter/parser and fix rewind, subagent, freshness, and streaming bugs**:
   - **Target Area / Seam:** Antigravity adapter subsystem (TBD post-`!REC`)
@@ -26,6 +26,7 @@ Split the monolithic parser into self-contained vendor adapter modules behind an
   - Fix rewind/rollback ordering: process JSONL events in arrival/branch order (do NOT globally pre-sort by `step_index` before rollback detection); on rollback, mark popped steps and pending calls undone, revert `activeTurn` to the surviving stack top, and compute active turn `assistantResponse`, `thinking`, `outputTokens`, `thinkingTokens`, `toolCount`, and `errorCount` strictly from `!isUndone` steps.
   - Restrict subagent hierarchy link extraction strictly to actual subagent-spawning tool calls (ignoring incidental `"conversationId"` text in arbitrary tool outputs).
   - Include brain directory artifact freshness (`mtimeMs`) alongside transcript `(mtime, size)` in stat-cache invalidation, fix the dead `createdAt === 0` fallback using `stat.mtimeMs`, and stream/bound oversized JSONL files to prevent V8 string-length OOM.
+  - **Exact server-side Antigravity token telemetry:** Add a clean-room, zero-dependency TypeScript Protobuf wire decoder and read-only (`mode=ro`, non-locking) reader for `~/.gemini/antigravity/conversations/<id>.db` (and companion `~/.gemini/antigravity-cli/conversations/<id>.db` when present) decoding `steps.metadata` and `gen_metadata.data` usage fields (`input_tokens`, `cache_read_tokens`, `cache_write_tokens`, `thinking_tokens`, `response_output_tokens` / `raw_combined_output`, `message_id` for fork dedup). Apply anti-double-counting (`output = response_output ?? max(0, combined_output - thinking)`, `context = input + cache_read + cache_write`) and mark `tokenSource: "exact"`. If the `.db` is missing, locked, or wire fields fail to parse, fall back cleanly to Ticket 01's byte estimator with `tokenSource: "estimated"` without failing sync.
   - Guard `getInbox` path joins against traversal and log non-`ENOENT` directory read failures instead of silently swallowing them (preventing false `DELIVERED` results).
 
 - [ ] 3. **Isolate Cursor adapter/parser and fix multi-bubble, SQLite crash, N+1, and caching bugs**:
@@ -37,7 +38,7 @@ Split the monolithic parser into self-contained vendor adapter modules behind an
 
 - [ ] 4. **Add comprehensive regression tests for Antigravity and Cursor adapters**:
   - **Target Area / Seam:** Adapter & parser unit test suite (TBD post-`!REC`)
-  - Cover rewound Antigravity branches (verifying superseded steps never leak into active turn responses or metrics), non-spawning tool output containing `"conversationId"`, invalid/NaN timestamps, Cursor multi-bubble agent turns with object `toolResult`, Cursor batched bubble reads & stat-cache skips, and precomputed per-step token persistence into `SqliteHistoryStore(":memory:")`.
+  - Cover rewound Antigravity branches (verifying superseded steps never leak into active turn responses or metrics), exact server-side Antigravity usage protobuf decoding (including anti-double-counting `raw_combined_output` vs `thinking_tokens` + `response_output_tokens`, `context = input + cache_read + cache_write`, and malformed/missing DB fallback to `tokenSource: "estimated"`), non-spawning tool output containing `"conversationId"`, invalid/NaN timestamps, Cursor multi-bubble agent turns with object `toolResult`, Cursor batched bubble reads & stat-cache skips, and per-step token telemetry persistence into `SqliteHistoryStore(":memory:")`.
 
 ## Acceptance Criteria
 - [ ] Deleting either the Antigravity or Cursor adapter folder requires editing only the adapter registry (zero leaks into storage, search, or MCP handlers).
