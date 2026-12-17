@@ -8,7 +8,7 @@ import { AntigravityAdapter, discoverBrainArtifacts } from "../adapters/Antigrav
 import { CursorAdapter } from "../adapters/Cursor.js";
 import { ADAPTERS, type DiscoverSessionsOptions, type HistoryAdapter } from "../adapters/index.js";
 import { cleanUserRequest, countTokens, SessionParser } from "../adapters/SessionParser.js";
-import { InMemoryHistoryStore, setStore } from "../db.js";
+import { SqliteHistoryStore, setStore } from "../db.js";
 import { type EmbeddingClient, getEmbeddingClient, setEmbeddingClient } from "../embeddings.js";
 import { syncHistory, syncSingleSession } from "../index.js";
 import { MockEmbeddingClient } from "./doubles/MockEmbeddingClient.js";
@@ -919,84 +919,150 @@ Always write clean code
 
   describe("syncSingleSession & Fault Isolation", () => {
     it("should ingest in-place step status mutations when turn/step counts remain unchanged", async () => {
-      const store = new InMemoryHistoryStore();
+      const store = new SqliteHistoryStore(":memory:");
+      try {
+        const session1 = {
+          id: "mutate-sess-1",
+          adapter: "antigravity",
+          title: "In-Place Step Mutation Test",
+          firstPrompt: "Do work",
+          logMtime: 1000,
+          logSize: 500,
+          turns: [
+            {
+              turnIndex: 1,
+              userPrompt: "Do work",
+              assistantResponse: "Working",
+              turnText: "Do work Working",
+            },
+          ],
+          steps: [
+            {
+              stepIndex: 1,
+              turnIndex: 1,
+              status: "PENDING",
+              content: "Running tool",
+            },
+          ],
+        };
 
-      const session1 = {
-        id: "mutate-sess-1",
-        adapter: "antigravity",
-        title: "In-Place Step Mutation Test",
-        firstPrompt: "Do work",
-        logMtime: 1000,
-        logSize: 500,
-        turns: [
-          {
-            turnIndex: 1,
-            userPrompt: "Do work",
-            assistantResponse: "Working",
-            turnText: "Do work Working",
-          },
-        ],
-        steps: [
-          {
-            stepIndex: 1,
-            turnIndex: 1,
-            status: "PENDING",
-            content: "Running tool",
-          },
-        ],
-      };
+        const res1 = await syncSingleSession(session1, store);
+        assert.strictEqual(res1, true);
+        assert.strictEqual(store.getSteps("mutate-sess-1")[0].status, "PENDING");
 
-      const res1 = await syncSingleSession(session1, store);
-      assert.strictEqual(res1, true);
-      assert.strictEqual(store.getSteps("mutate-sess-1")[0].status, "PENDING");
+        // In-place step update: status changes to DONE, counts unchanged, logMtime updated
+        const session2 = {
+          ...session1,
+          logMtime: 1005,
+          logSize: 520,
+          steps: [
+            {
+              stepIndex: 1,
+              turnIndex: 1,
+              status: "DONE",
+              content: "Tool completed",
+            },
+          ],
+        };
 
-      // In-place step update: status changes to DONE, counts unchanged, logMtime updated
-      const session2 = {
-        ...session1,
-        logMtime: 1005,
-        logSize: 520,
-        steps: [
-          {
-            stepIndex: 1,
-            turnIndex: 1,
-            status: "DONE",
-            content: "Tool completed",
-          },
-        ],
-      };
-
-      const res2 = await syncSingleSession(session2, store);
-      assert.strictEqual(res2, true);
-      assert.strictEqual(store.getSteps("mutate-sess-1")[0].status, "DONE");
+        const res2 = await syncSingleSession(session2, store);
+        assert.strictEqual(res2, true);
+        assert.strictEqual(store.getSteps("mutate-sess-1")[0].status, "DONE");
+      } finally {
+        store.close();
+      }
     });
 
     it("should ingest zero-turn sessions with steps on stat fast-path", async () => {
-      const store = new InMemoryHistoryStore();
+      const store = new SqliteHistoryStore(":memory:");
+      try {
+        const zeroTurnSession = {
+          id: "zero-turn-sess",
+          adapter: "antigravity",
+          title: "Zero Turn Session",
+          firstPrompt: "Zero turn prompt",
+          logMtime: 2000,
+          logSize: 300,
+          turns: [],
+          steps: [
+            {
+              stepIndex: 1,
+              status: "DONE",
+              content: "System bootstrap",
+            },
+          ],
+        };
 
-      const zeroTurnSession = {
-        id: "zero-turn-sess",
-        adapter: "antigravity",
-        title: "Zero Turn Session",
-        firstPrompt: "Zero turn prompt",
-        logMtime: 2000,
-        logSize: 300,
-        turns: [],
-        steps: [
-          {
-            stepIndex: 1,
-            status: "DONE",
-            content: "System bootstrap",
-          },
-        ],
-      };
+        const didSync = await syncSingleSession(zeroTurnSession, store);
+        assert.strictEqual(didSync, true);
 
-      const didSync = await syncSingleSession(zeroTurnSession, store);
-      assert.strictEqual(didSync, true);
+        const fetched = store.getSession("zero-turn-sess");
+        assert.ok(fetched);
+        assert.strictEqual(fetched?.id, "zero-turn-sess");
+        assert.strictEqual(store.getSteps("zero-turn-sess").length, 1);
+      } finally {
+        store.close();
+      }
+    });
 
-      const fetched = store.getSession("zero-turn-sess");
-      assert.ok(fetched);
-      assert.strictEqual(fetched?.id, "zero-turn-sess");
-      assert.strictEqual(store.getSteps("zero-turn-sess").length, 1);
+    it("should persist and detect changes on zero-turn non-stat sessions without legacy store.query/store.save", async () => {
+      const store = new SqliteHistoryStore(":memory:");
+      try {
+        const zeroTurnNonStatSession = {
+          id: "zero-turn-nonstat",
+          adapter: "cursor",
+          title: "Zero Turn Non-Stat Session",
+          firstPrompt: "Bootstrap prompt",
+          createdAt: 1700000000000,
+          lastActiveAt: 1700000001000,
+          turns: [],
+          steps: [
+            {
+              stepIndex: 1,
+              turnIndex: 1,
+              stepOrder: 1,
+              category: "system",
+              status: "DONE",
+              content: "Bootstrap step",
+              createdAt: 1700000001000,
+            },
+          ],
+        };
+
+        // 1. Initial persistence
+        const firstSync = await syncSingleSession(zeroTurnNonStatSession, store);
+        assert.strictEqual(firstSync, true);
+        assert.ok(store.getSession("zero-turn-nonstat"));
+        assert.strictEqual(store.getSteps("zero-turn-nonstat", { includeUndone: true }).length, 1);
+
+        // 2. Unchanged re-sync returns false
+        const secondSync = await syncSingleSession(zeroTurnNonStatSession, store);
+        assert.strictEqual(secondSync, false);
+
+        // 3. Mutated re-sync returns true and persists updated step & title
+        const mutatedSession = {
+          ...zeroTurnNonStatSession,
+          title: "Zero Turn Non-Stat Updated",
+          steps: [
+            ...zeroTurnNonStatSession.steps,
+            {
+              stepIndex: 2,
+              turnIndex: 1,
+              stepOrder: 2,
+              category: "agent",
+              status: "DONE",
+              content: "Follow-up step",
+              createdAt: 1700000002000,
+            },
+          ],
+        };
+        const thirdSync = await syncSingleSession(mutatedSession, store);
+        assert.strictEqual(thirdSync, true);
+        assert.strictEqual(store.getSession("zero-turn-nonstat")?.title, "Zero Turn Non-Stat Updated");
+        assert.strictEqual(store.getSteps("zero-turn-nonstat", { includeUndone: true }).length, 2);
+      } finally {
+        store.close();
+      }
     });
 
     it("should isolate persistence errors and return false without crashing", async () => {
@@ -1021,42 +1087,48 @@ Always write clean code
     });
 
     it("should support legacy fallback path with universal vectorization when logMtime is undefined", async () => {
-      const store = new InMemoryHistoryStore();
+      const store = new SqliteHistoryStore(":memory:");
+      try {
+        const legacySession = {
+          id: "legacy-sess",
+          adapter: "cursor",
+          title: "Legacy Session",
+          firstPrompt: "Legacy prompt",
+          turns: [
+            {
+              turnIndex: 1,
+              userPrompt: "Legacy prompt",
+              assistantResponse: "Legacy response",
+              turnText: "Legacy prompt Legacy response",
+            },
+          ],
+          steps: [
+            {
+              stepIndex: 1,
+              turnIndex: 1,
+              status: "DONE",
+            },
+          ],
+        };
 
-      const legacySession = {
-        id: "legacy-sess",
-        adapter: "cursor",
-        title: "Legacy Session",
-        firstPrompt: "Legacy prompt",
-        turns: [
-          {
-            turnIndex: 1,
-            userPrompt: "Legacy prompt",
-            assistantResponse: "Legacy response",
-            turnText: "Legacy prompt Legacy response",
-          },
-        ],
-        steps: [
-          {
-            stepIndex: 1,
-            turnIndex: 1,
-            status: "DONE",
-          },
-        ],
-      };
+        const didSync = await syncSingleSession(legacySession, store);
+        assert.strictEqual(didSync, true);
 
-      const didSync = await syncSingleSession(legacySession, store);
-      assert.strictEqual(didSync, true);
+        // Verify turn vectorization persisted via public searchTurnsVector seam
+        const turns = store.getTurns("legacy-sess");
+        assert.strictEqual(turns.length, 1);
+        const [queryVec] = await getEmbeddingClient().embed(["Legacy prompt Legacy response"]);
+        const vecHits = store.searchTurnsVector(queryVec, 5);
+        assert.strictEqual(vecHits.length, 1);
+        assert.strictEqual(vecHits[0].sessionId, "legacy-sess");
+        assert.strictEqual(vecHits[0].turnIndex, 1);
 
-      // Verify turn vectorization occurred
-      const turns = store.getTurns("legacy-sess");
-      assert.strictEqual(turns.length, 1);
-      assert.ok(turns[0].turnVector);
-      assert.strictEqual(turns[0].turnVector?.length, 384);
-
-      // Repeated sync without changes should return false
-      const didSyncAgain = await syncSingleSession(legacySession, store);
-      assert.strictEqual(didSyncAgain, false);
+        // Repeated sync without changes should return false (verifies lifecycle normalization)
+        const didSyncAgain = await syncSingleSession(legacySession, store);
+        assert.strictEqual(didSyncAgain, false);
+      } finally {
+        store.close();
+      }
     });
 
     it("should respect CHRONICLE_FORCE_FULL_SYNC and CHRONICLE_DISABLE_STAT_CACHE kill-switches", async () => {
@@ -1068,7 +1140,7 @@ Always write clean code
         ["cached-sess-1", { logMtime: 1000, logSize: 256 }],
       ]);
       let getSessionLogStatsCalls = 0;
-      const stubStore = new InMemoryHistoryStore();
+      const stubStore = new SqliteHistoryStore(":memory:");
       stubStore.getSessionLogStats = () => {
         getSessionLogStatsCalls++;
         return cachedMap;
@@ -1123,7 +1195,8 @@ Always write clean code
         assert.strictEqual(capturedCalls[0]?.cachedStats, undefined);
       } finally {
         ADAPTERS.splice(0, ADAPTERS.length, ...originalAdapters);
-        setStore(null as any);
+        setStore(null as unknown as SqliteHistoryStore);
+        stubStore.close();
         if (origForce !== undefined) {
           process.env.CHRONICLE_FORCE_FULL_SYNC = origForce;
         } else {

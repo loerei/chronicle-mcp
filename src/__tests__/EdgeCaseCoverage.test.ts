@@ -5,17 +5,10 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { SessionData, StepData, TurnData } from "../adapters/types.js";
-import {
-  InMemoryHistoryStore,
-  isConversationStep,
-  matchStepCategory,
-  matchToolCall,
-  SqliteHistoryStore,
-  setStore,
-} from "../db.js";
+import { SqliteHistoryStore, setStore } from "../db.js";
 import { EMBEDDING_DIMENSION, type EmbeddingClient, getEmbeddingClient, setEmbeddingClient } from "../embeddings.js";
-import { server } from "../index.js";
-import { queryTranscript, searchHistory } from "../search.js";
+import { handleCallToolRequest, server } from "../index.js";
+import { getSessionDetailsFromDb, queryTranscript, searchHistory } from "../search.js";
 import { MockEmbeddingClient } from "./doubles/MockEmbeddingClient.js";
 
 function makeSession(id: string, overrides: Partial<SessionData> = {}): SessionData {
@@ -56,124 +49,144 @@ function makeTurn(turnIndex: number, overrides: Partial<TurnData> = {}): TurnDat
 
 describe("Edge-Case Coverage Contracts", () => {
   let originalEmbeddingClient: EmbeddingClient;
+  let originalAutoSync: string | undefined;
 
   beforeEach(() => {
     originalEmbeddingClient = getEmbeddingClient();
     setEmbeddingClient(new MockEmbeddingClient());
+    originalAutoSync = process.env.CHRONICLE_AUTO_SYNC;
+    delete process.env.CHRONICLE_AUTO_SYNC;
   });
 
   afterEach(() => {
     setEmbeddingClient(originalEmbeddingClient);
     setStore(null as unknown as SqliteHistoryStore);
+    if (originalAutoSync !== undefined) {
+      process.env.CHRONICLE_AUTO_SYNC = originalAutoSync;
+    } else {
+      delete process.env.CHRONICLE_AUTO_SYNC;
+    }
   });
 
-  it("matches conversation steps and step categories across all variants", () => {
-    const userStep: StepData = {
-      stepIndex: 0,
-      turnIndex: 1,
-      category: "user",
-      type: "USER_INPUT",
-      status: "DONE",
-      content: "hello",
-    };
-    const agentStep: StepData = {
-      stepIndex: 1,
-      turnIndex: 1,
-      category: "agent",
-      type: "PLANNER_RESPONSE",
-      status: "DONE",
-      content: "reply",
-      thinking: "internal reasoning",
-    };
-    const emptyAgentStep: StepData = {
-      stepIndex: 2,
-      turnIndex: 1,
-      category: "agent",
-      type: "PLANNER_RESPONSE",
-      status: "DONE",
-      content: "   ",
-    };
-    const execStep: StepData = {
-      stepIndex: 3,
-      turnIndex: 1,
-      category: "execution",
-      type: "MCP_TOOL",
-      kind: "mcp",
-      toolName: "chronicle/list_sessions",
-      serverName: "chronicle",
-      status: "DONE",
-    };
-
-    expect(isConversationStep(userStep)).toBe(true);
-    expect(isConversationStep(agentStep)).toBe(true);
-    expect(isConversationStep(emptyAgentStep)).toBe(false);
-    expect(isConversationStep(execStep)).toBe(false);
-
-    expect(matchStepCategory(agentStep, ["conversation_steps"])).toBe(true);
-    expect(matchStepCategory(execStep, ["conversation_steps"])).toBe(false);
-    expect(matchStepCategory(execStep, ["tool_calls"])).toBe(true);
-    expect(matchStepCategory(userStep, ["tool_calls"])).toBe(false);
-    expect(matchStepCategory(agentStep, ["thinking"])).toBe(true);
-    expect(matchStepCategory(userStep, ["thinking"])).toBe(false);
-  });
-
-  it("filters InMemoryHistoryStore sessions by role/hasErrors and queries steps with tool/server filters and negative turnIndex", () => {
-    const mem = new InMemoryHistoryStore();
-    const s1 = makeSession("mem-sess-1", { role: "Reviewer", errorCount: 2 });
-    const s2 = makeSession("mem-sess-2", { role: "Builder", errorCount: 0 });
-    const qVec = new Float32Array(EMBEDDING_DIMENSION).fill(0.1);
-    const turns = [makeTurn(1, { errorCount: 1, turnVector: qVec }), makeTurn(2, { errorCount: 0, turnVector: qVec })];
-    const steps: StepData[] = [
-      {
-        stepIndex: 0,
-        turnIndex: 1,
-        category: "execution",
-        type: "MCP_TOOL",
-        kind: "mcp",
-        toolName: "github/list_issues",
-        serverName: "github",
-        status: "DONE",
-        toolCalls: [{ name: "github/list_issues", args: {} }],
-      },
-      {
-        stepIndex: 1,
-        turnIndex: 2,
-        category: "execution",
-        type: "MCP_TOOL",
-        kind: "mcp",
-        toolName: "chronicle/search_history",
-        serverName: "chronicle",
-        status: "ERROR",
-        toolCalls: [{ name: "chronicle/search_history", args: {} }],
-      },
-    ];
-    mem.saveSession(s1, turns, steps);
-    mem.saveSession(s2, [makeTurn(1, { errorCount: 0, turnVector: qVec })], []);
-
-    expect(mem.searchTurnsVector(qVec, 10, { filter: { role: "review" } }).length).toBeGreaterThan(0);
-    expect(mem.searchTurnsVector(qVec, 10, { filter: { hasErrors: true } }).map((r) => r.sessionId)).toEqual([
-      "mem-sess-1",
-    ]);
-    expect(mem.searchTurnsVector(qVec, 10, { filter: { hasErrors: false } }).length).toBeGreaterThan(0);
-
-    expect(matchToolCall({ name: "github/list_issues" }, "github", ["list_issues", "other_tool"])).toBe(true);
-    expect(matchToolCall({ name: "mcp_github_list_issues" }, "github", ["other_tool"])).toBe(false);
-    expect(
-      matchToolCall(
-        { name: "call_mcp_tool", args: { ServerName: "chronicle", ToolName: "search_history" } },
-        "chronicle",
-        ["search_history"],
-      ),
-    ).toBe(true);
-
-    const latestMemSteps = mem.getSteps("mem-sess-1", { turnIndex: -1 });
-    expect(latestMemSteps.map((s) => s.turnIndex)).toEqual([2]);
-
+  it("filters SqliteHistoryStore sessions by role/hasErrors and queries steps with tool/server filters and negative turnIndex", () => {
     const sqlite = new SqliteHistoryStore(":memory:");
     try {
+      const s1 = makeSession("sql-sess-1", { role: "Reviewer", errorCount: 2 });
+      const s2 = makeSession("sql-sess-2", { role: "Builder", errorCount: 0 });
+      const qVec = new Float32Array(EMBEDDING_DIMENSION).fill(0.1);
+      const turns = [
+        makeTurn(1, { errorCount: 1, turnVector: qVec }),
+        makeTurn(2, { errorCount: 0, turnVector: qVec }),
+      ];
+      const steps: StepData[] = [
+        {
+          stepIndex: 0,
+          turnIndex: 1,
+          category: "execution",
+          type: "MCP_TOOL",
+          kind: "mcp",
+          toolName: "github/list_issues",
+          serverName: "github",
+          status: "DONE",
+        },
+        {
+          stepIndex: 1,
+          turnIndex: 2,
+          category: "execution",
+          type: "MCP_TOOL",
+          kind: "mcp",
+          toolName: "chronicle/search_history",
+          serverName: "chronicle",
+          status: "ERROR",
+        },
+      ];
       sqlite.saveSession(s1, turns, steps);
-      const latestSqlSteps = sqlite.getSteps("mem-sess-1", { turnIndex: -1 });
+      sqlite.saveSession(s2, [makeTurn(1, { errorCount: 0, turnVector: qVec })], []);
+
+      expect(sqlite.searchTurnsVector(qVec, 10, { filter: { role: "review" } }).length).toBeGreaterThan(0);
+      expect(sqlite.searchTurnsVector(qVec, 10, { filter: { hasErrors: true } }).map((r) => r.sessionId)).toEqual([
+        "sql-sess-1",
+      ]);
+      expect(sqlite.searchTurnsVector(qVec, 10, { filter: { hasErrors: false } }).length).toBeGreaterThan(0);
+
+      expect(sqlite.getSteps("sql-sess-1", { serverName: "github", toolName: ["github/list_issues"] })).toHaveLength(1);
+      expect(sqlite.getSteps("sql-sess-1", { serverName: "chronicle", status: "ERROR" })).toHaveLength(1);
+
+      const latestSqlSteps = sqlite.getSteps("sql-sess-1", { turnIndex: -1 });
       expect(latestSqlSteps.map((s) => s.turnIndex)).toEqual([2]);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("serves getSessionDetailsFromDb and handleCallToolRequest('get_session_details') from SqliteHistoryStore without getDb()", async () => {
+    const sqlite = new SqliteHistoryStore(":memory:");
+    try {
+      sqlite.saveSession(makeSession("parent-det", { title: "Parent Session" }), [makeTurn(1)], []);
+      sqlite.saveSession(
+        makeSession("target-det", {
+          title: "Target Detail Session",
+          parentId: "parent-det",
+          rootId: "parent-det",
+          depth: 1,
+        }),
+        [makeTurn(1)],
+        [
+          {
+            stepIndex: 1,
+            turnIndex: 1,
+            stepOrder: 1,
+            category: "user",
+            type: "USER_INPUT",
+            status: "DONE",
+            content: "Inspect target detail session",
+            createdAt: 1700000001000,
+          },
+          {
+            stepIndex: 2,
+            turnIndex: 1,
+            stepOrder: 2,
+            category: "execution",
+            type: "MCP_TOOL",
+            kind: "mcp",
+            toolName: "list_sessions",
+            serverName: "chronicle",
+            status: "DONE",
+            content: "Executed list_sessions",
+            createdAt: 1700000002000,
+          },
+        ],
+      );
+      sqlite.saveSession(
+        makeSession("child-det", {
+          title: "Child Subagent",
+          parentId: "target-det",
+          rootId: "parent-det",
+          depth: 2,
+        }),
+        [makeTurn(1)],
+        [],
+      );
+      setStore(sqlite);
+
+      const details = await getSessionDetailsFromDb("target-det", { includeToolCalls: true });
+      expect(details).not.toBeNull();
+      expect(details.id).toBe("target-det");
+      expect(details.parent_id).toBe("parent-det");
+      expect(details.steps.length).toBeGreaterThan(0);
+      const convStep = details.steps.find((s: any) => s.step_index === 1);
+      expect(convStep?.conversation_step_index).toBe(1);
+
+      const toolRes = await handleCallToolRequest("get_session_details", {
+        sessionId: "target-det",
+        includeToolCalls: true,
+      });
+      expect(toolRes.isError).not.toBe(true);
+      const mdText: string = toolRes.content[0].text;
+      expect(mdText).toContain("Parent Session");
+      expect(mdText).toContain("Subagents Spawned");
+      expect(mdText).toContain("Child Subagent");
+      expect(mdText).toContain("Inspect target detail session");
     } finally {
       sqlite.close();
     }
@@ -252,6 +265,8 @@ describe("Edge-Case Coverage Contracts", () => {
 
       const legacyRes = await searchHistory(vec, 5);
       expect(Array.isArray(legacyRes)).toBe(true);
+      expect(legacyRes.length).toBe(1);
+      expect(legacyRes[0]).toMatchObject({ sessionId: "search-edge-1", stepIndex: 1 });
 
       setEmbeddingClient({
         embed: async () => {

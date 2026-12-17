@@ -5,7 +5,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import type { PerToolStat, SessionData, StepData, TurnData } from "../adapters/types.js";
-import { type HistoryStore, InMemoryHistoryStore, initDatabaseSchema, SqliteHistoryStore, setStore } from "../db.js";
+import { type HistoryStore, initDatabaseSchema, SqliteHistoryStore, setStore } from "../db.js";
 import { EMBEDDING_DIMENSION } from "../embeddings.js";
 import { handleListSessions } from "../index.js";
 import { buildNormalizedPathLikeClause, type NormalizedPathColumn, parseTimeRange } from "../storage/filters.js";
@@ -576,11 +576,13 @@ function runTestSuite(name: string, storeFactory: () => HistoryStore) {
       store.saveSession(grandchild);
 
       // 1. Direct artifacts only
-      const rootDirect = store.getArtifacts("sess-root-art", false);
+      const rootDirect = store.getArtifactDescriptors("sess-root-art", false).map((d) => d.filename);
       assert.deepStrictEqual(rootDirect, ["brain/root/prd.md"]);
 
       // 2. Subtree artifacts (recursive, deduplicated)
-      const rootSubtree = store.getArtifacts("sess-root-art", true);
+      const rootSubtree = Array.from(
+        new Set(store.getArtifactDescriptors("sess-root-art", true).map((d) => d.filename)),
+      );
       assert.strictEqual(rootSubtree.length, 4);
       assert.ok(rootSubtree.includes("brain/root/prd.md"));
       assert.ok(rootSubtree.includes("brain/child/plan.md"));
@@ -683,54 +685,6 @@ function runTestSuite(name: string, storeFactory: () => HistoryStore) {
       assert.strictEqual(report.thrashingTools.length, 1);
       assert.strictEqual(report.thrashingTools[0].toolName, "patch_file");
       assert.strictEqual(report.thrashingTools[0].consecutiveFailures, 3);
-
-      store.close();
-    });
-
-    it("should support transitional compatibility shims without throwing", () => {
-      const store = storeFactory();
-
-      const session: SessionData = {
-        id: "sess-compat",
-        adapter: "antigravity",
-        title: "Compat Session",
-        projectPath: "d:/projects/compat",
-        createdAt: 1700000000000,
-        firstPrompt: "init",
-        secondPrompt: "",
-        chunks: [
-          { stepIndex: 0, text: "Chunk 0 text" },
-          { stepIndex: 1, text: "Chunk 1 text" },
-        ],
-        steps: [
-          {
-            stepIndex: 0,
-            type: "USER_INPUT",
-            source: "USER_EXPLICIT",
-            status: "DONE",
-            content: "init",
-          },
-        ],
-      };
-
-      // Call legacy save
-      store.save(session, {
-        summary: [0.5, 0.5],
-        chunks: new Map([
-          [0, [1.0, 0.0]],
-          [1, [0.0, 1.0]],
-        ]),
-      });
-
-      // Call legacy query
-      const queryRes = store.query({ sessionId: "sess-compat", includeSteps: true });
-      assert.strictEqual(queryRes.sessions.length, 1);
-      assert.strictEqual(queryRes.sessions[0].id, "sess-compat");
-      assert.strictEqual(queryRes.steps.length, 1);
-
-      // Call legacy search
-      const searchRes = store.search([1.0, 0.0], 5);
-      assert.ok(searchRes.length > 0);
 
       store.close();
     });
@@ -960,10 +914,7 @@ function runTestSuite(name: string, storeFactory: () => HistoryStore) {
   });
 }
 
-// 1. Run test suite against InMemoryHistoryStore
-runTestSuite("InMemoryHistoryStore", () => new InMemoryHistoryStore());
-
-// 2. Run test suite against SqliteHistoryStore
+// Run test suite against SqliteHistoryStore
 const tempDbDir = path.join(os.tmpdir(), "chronicle-mcp-tests-" + Date.now());
 if (!fs.existsSync(tempDbDir)) {
   fs.mkdirSync(tempDbDir, { recursive: true });
