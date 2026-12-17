@@ -9,7 +9,13 @@ import type {
   TurnData,
 } from "../adapters/types.js";
 
-export type { OpenDatabaseOptions } from "./pragmas.js";
+import type { OpenDatabaseOptions } from "./pragmas.js";
+
+export type { OpenDatabaseOptions };
+
+export interface SqliteHistoryStoreOptions extends OpenDatabaseOptions {
+  sq8Threshold?: number;
+}
 
 export interface ListSessionsOptions {
   projectPath?: string;

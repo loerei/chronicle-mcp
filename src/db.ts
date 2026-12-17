@@ -17,6 +17,7 @@ export {
   type SearchHistoryFilter,
   type SearchResult,
   type SessionSaveBatchItem,
+  type SqliteHistoryStoreOptions,
   type StepCategory,
   type StepSortMode,
   type TurnEmbeddingMeta,
