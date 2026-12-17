@@ -16,6 +16,7 @@ import type {
   TurnData,
 } from "./adapters/types.js";
 import { blobToVector, cosineSimilarityFloat32, EMBEDDING_DIMENSION, vectorToBlob } from "./embeddings.js";
+import { runMigrations } from "./storage/migrations.js";
 import { closeDatabase, type OpenDatabaseOptions, openDatabase } from "./storage/pragmas.js";
 
 export type { OpenDatabaseOptions } from "./storage/pragmas.js";
@@ -555,6 +556,8 @@ export function getStore(): HistoryStore {
 }
 
 export function initDatabaseSchema(db: DatabaseSync): void {
+  runMigrations(db);
+
   db.exec(`
     CREATE TABLE IF NOT EXISTS sessions (
       id TEXT PRIMARY KEY,
