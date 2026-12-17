@@ -1,5 +1,4 @@
 import type { DatabaseSync, StatementSync } from "node:sqlite";
-import { getAntigravityAdapter } from "../adapters/Antigravity.js";
 import type {
   ArtifactDescriptor,
   PerToolStat,
@@ -26,6 +25,7 @@ import { decodePayload, encodePayload } from "./payload-codec.js";
 import { closeDatabase, type OpenDatabaseOptions, openDatabase } from "./pragmas.js";
 import {
   type FTSSearchResult,
+  type GetSessionRelationshipOptions,
   type GetStepsOptions,
   type GetTurnsOptions,
   type HistoryStore,
@@ -1161,12 +1161,15 @@ export class SqliteHistoryStore implements HistoryStore {
 
   getSessionRelationship(
     sessionId: string,
-    maxDepth = 3,
-    includeAncestors = true,
-    includeMandate = false,
+    options: GetSessionRelationshipOptions = {},
   ): SessionRelationshipResult | null {
     const current = this.getSession(sessionId);
     if (!current) return null;
+
+    const maxDepth = options.maxDepth ?? 3;
+    const includeAncestors = options.includeAncestors ?? true;
+    const includeMandate = options.includeMandate ?? false;
+    const inboxProvider = options.inboxProvider;
 
     const effectiveMaxDepth = Math.min(Math.max(1, maxDepth || 3), 10);
 
@@ -1194,8 +1197,11 @@ export class SqliteHistoryStore implements HistoryStore {
       if (includeMandate && row.first_prompt) {
         node.mandate = row.first_prompt;
       }
-      if (row.adapter === "antigravity") {
-        node.inbox = getAntigravityAdapter().getInbox(row.id);
+      if (inboxProvider) {
+        const inbox = inboxProvider(row.id, row.adapter);
+        if (inbox !== undefined) {
+          node.inbox = inbox;
+        }
       }
       return node;
     };
@@ -1295,7 +1301,7 @@ export class SqliteHistoryStore implements HistoryStore {
       ...(includeMandate && current.firstPrompt ? { mandate: current.firstPrompt } : {}),
       artifacts: current.artifacts,
       lifecycle: current.lifecycle || { status: "completed", hasTurnCompletion: true },
-      inbox: current.adapter === "antigravity" ? getAntigravityAdapter().getInbox(current.id) : undefined,
+      inbox: inboxProvider ? inboxProvider(current.id, current.adapter) : undefined,
     };
 
     return {

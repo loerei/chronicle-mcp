@@ -458,7 +458,11 @@ function runTestSuite(name: string, storeFactory: () => HistoryStore) {
       });
 
       // Verify includeMandate: true restores mandate
-      const relChild2WithMandate = store.getSessionRelationship("child-2", 3, true, true);
+      const relChild2WithMandate = store.getSessionRelationship("child-2", {
+        maxDepth: 3,
+        includeAncestors: true,
+        includeMandate: true,
+      });
       assert.strictEqual(relChild2WithMandate?.current.mandate, "Implement SQLite 2-layer DDL");
       assert.strictEqual(relChild2WithMandate?.children[0].mandate, "Setup FTS5 triggers and ranking");
       assert.strictEqual(relChild2WithMandate?.parent?.mandate, "Coordinate tickets 1 to 6");
@@ -473,7 +477,11 @@ function runTestSuite(name: string, storeFactory: () => HistoryStore) {
       assert.strictEqual(relGrand?.ancestors[1].id, "child-2");
 
       // Verify includeAncestors: false does NOT leak turns/steps and preserves rootSessionId
-      const relWithoutAncestors = store.getSessionRelationship("grandchild-1", 3, false, false);
+      const relWithoutAncestors = store.getSessionRelationship("grandchild-1", {
+        maxDepth: 3,
+        includeAncestors: false,
+        includeMandate: false,
+      });
       assert.ok(relWithoutAncestors);
       assert.strictEqual(relWithoutAncestors?.ancestors.length, 0);
       assert.strictEqual(relWithoutAncestors?.rootSessionId, "root-sess");
@@ -1354,7 +1362,7 @@ describe("SqliteHistoryStore Regression Tests & EXPLAIN QUERY PLAN", () => {
     expect(store.getSession("B")?.depth).toBe(2);
 
     // getSessionRelationship must terminate and deduplicate nodes
-    const rel = store.getSessionRelationship("A", 5, true);
+    const rel = store.getSessionRelationship("A", { maxDepth: 5, includeAncestors: true });
     expect(rel).not.toBeNull();
     expect(rel?.ancestors.map((a) => a.id)).toEqual(["B"]);
     expect(rel?.children.map((c) => c.id)).toEqual(["B"]);

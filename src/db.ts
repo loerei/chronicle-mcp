@@ -8,6 +8,7 @@ export { computeTurnTextHash, initDatabaseSchema } from "./storage/migrations.js
 export { SqliteHistoryStore } from "./storage/SqliteHistoryStore.js";
 export {
   type FTSSearchResult,
+  type GetSessionRelationshipOptions,
   type GetStepsOptions,
   type GetTurnsOptions,
   type HistoryStore,

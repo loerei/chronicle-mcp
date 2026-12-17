@@ -1,6 +1,7 @@
 import type {
   ArtifactDescriptor,
   SessionData,
+  SessionInbox,
   SessionRelationshipResult,
   StepData,
   ToolUsageReport,
@@ -113,6 +114,13 @@ export interface SessionSaveBatchItem {
   steps?: StepData[];
 }
 
+export interface GetSessionRelationshipOptions {
+  maxDepth?: number;
+  includeAncestors?: boolean;
+  includeMandate?: boolean;
+  inboxProvider?: (sessionId: string, adapter: string) => SessionInbox | undefined;
+}
+
 export interface HistoryStore {
   saveSession(session: SessionData, turns?: TurnData[], steps?: StepData[]): void;
   saveSessions(items: readonly SessionSaveBatchItem[]): void;
@@ -123,12 +131,7 @@ export interface HistoryStore {
   getSteps(sessionId: string, options?: GetStepsOptions): StepData[];
   getStepsForTurns(sessionId: string, turnIndices: number[], options?: GetStepsOptions): Map<number, StepData[]>;
   getSubtreeSessionIds(sessionId: string): string[];
-  getSessionRelationship(
-    sessionId: string,
-    maxDepth?: number,
-    includeAncestors?: boolean,
-    includeMandate?: boolean,
-  ): SessionRelationshipResult | null;
+  getSessionRelationship(sessionId: string, options?: GetSessionRelationshipOptions): SessionRelationshipResult | null;
   getArtifactDescriptors(sessionId: string, includeSubtree?: boolean, artifactName?: string): ArtifactDescriptor[];
   getToolUsageStats(options?: ToolUsageStatsOptions): ToolUsageReport;
   getSessionLogStats(): Map<string, { logMtime: number; logSize: number }>;

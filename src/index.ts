@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js"; // NOSONAR
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { getAntigravityAdapter } from "./adapters/Antigravity.js";
 import { ADAPTERS } from "./adapters/index.js";
 import type { SessionRelationshipNode, SessionRelationshipResult, TurnData } from "./adapters/types.js";
 import { getStore, type StepCategory } from "./db.js";
@@ -402,6 +403,11 @@ export function getMcpToolDefinitions(): any[] {
             type: "boolean",
             description: "Include raw initial prompt mandate for nodes (default: false to save tokens).",
             default: false,
+          },
+          includeInbox: {
+            type: "boolean",
+            description:
+              "Include Antigravity inbox messages (defaults to true when detailLevel is 'full', false otherwise)",
           },
           format: {
             type: "string",
@@ -1218,10 +1224,18 @@ export async function handleGetSessionRelationship(args: any): Promise<any> {
     const includeMandate = args?.includeMandate === true;
     const format = args?.format === "json" ? "json" : "compact";
     const detailLevel = args?.detailLevel === "full" ? "full" : "compact";
+    const includeInbox = args?.includeInbox === true || (args?.includeInbox !== false && detailLevel === "full");
     const outputPath = typeof args?.output === "string" ? args.output : undefined;
 
     const store = getStore();
-    const rel = store.getSessionRelationship(sessionId, maxDepth, includeAncestors, includeMandate);
+    const rel = store.getSessionRelationship(sessionId, {
+      maxDepth,
+      includeAncestors,
+      includeMandate,
+      inboxProvider: includeInbox
+        ? (id, adapter) => (adapter === "antigravity" ? getAntigravityAdapter().getInbox(id) : undefined)
+        : undefined,
+    });
 
     if (!rel) {
       return {
