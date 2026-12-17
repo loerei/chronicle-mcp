@@ -14,7 +14,13 @@ import type {
   TurnData,
 } from "../adapters/types.js";
 import { blobToVector, cosineSimilarityFloat32, EMBEDDING_DIMENSION, vectorToBlob } from "../embeddings.js";
-import { applySqliteTurnFilters, buildStepFilterClauses, parseTimeRange, sanitizeFts5Query } from "./filters.js";
+import {
+  applySqliteTurnFilters,
+  buildNormalizedPathLikeClause,
+  buildStepFilterClauses,
+  parseTimeRange,
+  sanitizeFts5Query,
+} from "./filters.js";
 import { computeTurnTextHash, initDatabaseSchema } from "./migrations.js";
 import { decodePayload, encodePayload } from "./payload-codec.js";
 import { closeDatabase, type OpenDatabaseOptions, openDatabase } from "./pragmas.js";
@@ -142,8 +148,9 @@ export function buildListSessionsSql(
   }
 
   if (resolvedProjectPath !== undefined) {
-    where.push("LOWER(s.project_path) LIKE ?");
-    params.push(`%${resolvedProjectPath.toLowerCase()}%`);
+    const { clause, param } = buildNormalizedPathLikeClause("s.project_path", resolvedProjectPath);
+    where.push(clause);
+    params.push(param);
   }
 
   if (options.hasErrors === true) {
@@ -1107,8 +1114,9 @@ export class SqliteHistoryStore implements HistoryStore {
     }
 
     if (resolvedProjectPath !== undefined) {
-      subWhere.push("LOWER(project_path) LIKE ?");
-      subParams.push(`%${resolvedProjectPath.toLowerCase()}%`);
+      const { clause, param } = buildNormalizedPathLikeClause("project_path", resolvedProjectPath);
+      subWhere.push(clause);
+      subParams.push(param);
     }
 
     if (options.timeRange !== undefined) {

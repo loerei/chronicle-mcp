@@ -1,5 +1,32 @@
 import type { GetStepsOptions, SearchHistoryFilter } from "./types.js";
 
+export type NormalizedPathColumn = "file_path" | "s.project_path" | "project_path";
+
+const NORMALIZED_PATH_COLUMN_SQL: Record<NormalizedPathColumn, string> = {
+  file_path: "file_path",
+  "s.project_path": "s.project_path",
+  project_path: "project_path",
+};
+
+export function escapeLikePattern(input: string): string {
+  return input.replace(/[\\%_]/g, "\\$&");
+}
+
+export function buildNormalizedPathLikeClause(
+  columnExpr: NormalizedPathColumn,
+  value: string,
+): { clause: string; param: string } {
+  if (!Object.hasOwn(NORMALIZED_PATH_COLUMN_SQL, columnExpr)) {
+    throw new RangeError(`Unsupported normalized path column: ${String(columnExpr)}`);
+  }
+  const safeColumn = NORMALIZED_PATH_COLUMN_SQL[columnExpr];
+  const normalized = value.replaceAll("\\", "/").toLowerCase();
+  return {
+    clause: `REPLACE(LOWER(${safeColumn}), char(92), '/') LIKE ? ESCAPE '\\'`,
+    param: `%${escapeLikePattern(normalized)}%`,
+  };
+}
+
 export function buildStepFilterClauses(options: GetStepsOptions, sql: string, params: unknown[]): string {
   if (options.category !== undefined) {
     sql += ` AND category = ?`;
@@ -14,8 +41,9 @@ export function buildStepFilterClauses(options: GetStepsOptions, sql: string, pa
     params.push(options.status);
   }
   if (options.filePath !== undefined) {
-    sql += ` AND REPLACE(LOWER(file_path), char(92), '/') LIKE ?`;
-    params.push(`%${options.filePath.replaceAll("\\", "/").toLowerCase()}%`);
+    const { clause, param } = buildNormalizedPathLikeClause("file_path", options.filePath);
+    sql += ` AND ${clause}`;
+    params.push(param);
   }
   if (options.toolName !== undefined) {
     if (Array.isArray(options.toolName)) {
@@ -45,13 +73,14 @@ export function applySqliteTurnFilters(
   params: unknown[],
 ): string {
   if (resolvedProjectPath !== undefined) {
-    sql += " AND LOWER(s.project_path) LIKE ?";
-    params.push(`%${resolvedProjectPath.toLowerCase()}%`);
+    const { clause, param } = buildNormalizedPathLikeClause("s.project_path", resolvedProjectPath);
+    sql += ` AND ${clause}`;
+    params.push(param);
   }
 
   if (filter?.role !== undefined) {
-    sql += " AND LOWER(s.role) LIKE ?";
-    params.push(`%${filter.role.toLowerCase()}%`);
+    sql += ` AND LOWER(s.role) LIKE ? ESCAPE '\\'`;
+    params.push(`%${escapeLikePattern(filter.role.toLowerCase())}%`);
   }
 
   if (filter?.hasErrors === true) {
@@ -107,27 +136,121 @@ export function sanitizeFts5Query(queryText: string, onlyUserPrompts = false): s
   return quotedTokens.join(" ");
 }
 
-export function parseTimeRange(timeRange: string): { start: number | null; end: number | null } | null {
-  const parts = timeRange.split(":");
-  if (parts.length !== 2) return null;
-  const parseVal = (val: string): number | null => {
-    const trimmed = val.trim();
-    if (!trimmed) return null;
-    if (/^\d+$/.test(trimmed)) {
-      const num = Number.parseInt(trimmed, 10);
-      if (num >= 1000000000 && num <= 9999999999) {
-        return num * 1000;
+const SINGLE_ISO_DATETIME_RE = /^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:[Zz]|[+-]\d{2}:?\d{2})?$/;
+const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const ISO_DATETIME_PARTS_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(?:([Zz])|([+-])(\d{2}):?(\d{2}))?$/;
+const BOUND_TOKEN_PATTERN =
+  "(?:\\d+|\\d{4}-\\d{2}-\\d{2}(?:[Tt ]\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d{1,9})?)?(?:[Zz]|[+-]\\d{2}:?\\d{2})?)?)";
+const COLON_RANGE_RE = new RegExp(`^(${BOUND_TOKEN_PATTERN})?\\s*:\\s*(${BOUND_TOKEN_PATTERN})?$`);
+
+function invalidTimeRangeError(input: string, detail?: string): Error {
+  const suffix = detail ? `: ${detail}.` : ".";
+  return new Error(
+    `Invalid timeRange "${input}"${suffix} Expected ISO-8601 range separated by ".." or ":" (e.g., "2026-06-20..2026-06-22").`,
+  );
+}
+
+function validateCalendarDate(y: number, m: number, d: number, datePart: string, originalInput: string): void {
+  if (m < 1 || m > 12 || d < 1 || d > 31) {
+    throw invalidTimeRangeError(originalInput);
+  }
+  const canonical = new Date(Date.UTC(y, m - 1, d));
+  if (Number.isNaN(canonical.getTime()) || !canonical.toISOString().startsWith(datePart)) {
+    throw invalidTimeRangeError(originalInput);
+  }
+}
+
+function parseTimeRangeBound(raw: string, isEnd: boolean, originalInput: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  if (/^\d+$/.test(trimmed)) {
+    const num = Number(trimmed);
+    if (!Number.isSafeInteger(num)) {
+      throw invalidTimeRangeError(originalInput);
+    }
+    if (num >= 1000000000 && num <= 9999999999) {
+      return num * 1000;
+    }
+    return num;
+  }
+
+  const dateOnlyMatch = DATE_ONLY_RE.exec(trimmed);
+  if (dateOnlyMatch) {
+    const y = Number(dateOnlyMatch[1]);
+    const m = Number(dateOnlyMatch[2]);
+    const d = Number(dateOnlyMatch[3]);
+    validateCalendarDate(y, m, d, trimmed, originalInput);
+    return isEnd ? Date.UTC(y, m - 1, d, 23, 59, 59, 999) : Date.UTC(y, m - 1, d, 0, 0, 0, 0);
+  }
+
+  const isoMatch = ISO_DATETIME_PARTS_RE.exec(trimmed);
+  if (isoMatch) {
+    const datePart = `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+    const y = Number(isoMatch[1]);
+    const m = Number(isoMatch[2]);
+    const d = Number(isoMatch[3]);
+    const hh = Number(isoMatch[4]);
+    const mm = Number(isoMatch[5]);
+    const ss = isoMatch[6] !== undefined ? Number(isoMatch[6]) : 0;
+    if (hh > 23 || mm > 59 || ss > 59) {
+      throw invalidTimeRangeError(originalInput);
+    }
+    if (isoMatch[10] !== undefined && isoMatch[11] !== undefined) {
+      const tzH = Number(isoMatch[10]);
+      const tzM = Number(isoMatch[11]);
+      if (tzH > 23 || tzM > 59) {
+        throw invalidTimeRangeError(originalInput);
       }
-      return num;
     }
-    const date = new Date(trimmed);
-    if (!Number.isNaN(date.getTime())) {
-      return date.getTime();
+    validateCalendarDate(y, m, d, datePart, originalInput);
+    const parsed = Date.parse(trimmed.replace(" ", "T"));
+    if (Number.isNaN(parsed)) {
+      throw invalidTimeRangeError(originalInput);
     }
+    return parsed;
+  }
+
+  throw invalidTimeRangeError(originalInput);
+}
+
+export function parseTimeRange(timeRange: string): { start: number | null; end: number | null } | null {
+  if (!timeRange?.trim()) {
     return null;
-  };
-  return {
-    start: parseVal(parts[0]),
-    end: parseVal(parts[1]),
-  };
+  }
+  const trimmed = timeRange.trim();
+  let rawStart: string;
+  let rawEnd: string;
+
+  if (trimmed.includes("..")) {
+    const parts = trimmed.split("..");
+    if (parts.length !== 2) {
+      throw invalidTimeRangeError(timeRange);
+    }
+    rawStart = parts[0];
+    rawEnd = parts[1];
+  } else {
+    if (SINGLE_ISO_DATETIME_RE.test(trimmed)) {
+      throw invalidTimeRangeError(timeRange);
+    }
+    const match = COLON_RANGE_RE.exec(trimmed);
+    if (!match) {
+      throw invalidTimeRangeError(timeRange);
+    }
+    rawStart = match[1] ?? "";
+    rawEnd = match[2] ?? "";
+  }
+
+  const start = parseTimeRangeBound(rawStart, false, timeRange);
+  const end = parseTimeRangeBound(rawEnd, true, timeRange);
+
+  if (start === null && end === null) {
+    throw invalidTimeRangeError(timeRange);
+  }
+  if (start !== null && end !== null && start > end) {
+    throw invalidTimeRangeError(timeRange, "start must be less than or equal to end");
+  }
+
+  return { start, end };
 }
