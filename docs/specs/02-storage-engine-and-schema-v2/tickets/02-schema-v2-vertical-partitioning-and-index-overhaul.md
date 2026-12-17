@@ -104,7 +104,7 @@ Define the clean Schema V2 DDL (`user_version = 1`), canonical zstd payload code
       ```
     - Exact index set (exported as a shared V2 index DDL helper used by both `schema.ts` fresh initialization and `migrations.ts` V1->V2 migration): `idx_sessions_active`, `idx_sessions_created`, `idx_sessions_parent`, `idx_sessions_root`, `idx_sessions_id_lower` (`CREATE INDEX IF NOT EXISTS idx_sessions_id_lower ON sessions(LOWER(id));`), `idx_sessions_log_stats`, `idx_steps_session_turn`, `idx_steps_exec_stats`, `idx_steps_exec_err`, `idx_steps_subagent` (partial `WHERE subagent_session_id IS NOT NULL`). Drops all 7 unused/bloated legacy indexes.
 
-- [ ] 2. **Implement V1->V2 migration (`version: 1`) and `computeTurnTextHash` in `src/storage/migrations.ts`**:
+- [x] 2. **Implement V1->V2 migration (`version: 1`) and `computeTurnTextHash` in `src/storage/migrations.ts`**:
   - **Files:** **[MODIFY]** [src/storage/migrations.ts](file:///d:/Projects/chronicle-mcp/src/storage/migrations.ts), **[MODIFY]** [src/db.ts](file:///d:/Projects/chronicle-mcp/src/db.ts)
   - Export canonical pure helper `computeTurnTextHash(userPrompt: string, assistantResponse?: string | null): string` (SHA-256 hex of `${userPrompt}\0${assistantResponse ?? ""}`) from `src/storage/migrations.ts` (and re-export via `src/db.ts`).
   - Have `initDatabaseSchema(db)` delegate directly to `runMigrations(db)` so `src/__tests__/HistoryStore.test.ts:971-1011` remains green unmodified.
@@ -147,7 +147,7 @@ Define the clean Schema V2 DDL (`user_version = 1`), canonical zstd payload code
        });
        ```
 
-- [ ] 3. **Update `SqliteHistoryStore` SQL methods directly for Schema V2**:
+- [x] 3. **Update `SqliteHistoryStore` SQL methods directly for Schema V2**:
   - **Files:** **[MODIFY]** [src/storage/types.ts](file:///d:/Projects/chronicle-mcp/src/storage/types.ts), **[MODIFY]** [src/storage/SqliteHistoryStore.ts](file:///d:/Projects/chronicle-mcp/src/storage/SqliteHistoryStore.ts)
   - Add `includePayloads?: boolean` (default `true` for full backward compatibility) to `GetStepsOptions` in `src/storage/types.ts`. In `SqliteHistoryStore.getSteps` and `SqliteHistoryStore.getStepsForTurns`, when `options.includePayloads === false`, query `SELECT st.*, sp.error_message FROM transcript_steps st LEFT JOIN step_payloads sp ON sp.step_id = st.id ...` and skip selecting/decompressing `content_z`, `thinking_z`, `tool_args_z`, and `tool_result_z` (leaving `content`, `thinking`, `toolArgs`, and `toolResult` as `undefined` while preserving `errorMessage` and all hot metadata columns).
   - Update `saveSession`, `getSession`, `getTurns`, `getSteps`, `getStepsForTurns`, `listSessions`, `getToolUsageStats`, `searchTurnsFTS`, and `searchTurnsVector` directly in `src/storage/SqliteHistoryStore.ts` to read/write Schema V2 tables and framed zstd `step_payloads`:

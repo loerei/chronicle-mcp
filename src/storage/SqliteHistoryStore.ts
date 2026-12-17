@@ -15,7 +15,8 @@ import type {
 } from "../adapters/types.js";
 import { blobToVector, cosineSimilarityFloat32, EMBEDDING_DIMENSION, vectorToBlob } from "../embeddings.js";
 import { applySqliteTurnFilters, buildStepFilterClauses, parseTimeRange, sanitizeFts5Query } from "./filters.js";
-import { initDatabaseSchema } from "./migrations.js";
+import { computeTurnTextHash, initDatabaseSchema } from "./migrations.js";
+import { decodePayload, encodePayload } from "./payload-codec.js";
 import { closeDatabase, type OpenDatabaseOptions, openDatabase } from "./pragmas.js";
 import type {
   FTSSearchResult,
@@ -32,9 +33,12 @@ import type {
   VectorSearchResult,
 } from "./types.js";
 
-export function normalizeTurnVector(vector?: Float32Array | number[]): Buffer {
+export function normalizeTurnVector(vector: Float32Array | number[]): Buffer {
   if (!vector || vector.length === 0) {
-    return vectorToBlob(new Float32Array(EMBEDDING_DIMENSION));
+    throw new RangeError("Turn vector must be non-empty");
+  }
+  if (vector.length > EMBEDDING_DIMENSION) {
+    throw new RangeError(`Turn vector length (${vector.length}) exceeds maximum dimension (${EMBEDDING_DIMENSION})`);
   }
   if (vector.length === EMBEDDING_DIMENSION) {
     return vectorToBlob(vector);
@@ -62,6 +66,22 @@ export function normalizeQueryVector(queryVector: Float32Array | Buffer | number
   return padded;
 }
 
+function decodeStepPayloadColumn(
+  row: { session_id: string; turn_index: number; step_order: number },
+  column: "content_z" | "thinking_z" | "tool_args_z" | "tool_result_z",
+  value: Uint8Array | Buffer | null | undefined,
+): string | undefined {
+  try {
+    return decodePayload(value) ?? undefined;
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Failed to decode step_payloads.${column} (session_id=${row.session_id}, turn_index=${row.turn_index}, step_order=${row.step_order}): ${detail}`,
+      { cause: err },
+    );
+  }
+}
+
 export function mapRowToStepData(r: any): StepData {
   return {
     stepIndex: r.step_index,
@@ -71,20 +91,134 @@ export function mapRowToStepData(r: any): StepData {
     type: r.type ?? undefined,
     kind: r.kind ?? undefined,
     status: r.status,
-    content: r.content ?? undefined,
-    thinking: r.thinking ?? undefined,
+    content: decodeStepPayloadColumn(r, "content_z", r.content_z),
+    thinking: decodeStepPayloadColumn(r, "thinking_z", r.thinking_z),
     toolName: r.tool_name ?? undefined,
     serverName: r.server_name ?? undefined,
     filePath: r.file_path ?? undefined,
     exitCode: r.exit_code ?? undefined,
     errorMessage: r.error_message ?? undefined,
-    toolArgs: r.tool_args ?? undefined,
-    toolResult: r.tool_result ?? undefined,
+    toolArgs: decodeStepPayloadColumn(r, "tool_args_z", r.tool_args_z),
+    toolResult: decodeStepPayloadColumn(r, "tool_result_z", r.tool_result_z),
     toolDurationMs: r.tool_duration_ms ?? undefined,
     subagentSessionId: r.subagent_session_id ?? undefined,
     createdAt: r.created_at,
     isUndone: r.is_undone === 1,
+    inputTokens: r.input_tokens ?? undefined,
+    cacheReadTokens: r.cache_read_tokens ?? undefined,
+    cacheWriteTokens: r.cache_write_tokens ?? undefined,
+    contextTokens: r.context_tokens ?? undefined,
+    thinkingTokens: r.thinking_tokens ?? undefined,
+    outputTokens: r.output_tokens ?? undefined,
+    tokenSource: (r.token_source as StepData["tokenSource"]) ?? undefined,
   };
+}
+
+export function buildListSessionsSql(
+  options: ListSessionsOptions = {},
+  resolvedProjectPath?: string,
+): { sql: string; params: (string | number)[] } {
+  let sql = `SELECT s.* FROM sessions s`;
+  const where: string[] = [];
+  const params: (string | number)[] = [];
+
+  if (options.adapter !== undefined) {
+    where.push("s.adapter = ?");
+    params.push(options.adapter);
+  }
+
+  if (options.parentId !== undefined) {
+    if (options.parentId === "root" || options.parentId === "null") {
+      where.push("s.parent_id IS NULL");
+    } else {
+      where.push("s.parent_id = ?");
+      params.push(options.parentId);
+    }
+  }
+
+  if (options.role !== undefined) {
+    where.push("s.role = ?");
+    params.push(options.role);
+  }
+
+  if (resolvedProjectPath !== undefined) {
+    where.push("LOWER(s.project_path) LIKE ?");
+    params.push(`%${resolvedProjectPath.toLowerCase()}%`);
+  }
+
+  if (options.hasErrors === true) {
+    where.push("s.error_count > 0");
+  } else if (options.hasErrors === false) {
+    where.push("s.error_count = 0");
+  }
+
+  if (options.timeRange !== undefined) {
+    const range = parseTimeRange(options.timeRange);
+    if (range) {
+      if (range.start !== null) {
+        where.push("s.last_active_at >= ?");
+        params.push(range.start);
+      }
+      if (range.end !== null) {
+        where.push("s.last_active_at <= ?");
+        params.push(range.end);
+      }
+    }
+  }
+
+  if (where.length > 0) {
+    sql += ` WHERE ${where.join(" AND ")}`;
+  }
+
+  const sortBy = options.sortBy || "active";
+  sql += sortBy === "created" ? " ORDER BY s.created_at DESC" : " ORDER BY s.last_active_at DESC";
+
+  let limit: number | undefined;
+  if (typeof options.limit === "number" && Number.isFinite(options.limit)) {
+    limit = Math.min(Number.MAX_SAFE_INTEGER, Math.max(1, Math.floor(options.limit)));
+  } else if (options.offset !== undefined) {
+    limit = 10;
+  }
+
+  const offset =
+    typeof options.offset === "number" && Number.isFinite(options.offset)
+      ? Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.floor(options.offset)))
+      : undefined;
+
+  if (limit !== undefined) {
+    sql += " LIMIT ?";
+    params.push(limit);
+  }
+
+  if (offset !== undefined) {
+    sql += " OFFSET ?";
+    params.push(offset);
+  }
+
+  return { sql, params };
+}
+
+export function buildToolUsageStatsSql(sessionSubquery: string): string {
+  return `
+      SELECT
+        COALESCE(st.server_name, 'native') AS server_name,
+        COALESCE(st.tool_name, 'unknown') AS tool_name,
+        COUNT(*) AS total_calls,
+        SUM(CASE WHEN st.status = 'ERROR' THEN 1 ELSE 0 END) AS error_count,
+        SUM(CASE WHEN st.status = 'DONE' THEN 1 ELSE 0 END) AS success_count,
+        CASE
+          WHEN COUNT(*) > 0 THEN ROUND(SUM(CASE WHEN st.status = 'ERROR' THEN 1 ELSE 0 END) * 100.0 / COUNT(*), 1)
+          ELSE 0.0
+        END AS failure_rate,
+        ROUND(AVG(COALESCE(st.tool_duration_ms, 0)), 1) AS avg_duration_ms
+      FROM transcript_steps st INDEXED BY idx_steps_exec_stats
+      WHERE st.session_id IN (${sessionSubquery})
+        AND st.category = 'execution'
+        AND st.is_undone = 0
+        AND st.tool_name IS NOT NULL
+      GROUP BY server_name, tool_name
+      ORDER BY total_calls DESC
+    `;
 }
 
 export function buildToolUsageReport(
@@ -135,7 +269,9 @@ export class SqliteHistoryStore implements HistoryStore {
         session.metadata && Object.keys(session.metadata).length > 0 ? JSON.stringify(session.metadata) : null;
 
       const existing = db
-        .prepare("SELECT parent_id, root_id, depth, title FROM sessions WHERE id = ?")
+        .prepare(
+          "SELECT parent_id, root_id, depth, title, error_count, total_turns, total_steps FROM sessions WHERE id = ?",
+        )
         .get(session.id) as any;
       let effectiveParentId = session.parentId || null;
       if (!effectiveParentId && existing?.parent_id) {
@@ -188,8 +324,13 @@ export class SqliteHistoryStore implements HistoryStore {
           ? Math.max(...stepTimestamps)
           : (session.lastActiveAt ?? session.createdAt ?? Date.now());
 
-      const totalTurns = turns ? turns.length : (session.totalTurns ?? 0);
-      const totalSteps = steps ? steps.length : (session.totalSteps ?? safeSteps.length);
+      const totalTurns = turns !== undefined ? turns.length : (session.totalTurns ?? existing?.total_turns ?? 0);
+      const totalSteps =
+        steps !== undefined ? steps.length : (session.totalSteps ?? existing?.total_steps ?? safeSteps.length);
+      const errorCount =
+        turns !== undefined
+          ? turns.reduce((acc, t) => (!t.isUndone ? acc + (t.errorCount ?? 0) : acc), 0)
+          : (session.errorCount ?? existing?.error_count ?? 0);
       const lifecycleStatus = session.lifecycle?.status ?? "completed";
       const hasTurnCompletion = session.lifecycle?.hasTurnCompletion !== false ? 1 : 0;
       const lastStepIndex = session.lifecycle?.lastStepIndex ?? null;
@@ -199,10 +340,10 @@ export class SqliteHistoryStore implements HistoryStore {
       db.prepare(`
         INSERT INTO sessions (
           id, adapter, title, role, project_path, created_at, last_active_at,
-          parent_id, root_id, depth, total_turns, total_steps, total_tokens,
+          parent_id, root_id, depth, total_turns, total_steps, total_tokens, error_count,
           artifacts, files_touched, first_prompt, metadata, log_mtime, log_size,
           lifecycle_status, has_turn_completion, last_step_index, last_tool_executed
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           adapter = excluded.adapter,
           title = CASE
@@ -222,6 +363,7 @@ export class SqliteHistoryStore implements HistoryStore {
           total_turns = excluded.total_turns,
           total_steps = excluded.total_steps,
           total_tokens = excluded.total_tokens,
+          error_count = excluded.error_count,
           artifacts = CASE
             WHEN excluded.artifacts IS NOT NULL AND excluded.artifacts != '[]'
             THEN excluded.artifacts
@@ -262,6 +404,7 @@ export class SqliteHistoryStore implements HistoryStore {
         totalTurns,
         totalSteps,
         session.totalTokens ?? 0,
+        errorCount,
         artifactsJson,
         filesTouchedJson,
         session.firstPrompt ?? "",
@@ -331,30 +474,32 @@ export class SqliteHistoryStore implements HistoryStore {
       `);
       cascadeDescendantsStmt.run(resolvedRootId || session.id, resolvedDepth, session.id);
 
-      // 5. Insert transcript_turns
+      // 5. Insert transcript_turns and sparse turn_embeddings
       if (turns && turns.length > 0) {
         db.prepare("DELETE FROM transcript_turns WHERE session_id = ?").run(session.id);
 
         const insertTurn = db.prepare(`
           INSERT INTO transcript_turns (
-            session_id, turn_index, user_prompt, assistant_response, turn_summary,
-            turn_text, turn_vector, input_tokens, output_tokens, thinking_tokens,
+            session_id, turn_index, user_prompt, assistant_response,
+            input_tokens, output_tokens, thinking_tokens,
             tool_count, error_count, duration_ms, is_undone, created_at
           )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+
+        const insertEmbedding = db.prepare(`
+          INSERT INTO turn_embeddings (turn_id, model, dim, text_hash, vector)
+          VALUES (?, 'Xenova/all-MiniLM-L6-v2', ?, ?, ?)
         `);
 
         for (const turn of turns) {
-          const vectorBlob = normalizeTurnVector(turn.turnVector);
-
-          insertTurn.run(
+          const userPrompt = turn.userPrompt ?? "";
+          const assistantResponse = turn.assistantResponse ?? null;
+          const info = insertTurn.run(
             session.id,
             turn.turnIndex,
-            turn.userPrompt ?? "",
-            turn.assistantResponse ?? null,
-            turn.turnSummary ?? null,
-            turn.turnText ?? "",
-            vectorBlob,
+            userPrompt,
+            assistantResponse,
             turn.inputTokens ?? 0,
             turn.outputTokens ?? 0,
             turn.thinkingTokens ?? 0,
@@ -364,25 +509,39 @@ export class SqliteHistoryStore implements HistoryStore {
             turn.isUndone ? 1 : 0,
             turn.createdAt ?? session.createdAt ?? Date.now(),
           );
+
+          if (turn.turnVector != null && turn.turnVector.length > 0) {
+            const vectorBlob = normalizeTurnVector(turn.turnVector);
+            const textHash = computeTurnTextHash(userPrompt, assistantResponse);
+            insertEmbedding.run(Number(info.lastInsertRowid), EMBEDDING_DIMENSION, textHash, vectorBlob);
+          }
         }
       }
 
-      // 6. Insert transcript_steps
+      // 6. Insert transcript_steps and sparse zstd step_payloads
       if (steps && steps.length > 0) {
         db.prepare("DELETE FROM transcript_steps WHERE session_id = ?").run(session.id);
 
         const insertStep = db.prepare(`
           INSERT INTO transcript_steps (
             session_id, turn_index, step_index, step_order, category, type, kind,
-            status, content, thinking, tool_name, server_name, file_path,
-            exit_code, error_message, tool_args, tool_result, tool_duration_ms,
-            subagent_session_id, created_at, is_undone
+            status, tool_name, server_name, file_path,
+            exit_code, tool_duration_ms, subagent_session_id, created_at, is_undone,
+            input_tokens, cache_read_tokens, cache_write_tokens, context_tokens,
+            thinking_tokens, output_tokens, token_source
           )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+
+        const insertStepPayload = db.prepare(`
+          INSERT INTO step_payloads (
+            step_id, error_message, content_z, thinking_z, tool_args_z, tool_result_z
+          )
+          VALUES (?, ?, ?, ?, ?, ?)
         `);
 
         for (const step of steps) {
-          insertStep.run(
+          const info = insertStep.run(
             session.id,
             step.turnIndex ?? 1,
             step.stepIndex,
@@ -391,20 +550,45 @@ export class SqliteHistoryStore implements HistoryStore {
             step.type ?? null,
             step.kind ?? null,
             step.status ?? "DONE",
-            step.content ?? null,
-            step.thinking ?? null,
             step.toolName ?? null,
             step.serverName ?? null,
             step.filePath ?? null,
             step.exitCode ?? null,
-            step.errorMessage ?? null,
-            step.toolArgs ?? null,
-            step.toolResult ?? null,
             step.toolDurationMs ?? null,
             step.subagentSessionId ?? null,
             step.createdAt ?? session.createdAt ?? Date.now(),
             step.isUndone ? 1 : 0,
+            step.inputTokens ?? null,
+            step.cacheReadTokens ?? null,
+            step.cacheWriteTokens ?? null,
+            step.contextTokens ?? null,
+            step.thinkingTokens ?? null,
+            step.outputTokens ?? null,
+            step.tokenSource ?? null,
           );
+
+          const errorMessage = step.errorMessage && step.errorMessage.length > 0 ? step.errorMessage : null;
+          const contentZ = encodePayload(step.content);
+          const thinkingZ = encodePayload(step.thinking);
+          const toolArgsZ = encodePayload(step.toolArgs);
+          const toolResultZ = encodePayload(step.toolResult);
+
+          if (
+            errorMessage !== null ||
+            contentZ !== null ||
+            thinkingZ !== null ||
+            toolArgsZ !== null ||
+            toolResultZ !== null
+          ) {
+            insertStepPayload.run(
+              Number(info.lastInsertRowid),
+              errorMessage,
+              contentZ,
+              thinkingZ,
+              toolArgsZ,
+              toolResultZ,
+            );
+          }
         }
       }
 
@@ -458,6 +642,7 @@ export class SqliteHistoryStore implements HistoryStore {
       totalTurns: row.total_turns,
       totalSteps: row.total_steps,
       totalTokens: row.total_tokens,
+      errorCount: row.error_count ?? 0,
       artifacts: row.artifacts ? JSON.parse(row.artifacts) : [],
       filesTouched: row.files_touched ? JSON.parse(row.files_touched) : [],
       firstPrompt: row.first_prompt,
@@ -476,88 +661,12 @@ export class SqliteHistoryStore implements HistoryStore {
   }
 
   listSessions(options: ListSessionsOptions = {}): SessionData[] {
-    let sql = `SELECT s.*, (SELECT COALESCE(SUM(error_count), 0) FROM transcript_turns WHERE session_id = s.id) as error_count FROM sessions s`;
-    const where: string[] = [];
-    const params: any[] = [];
-
-    if (options.adapter !== undefined) {
-      where.push("s.adapter = ?");
-      params.push(options.adapter);
-    }
-
-    if (options.parentId !== undefined) {
-      if (options.parentId === "root" || options.parentId === "null") {
-        where.push("s.parent_id IS NULL");
-      } else {
-        where.push("s.parent_id = ?");
-        params.push(options.parentId);
-      }
-    }
-
-    if (options.role !== undefined) {
-      where.push("s.role = ?");
-      params.push(options.role);
-    }
-
     let resolvedProjectPath = options.projectPath;
     if (resolvedProjectPath === undefined && options.scope === "workspace") {
       resolvedProjectPath = this.getActiveProjectPath();
     }
 
-    if (resolvedProjectPath !== undefined) {
-      where.push("LOWER(s.project_path) LIKE ?");
-      params.push(`%${resolvedProjectPath.toLowerCase()}%`);
-    }
-
-    if (options.hasErrors === true) {
-      where.push("EXISTS (SELECT 1 FROM transcript_turns WHERE session_id = s.id AND error_count > 0)");
-    } else if (options.hasErrors === false) {
-      where.push("NOT EXISTS (SELECT 1 FROM transcript_turns WHERE session_id = s.id AND error_count > 0)");
-    }
-
-    if (options.timeRange !== undefined) {
-      const range = parseTimeRange(options.timeRange);
-      if (range) {
-        if (range.start !== null) {
-          where.push("s.last_active_at >= ?");
-          params.push(range.start);
-        }
-        if (range.end !== null) {
-          where.push("s.last_active_at <= ?");
-          params.push(range.end);
-        }
-      }
-    }
-
-    if (where.length > 0) {
-      sql += " WHERE " + where.join(" AND ");
-    }
-
-    const sortBy = options.sortBy || "active";
-    sql += sortBy === "created" ? " ORDER BY s.created_at DESC" : " ORDER BY s.last_active_at DESC";
-
-    let limit: number | undefined;
-    if (typeof options.limit === "number" && Number.isFinite(options.limit)) {
-      limit = Math.max(1, Math.floor(options.limit));
-    } else if (options.offset !== undefined) {
-      limit = 10;
-    }
-
-    const offset =
-      typeof options.offset === "number" && Number.isFinite(options.offset)
-        ? Math.max(0, Math.floor(options.offset))
-        : undefined;
-
-    if (limit !== undefined) {
-      sql += " LIMIT ?";
-      params.push(limit);
-    }
-
-    if (offset !== undefined) {
-      sql += " OFFSET ?";
-      params.push(offset);
-    }
-
+    const { sql, params } = buildListSessionsSql(options, resolvedProjectPath);
     const rows = this.db.prepare(sql).all(...params) as any[];
     return rows.map((r) => ({
       id: r.id,
@@ -669,9 +778,7 @@ export class SqliteHistoryStore implements HistoryStore {
       turnIndex: r.turn_index,
       userPrompt: r.user_prompt,
       assistantResponse: r.assistant_response ?? "",
-      turnSummary: r.turn_summary ?? undefined,
-      turnText: r.turn_text,
-      turnVector: r.turn_vector ? blobToVector(r.turn_vector) : new Float32Array(EMBEDDING_DIMENSION),
+      turnVector: undefined,
       inputTokens: r.input_tokens,
       outputTokens: r.output_tokens,
       thinkingTokens: r.thinking_tokens,
@@ -685,11 +792,15 @@ export class SqliteHistoryStore implements HistoryStore {
 
   getSteps(sessionId: string, options: GetStepsOptions = {}): StepData[] {
     const resolvedSessionId = this.resolveActualSessionId(sessionId);
-    let sql = `SELECT * FROM transcript_steps WHERE session_id = ?`;
+    const selectClause =
+      options.includePayloads === false
+        ? "SELECT st.*, sp.error_message"
+        : "SELECT st.*, sp.error_message, sp.content_z, sp.thinking_z, sp.tool_args_z, sp.tool_result_z";
+    let sql = `${selectClause} FROM transcript_steps st LEFT JOIN step_payloads sp ON sp.step_id = st.id WHERE st.session_id = ?`;
     const params: any[] = [resolvedSessionId];
 
     if (!options.includeUndone) {
-      sql += ` AND is_undone = 0`;
+      sql += ` AND st.is_undone = 0`;
     }
 
     if (options.turnIndex !== undefined) {
@@ -698,18 +809,18 @@ export class SqliteHistoryStore implements HistoryStore {
         .get(resolvedSessionId) as { max_idx: number | null } | undefined;
       const maxTurn = maxRow?.max_idx ?? 0;
       const resolvedTurn = options.turnIndex < 0 ? maxTurn + 1 + options.turnIndex : options.turnIndex;
-      sql += ` AND turn_index = ?`;
+      sql += ` AND st.turn_index = ?`;
       params.push(resolvedTurn);
     }
 
     if (options.stepIndex !== undefined) {
-      sql += ` AND step_index = ?`;
+      sql += ` AND st.step_index = ?`;
       params.push(options.stepIndex);
     }
 
     sql = buildStepFilterClauses(options, sql, params);
 
-    sql += ` ORDER BY turn_index ASC, step_order ASC`;
+    sql += ` ORDER BY st.turn_index ASC, st.step_order ASC`;
 
     if (options.limit !== undefined) {
       sql += ` LIMIT ?`;
@@ -729,20 +840,25 @@ export class SqliteHistoryStore implements HistoryStore {
       result.set(tIdx, []);
     }
 
+    const selectClause =
+      options.includePayloads === false
+        ? "SELECT st.*, sp.error_message"
+        : "SELECT st.*, sp.error_message, sp.content_z, sp.thinking_z, sp.tool_args_z, sp.tool_result_z";
+
     const BATCH_SIZE = 500;
     for (let i = 0; i < turnIndices.length; i += BATCH_SIZE) {
       const chunk = turnIndices.slice(i, i + BATCH_SIZE);
       const placeholders = chunk.map(() => "?").join(",");
-      let sql = `SELECT * FROM transcript_steps WHERE session_id = ? AND turn_index IN (${placeholders})`;
+      let sql = `${selectClause} FROM transcript_steps st LEFT JOIN step_payloads sp ON sp.step_id = st.id WHERE st.session_id = ? AND st.turn_index IN (${placeholders})`;
       const params: any[] = [sessionId, ...chunk];
 
       if (!options.includeUndone) {
-        sql += ` AND is_undone = 0`;
+        sql += ` AND st.is_undone = 0`;
       }
 
       sql = buildStepFilterClauses(options, sql, params);
 
-      sql += ` ORDER BY turn_index ASC, step_order ASC`;
+      sql += ` ORDER BY st.turn_index ASC, st.step_order ASC`;
 
       const rows = this.db.prepare(sql).all(...params) as any[];
       for (const r of rows) {
@@ -1021,26 +1137,7 @@ export class SqliteHistoryStore implements HistoryStore {
     sessionSubquery += " LIMIT ?";
     subParams.push(sessionLimit);
 
-    const statsSql = `
-      SELECT
-        COALESCE(st.server_name, 'native') AS server_name,
-        COALESCE(st.tool_name, 'unknown') AS tool_name,
-        COUNT(*) AS total_calls,
-        SUM(CASE WHEN st.status = 'ERROR' THEN 1 ELSE 0 END) AS error_count,
-        SUM(CASE WHEN st.status = 'DONE' THEN 1 ELSE 0 END) AS success_count,
-        CASE
-          WHEN COUNT(*) > 0 THEN ROUND(SUM(CASE WHEN st.status = 'ERROR' THEN 1 ELSE 0 END) * 100.0 / COUNT(*), 1)
-          ELSE 0.0
-        END AS failure_rate,
-        ROUND(AVG(COALESCE(st.tool_duration_ms, 0)), 1) AS avg_duration_ms
-      FROM transcript_steps st
-      WHERE st.session_id IN (${sessionSubquery})
-        AND st.category = 'execution'
-        AND st.is_undone = 0
-        AND st.tool_name IS NOT NULL
-      GROUP BY server_name, tool_name
-      ORDER BY total_calls DESC
-    `;
+    const statsSql = buildToolUsageStatsSql(sessionSubquery);
 
     const rows = this.db.prepare(statsSql).all(...subParams) as any[];
 
@@ -1051,8 +1148,9 @@ export class SqliteHistoryStore implements HistoryStore {
         COALESCE(st.tool_name, 'unknown') AS tool_name,
         COALESCE(st.server_name, 'native') AS server_name,
         COUNT(*) AS consecutive_failures,
-        SUBSTR(MAX(st.error_message), 1, 500) AS sample_error
+        SUBSTR(MAX(sp.error_message), 1, 500) AS sample_error
       FROM transcript_steps st
+      LEFT JOIN step_payloads sp ON sp.step_id = st.id
       WHERE st.session_id IN (${sessionSubquery})
         AND st.category = 'execution'
         AND st.status = 'ERROR'
@@ -1112,8 +1210,9 @@ export class SqliteHistoryStore implements HistoryStore {
     let sql = `
       SELECT t.session_id, t.turn_index, SUBSTR(t.user_prompt, 1, 500) AS user_prompt,
              SUBSTR(t.assistant_response, 1, 200) AS assistant_snippet,
-             t.turn_vector, t.created_at, s.title, s.role, s.project_path
+             te.vector AS turn_vector, t.created_at, s.title, s.role, s.project_path
       FROM transcript_turns t
+      JOIN turn_embeddings te ON te.turn_id = t.id
       JOIN sessions s ON t.session_id = s.id
       WHERE t.is_undone = 0
     `;
@@ -1168,7 +1267,7 @@ export class SqliteHistoryStore implements HistoryStore {
 
     let sql = `
       SELECT f.rowid, f.user_prompt, SUBSTR(f.assistant_response, 1, 200) AS assistant_snippet,
-             bm25(transcript_turns_fts) as rank,
+             bm25(transcript_turns_fts, 2.0, 1.0) as rank,
              t.session_id, t.turn_index, t.created_at,
              s.title, s.role, s.project_path
       FROM transcript_turns_fts f

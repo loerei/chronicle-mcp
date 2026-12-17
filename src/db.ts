@@ -43,7 +43,7 @@ import type {
 } from "./storage/types.js";
 
 export { parseTimeRange, sanitizeFts5Query } from "./storage/filters.js";
-export { initDatabaseSchema } from "./storage/migrations.js";
+export { computeTurnTextHash, initDatabaseSchema } from "./storage/migrations.js";
 export { legacyQueryShim, legacySaveShim, legacySearchShim, SqliteHistoryStore } from "./storage/SqliteHistoryStore.js";
 export type {
   FTSSearchResult,

@@ -44,6 +44,7 @@ export interface GetStepsOptions {
   serverName?: string;
   filePath?: string;
   includeUndone?: boolean;
+  includePayloads?: boolean;
   limit?: number;
 }
 
