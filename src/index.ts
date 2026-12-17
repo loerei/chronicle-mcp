@@ -978,7 +978,9 @@ export async function handleListSessions(args: any): Promise<any> {
     const limit =
       typeof rawLimit === "number" && !Number.isNaN(rawLimit) ? Math.max(1, Math.min(Math.floor(rawLimit), 100)) : 10;
     const offset =
-      typeof args?.offset === "number" && !Number.isNaN(args.offset) ? Math.max(0, Math.floor(args.offset)) : undefined;
+      typeof args?.offset === "number" && Number.isFinite(args.offset)
+        ? Math.min(Math.max(0, Math.floor(args.offset)), Number.MAX_SAFE_INTEGER)
+        : undefined;
     const projectPath = args?.projectPath as string | undefined;
     const scope = args?.scope as ScopeType | undefined;
     const timeRange = args?.timeRange as string | undefined;

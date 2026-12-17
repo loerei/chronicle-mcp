@@ -18,6 +18,7 @@ import {
   applySqliteTurnFilters,
   buildNormalizedPathLikeClause,
   buildStepFilterClauses,
+  escapeLikePattern,
   parseTimeRange,
   sanitizeFts5Query,
 } from "./filters.js";
@@ -38,6 +39,10 @@ import type {
   VectorInput,
   VectorSearchResult,
 } from "./types.js";
+
+function normalizePositiveLimit(value: number): number {
+  return Number.isFinite(value) ? Math.min(Math.floor(value), Number.MAX_SAFE_INTEGER) : 0;
+}
 
 export function normalizeTurnVector(vector: Float32Array | number[]): Buffer {
   if (!vector || vector.length === 0) {
@@ -618,20 +623,9 @@ export class SqliteHistoryStore implements HistoryStore {
   }
 
   getSession(id: string): SessionData | null {
-    if (!id || typeof id !== "string") return null;
-    let row = this.db.prepare("SELECT * FROM sessions WHERE id = ?").get(id) as any;
-    const cleanId = id.trim().toLowerCase();
-    if (!row) {
-      row = this.db.prepare("SELECT * FROM sessions WHERE id = ?").get(cleanId) as any;
-    }
-    if (!row && cleanId.length >= 6) {
-      const nextPrefix = cleanId.slice(0, -1) + String.fromCharCode(cleanId.charCodeAt(cleanId.length - 1) + 1);
-      row = this.db
-        .prepare(
-          "SELECT * FROM sessions WHERE id >= ? AND id < ? ORDER BY last_active_at DESC, created_at DESC LIMIT 1",
-        )
-        .get(cleanId, nextPrefix) as any;
-    }
+    const resolvedId = this.resolveSessionId(id);
+    if (!resolvedId) return null;
+    const row = this.db.prepare("SELECT * FROM sessions WHERE id = ?").get(resolvedId) as any;
     if (!row) return null;
 
     const actualId = row.id;
@@ -705,25 +699,72 @@ export class SqliteHistoryStore implements HistoryStore {
     }));
   }
 
-  private resolveActualSessionId(id: string): string {
-    if (!id || typeof id !== "string") return id;
-    const cleanId = id.trim().toLowerCase();
-    if (cleanId.length >= 6 && cleanId.length < 36) {
-      const nextPrefix = cleanId.slice(0, -1) + String.fromCharCode(cleanId.charCodeAt(cleanId.length - 1) + 1);
-      const row = this.db
-        .prepare("SELECT id FROM sessions WHERE id = ? OR (id >= ? AND id < ?) ORDER BY last_active_at DESC LIMIT 1")
-        .get(cleanId, cleanId, nextPrefix) as { id: string } | undefined;
-      if (row?.id) return row.id;
+  private resolveSessionId(sessionId: string): string | null {
+    if (!sessionId || typeof sessionId !== "string") return null;
+    const trimmed = sessionId.trim();
+    if (!trimmed) return null;
+    const cleanId = trimmed.toLowerCase();
+
+    const exact = this.db.prepare("SELECT id FROM sessions WHERE id = ?").get(trimmed) as { id: string } | undefined;
+    if (exact?.id) return exact.id;
+
+    const ciExact = this.db
+      .prepare("SELECT id FROM sessions WHERE LOWER(id) = ? ORDER BY last_active_at DESC LIMIT 1")
+      .get(cleanId) as { id: string } | undefined;
+    if (ciExact?.id) return ciExact.id;
+
+    if (cleanId.length >= 6) {
+      const lastCode = cleanId.charCodeAt(cleanId.length - 1);
+      if (lastCode < 0xffff) {
+        const nextPrefix = cleanId.slice(0, -1) + String.fromCharCode(lastCode + 1);
+        const prefixRow = this.db
+          .prepare(
+            "SELECT id FROM sessions WHERE LOWER(id) >= ? AND LOWER(id) < ? ORDER BY last_active_at DESC, created_at DESC LIMIT 1",
+          )
+          .get(cleanId, nextPrefix) as { id: string } | undefined;
+        if (prefixRow?.id) return prefixRow.id;
+      } else {
+        const likeRow = this.db
+          .prepare(
+            "SELECT id FROM sessions WHERE LOWER(id) LIKE ? ESCAPE '\\' ORDER BY last_active_at DESC, created_at DESC LIMIT 1",
+          )
+          .get(`${escapeLikePattern(cleanId)}%`) as { id: string } | undefined;
+        if (likeRow?.id) return likeRow.id;
+      }
     }
-    return id;
+
+    return null;
   }
 
   getTurns(sessionId: string, options: GetTurnsOptions = {}): TurnData[] {
-    const resolvedSessionId = this.resolveActualSessionId(sessionId);
-    const maxRow = this.db
-      .prepare("SELECT MAX(turn_index) as max_idx FROM transcript_turns WHERE session_id = ?")
-      .get(resolvedSessionId) as { max_idx: number | null } | undefined;
-    const maxTurnIndex = maxRow?.max_idx ?? 0;
+    const resolvedSessionId = this.resolveSessionId(sessionId);
+    if (!resolvedSessionId) return [];
+
+    let lastN: number | undefined;
+    if (options.lastTurns !== undefined) {
+      lastN = normalizePositiveLimit(options.lastTurns);
+      if (lastN <= 0) return [];
+    }
+
+    let maxRows: number | undefined;
+    if (options.limit !== undefined) {
+      maxRows = normalizePositiveLimit(options.limit);
+      if (maxRows <= 0) return [];
+    }
+
+    const needsMaxTurn =
+      (options.turnIndex !== undefined && options.turnIndex < 0) ||
+      (options.startTurn !== undefined && options.startTurn < 0) ||
+      (options.endTurn !== undefined && options.endTurn < 0);
+
+    let maxTurnIndex = 0;
+    if (needsMaxTurn) {
+      const maxSql = options.includeUndone
+        ? "SELECT MAX(turn_index) as max_idx FROM transcript_turns WHERE session_id = ?"
+        : "SELECT MAX(turn_index) as max_idx FROM transcript_turns WHERE session_id = ? AND is_undone = 0";
+      const maxRow = this.db.prepare(maxSql).get(resolvedSessionId) as { max_idx: number | null } | undefined;
+      maxTurnIndex = maxRow?.max_idx ?? 0;
+    }
 
     let targetTurn = options.turnIndex;
     if (targetTurn !== undefined && targetTurn < 0) {
@@ -740,44 +781,47 @@ export class SqliteHistoryStore implements HistoryStore {
       endTurn = maxTurnIndex + 1 + endTurn;
     }
 
-    let sql = `SELECT * FROM transcript_turns WHERE session_id = ?`;
+    const whereClauses: string[] = ["session_id = ?"];
     const params: any[] = [resolvedSessionId];
 
     if (!options.includeUndone) {
-      sql += ` AND is_undone = 0`;
+      whereClauses.push("is_undone = 0");
     }
 
     if (targetTurn !== undefined) {
-      sql += ` AND turn_index = ?`;
+      whereClauses.push("turn_index = ?");
       params.push(targetTurn);
     }
     if (startTurn !== undefined) {
-      sql += ` AND turn_index >= ?`;
+      whereClauses.push("turn_index >= ?");
       params.push(startTurn);
     }
     if (endTurn !== undefined) {
-      sql += ` AND turn_index <= ?`;
+      whereClauses.push("turn_index <= ?");
       params.push(endTurn);
     }
 
-    sql += options.order === "reverse_chronological" ? " ORDER BY turn_index DESC" : " ORDER BY turn_index ASC";
-
-    if (options.lastTurns !== undefined && options.lastTurns > 0) {
-      // Subquery for last N turns
+    const orderClause =
+      options.order === "reverse_chronological" ? "ORDER BY turn_index DESC" : "ORDER BY turn_index ASC";
+    let sql: string;
+    if (lastN !== undefined) {
       sql = `
         SELECT * FROM (
           SELECT * FROM transcript_turns
-          WHERE session_id = ? ${!options.includeUndone ? "AND is_undone = 0" : ""}
+          WHERE ${whereClauses.join(" AND ")}
           ORDER BY turn_index DESC
           LIMIT ?
         )
-        ORDER BY turn_index ASC
+        ${orderClause}
       `;
-      params.length = 0;
-      params.push(resolvedSessionId, options.lastTurns);
-    } else if (options.limit !== undefined) {
+      params.push(lastN);
+    } else {
+      sql = `SELECT * FROM transcript_turns WHERE ${whereClauses.join(" AND ")} ${orderClause}`;
+    }
+
+    if (maxRows !== undefined) {
       sql += " LIMIT ?";
-      params.push(options.limit);
+      params.push(maxRows);
     }
 
     const rows = this.db.prepare(sql).all(...params) as any[];
@@ -798,7 +842,15 @@ export class SqliteHistoryStore implements HistoryStore {
   }
 
   getSteps(sessionId: string, options: GetStepsOptions = {}): StepData[] {
-    const resolvedSessionId = this.resolveActualSessionId(sessionId);
+    const resolvedSessionId = this.resolveSessionId(sessionId);
+    if (!resolvedSessionId) return [];
+
+    let maxRows: number | undefined;
+    if (options.limit !== undefined) {
+      maxRows = normalizePositiveLimit(options.limit);
+      if (maxRows <= 0) return [];
+    }
+
     const selectClause =
       options.includePayloads === false
         ? "SELECT st.*, sp.error_message"
@@ -811,11 +863,15 @@ export class SqliteHistoryStore implements HistoryStore {
     }
 
     if (options.turnIndex !== undefined) {
-      const maxRow = this.db
-        .prepare("SELECT MAX(turn_index) as max_idx FROM transcript_turns WHERE session_id = ?")
-        .get(resolvedSessionId) as { max_idx: number | null } | undefined;
-      const maxTurn = maxRow?.max_idx ?? 0;
-      const resolvedTurn = options.turnIndex < 0 ? maxTurn + 1 + options.turnIndex : options.turnIndex;
+      let resolvedTurn = options.turnIndex;
+      if (options.turnIndex < 0) {
+        const maxSql = options.includeUndone
+          ? "SELECT MAX(turn_index) as max_idx FROM transcript_turns WHERE session_id = ?"
+          : "SELECT MAX(turn_index) as max_idx FROM transcript_turns WHERE session_id = ? AND is_undone = 0";
+        const maxRow = this.db.prepare(maxSql).get(resolvedSessionId) as { max_idx: number | null } | undefined;
+        const maxTurn = maxRow?.max_idx ?? 0;
+        resolvedTurn = maxTurn + 1 + options.turnIndex;
+      }
       sql += ` AND st.turn_index = ?`;
       params.push(resolvedTurn);
     }
@@ -829,9 +885,9 @@ export class SqliteHistoryStore implements HistoryStore {
 
     sql += ` ORDER BY st.turn_index ASC, st.step_order ASC`;
 
-    if (options.limit !== undefined) {
+    if (maxRows !== undefined) {
       sql += ` LIMIT ?`;
-      params.push(options.limit);
+      params.push(maxRows);
     }
 
     const rows = this.db.prepare(sql).all(...params) as any[];
@@ -843,8 +899,14 @@ export class SqliteHistoryStore implements HistoryStore {
     if (!turnIndices || turnIndices.length === 0) {
       return result;
     }
-    for (const tIdx of turnIndices) {
+    const uniqueTurnIndices = Array.from(new Set(turnIndices));
+    for (const tIdx of uniqueTurnIndices) {
       result.set(tIdx, []);
+    }
+
+    const resolvedSessionId = this.resolveSessionId(sessionId);
+    if (!resolvedSessionId) {
+      return result;
     }
 
     const selectClause =
@@ -853,11 +915,11 @@ export class SqliteHistoryStore implements HistoryStore {
         : "SELECT st.*, sp.error_message, sp.content_z, sp.thinking_z, sp.tool_args_z, sp.tool_result_z";
 
     const BATCH_SIZE = 500;
-    for (let i = 0; i < turnIndices.length; i += BATCH_SIZE) {
-      const chunk = turnIndices.slice(i, i + BATCH_SIZE);
+    for (let i = 0; i < uniqueTurnIndices.length; i += BATCH_SIZE) {
+      const chunk = uniqueTurnIndices.slice(i, i + BATCH_SIZE);
       const placeholders = chunk.map(() => "?").join(",");
       let sql = `${selectClause} FROM transcript_steps st LEFT JOIN step_payloads sp ON sp.step_id = st.id WHERE st.session_id = ? AND st.turn_index IN (${placeholders})`;
-      const params: any[] = [sessionId, ...chunk];
+      const params: any[] = [resolvedSessionId, ...chunk];
 
       if (!options.includeUndone) {
         sql += ` AND st.is_undone = 0`;
@@ -870,15 +932,15 @@ export class SqliteHistoryStore implements HistoryStore {
       const rows = this.db.prepare(sql).all(...params) as any[];
       for (const r of rows) {
         const step = mapRowToStepData(r);
-        if (result.has(r.turn_index)) {
-          result.get(r.turn_index)!.push(step);
-        }
+        result.get(r.turn_index)?.push(step);
       }
     }
     return result;
   }
 
   getSubtreeSessionIds(sessionId: string): string[] {
+    const resolvedSessionId = this.resolveSessionId(sessionId);
+    if (!resolvedSessionId) return [];
     const sql = `
       WITH RECURSIVE subtree_cte(id, depth) AS (
         SELECT id, 0 FROM sessions WHERE id = ?
@@ -890,7 +952,7 @@ export class SqliteHistoryStore implements HistoryStore {
       )
       SELECT id FROM sessions WHERE id IN (SELECT id FROM subtree_cte);
     `;
-    const rows = this.db.prepare(sql).all(sessionId) as { id: string }[];
+    const rows = this.db.prepare(sql).all(resolvedSessionId) as { id: string }[];
     return rows.map((r) => r.id);
   }
 
@@ -1065,10 +1127,10 @@ export class SqliteHistoryStore implements HistoryStore {
   }
 
   getArtifactDescriptors(sessionId: string, includeSubtree = false, artifactName?: string): ArtifactDescriptor[] {
-    const session = this.getSession(sessionId);
-    if (!session) return [];
+    const resolvedSessionId = this.resolveSessionId(sessionId);
+    if (!resolvedSessionId) return [];
 
-    const targetSessionIds = includeSubtree ? this.getSubtreeSessionIds(sessionId) : [sessionId];
+    const targetSessionIds = includeSubtree ? this.getSubtreeSessionIds(resolvedSessionId) : [resolvedSessionId];
 
     if (targetSessionIds.length === 0) return [];
 
@@ -1140,7 +1202,9 @@ export class SqliteHistoryStore implements HistoryStore {
     sessionSubquery += " ORDER BY last_active_at DESC";
 
     const sessionLimit =
-      typeof options.limit === "number" && Number.isFinite(options.limit) ? Math.max(1, Math.floor(options.limit)) : 30;
+      typeof options.limit === "number" && Number.isFinite(options.limit)
+        ? Math.min(Math.max(1, Math.floor(options.limit)), Number.MAX_SAFE_INTEGER)
+        : 30;
 
     sessionSubquery += " LIMIT ?";
     subParams.push(sessionLimit);
@@ -1262,6 +1326,11 @@ export class SqliteHistoryStore implements HistoryStore {
       filter?: SearchHistoryFilter;
     } = {},
   ): FTSSearchResult[] {
+    const k = normalizePositiveLimit(limit);
+    if (k <= 0) {
+      return [];
+    }
+
     const onlyUserPrompts = options.filter?.onlyUserPrompts === true;
     const ftsExpression = sanitizeFts5Query(queryText, onlyUserPrompts);
     if (!ftsExpression) {
@@ -1274,7 +1343,8 @@ export class SqliteHistoryStore implements HistoryStore {
     }
 
     let sql = `
-      SELECT f.rowid, f.user_prompt, SUBSTR(f.assistant_response, 1, 200) AS assistant_snippet,
+      SELECT f.rowid, SUBSTR(t.user_prompt, 1, 500) AS user_prompt,
+             SUBSTR(t.assistant_response, 1, 200) AS assistant_snippet,
              bm25(transcript_turns_fts, 2.0, 1.0) as rank,
              t.session_id, t.turn_index, t.created_at,
              s.title, s.role, s.project_path
@@ -1287,7 +1357,7 @@ export class SqliteHistoryStore implements HistoryStore {
     sql = applySqliteTurnFilters(resolvedProjectPath, options.filter, sql, params);
 
     sql += " ORDER BY rank LIMIT ?";
-    params.push(limit);
+    params.push(k);
 
     try {
       const rows = this.db.prepare(sql).all(...params) as any[];
