@@ -4,6 +4,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SqliteHistoryStore } from "../db.js";
+import { LATEST_SCHEMA_VERSION, type Migration, runMigrations } from "../storage/migrations.js";
 import { closeDatabase, openDatabase, renameWithRetrySync } from "../storage/pragmas.js";
 
 const tempDirs: string[] = [];
@@ -534,6 +535,351 @@ describe("Storage Bootstrap — PRAGMAs, Options, Quarantine & Shutdown", () => 
       } catch {
         // Ignore cleanup errors
       }
+    }
+  });
+
+  it("releases OS file handle on SqliteHistoryStore constructor migration failure (PRAGMA user_version = 999)", () => {
+    const dir = createTempDir();
+    const dbPath = path.join(dir, "future-schema.db");
+
+    const seedDb = openDatabase(dbPath);
+    try {
+      seedDb.exec("PRAGMA user_version = 999;");
+    } finally {
+      closeDatabase(seedDb);
+    }
+
+    expect(() => new SqliteHistoryStore(dbPath)).toThrow(/newer than supported schema version/i);
+    // Immediately renaming proves the constructor deterministically closed the DatabaseSync handle (no Windows EBUSY)
+    expect(() => fs.renameSync(dbPath, `${dbPath}.after-fail`)).not.toThrow();
+    expect(fs.existsSync(`${dbPath}.after-fail`)).toBe(true);
+  });
+});
+
+describe("Storage Migrations — Transactional PRAGMA user_version Runner", () => {
+  it("executes migrations sequentially, advances PRAGMA user_version, and is idempotent on re-open", () => {
+    const dir = createTempDir();
+    const dbPath = path.join(dir, "migrate-seq.db");
+    const executionOrder: number[] = [];
+
+    const migrations: Migration[] = [
+      {
+        version: 2,
+        name: "add_notes_col",
+        up: (db) => {
+          executionOrder.push(2);
+          db.exec("ALTER TABLE items ADD COLUMN notes TEXT DEFAULT '';");
+        },
+      },
+      {
+        version: 1,
+        name: "create_items",
+        up: (db) => {
+          executionOrder.push(1);
+          db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);");
+          db.exec("INSERT INTO items (label) VALUES ('alpha');");
+        },
+      },
+    ];
+
+    const db1 = openDatabase(dbPath);
+    try {
+      runMigrations(db1, migrations);
+      expect(executionOrder).toEqual([1, 2]);
+      expect(db1.prepare("PRAGMA user_version;").get()).toEqual({ user_version: 2 });
+      expect(db1.prepare("SELECT label, notes FROM items;").all()).toEqual([{ label: "alpha", notes: "" }]);
+    } finally {
+      closeDatabase(db1);
+    }
+
+    // Re-open and re-run: must be completely idempotent (zero migrations executed)
+    const db2 = openDatabase(dbPath);
+    try {
+      runMigrations(db2, migrations);
+      expect(executionOrder).toEqual([1, 2]);
+      expect(db2.prepare("PRAGMA user_version;").get()).toEqual({ user_version: 2 });
+    } finally {
+      closeDatabase(db2);
+    }
+  });
+
+  it("validates all migration versions before filtering pending versions or starting a transaction", () => {
+    const db = openDatabase(":memory:");
+    try {
+      const invalidVersions = [0, -1, 1.5, Number.NaN, 1e21];
+      for (const badVersion of invalidVersions) {
+        const upSpy = vi.fn();
+        const migrations: Migration[] = [
+          {
+            version: badVersion,
+            name: "invalid_version",
+            up: upSpy,
+          },
+        ];
+        expect(() => runMigrations(db, migrations)).toThrow(RangeError);
+        expect(upSpy).not.toHaveBeenCalled();
+      }
+
+      // Even when currentVersion === 1, an already-below-current version 0 must still fail with RangeError
+      db.exec("PRAGMA user_version = 1;");
+      const validThenInvalid: Migration[] = [
+        { version: 0, name: "zero_entry", up: () => {} },
+        { version: 2, name: "v2_entry", up: () => {} },
+      ];
+      expect(() => runMigrations(db, validThenInvalid)).toThrow(RangeError);
+    } finally {
+      closeDatabase(db);
+    }
+  });
+
+  it("rejects downgraded databases where PRAGMA user_version > targetVersion", () => {
+    const db = openDatabase(":memory:");
+    try {
+      db.exec(`PRAGMA user_version = ${LATEST_SCHEMA_VERSION + 1};`);
+      expect(() => runMigrations(db)).toThrow(/newer than supported schema version/i);
+
+      db.exec("PRAGMA user_version = 999;");
+      expect(() => runMigrations(db)).toThrow(/999/);
+
+      const injected: Migration[] = [{ version: 2, name: "v2", up: () => {} }];
+      db.exec("PRAGMA user_version = 3;");
+      expect(() => runMigrations(db, injected)).toThrow(
+        /Database schema version \(3\) is newer than supported schema version \(2\)/,
+      );
+    } finally {
+      closeDatabase(db);
+    }
+  });
+
+  it("enforces PRAGMA foreign_key_check before COMMIT, rolls back violations, and reports table/parent details", () => {
+    const db = openDatabase(":memory:");
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const stdoutSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+
+    try {
+      db.exec(`
+        CREATE TABLE parents (id INTEGER PRIMARY KEY);
+        CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES parents(id));
+      `);
+
+      const brokenMigration: Migration = {
+        version: 1,
+        name: "dangling_fk_migration",
+        disableForeignKeys: true,
+        up: (conn) => {
+          conn.exec("INSERT INTO children (id, parent_id) VALUES (10, 999);");
+        },
+      };
+
+      expect(() => runMigrations(db, [brokenMigration])).toThrow(
+        /Migration v1 \(dangling_fk_migration\) failed:.*PRAGMA foreign_key_check failed.*1 violation\(s\).*children\(rowid=10 -> parents/,
+      );
+
+      // Transaction rolled back and user_version did not advance
+      expect(db.prepare("PRAGMA user_version;").get()).toEqual({ user_version: 0 });
+      expect(db.prepare("SELECT COUNT(*) AS cnt FROM children;").get()).toEqual({ cnt: 0 });
+      // foreign_keys restored to ON in finally
+      expect(db.prepare("PRAGMA foreign_keys;").get()).toEqual({ foreign_keys: 1 });
+      expect(errorSpy).toHaveBeenCalledWith(
+        "[Chronicle DB] Migration failed:",
+        expect.objectContaining({
+          operation: "runMigrations",
+          currentVersion: 0,
+          targetVersion: 1,
+          name: "dangling_fk_migration",
+        }),
+      );
+      expect(logSpy).not.toHaveBeenCalled();
+      expect(stdoutSpy).not.toHaveBeenCalled();
+    } finally {
+      closeDatabase(db);
+    }
+  });
+
+  it("wraps failing migration.up(db) with cause, logs to stderr, and guards ROLLBACK against auto-rollback masking", () => {
+    const db = openDatabase(":memory:");
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      const rootCause = new Error("simulated disk full / auto-rollback");
+      const failingMigration: Migration = {
+        version: 1,
+        name: "auto_rollback_case",
+        up: (conn) => {
+          conn.exec("CREATE TABLE temp_a (id INTEGER PRIMARY KEY);");
+          // Simulate SQLite auto-rolling back the transaction prior to throwing
+          conn.exec("ROLLBACK;");
+          throw rootCause;
+        },
+      };
+
+      let caught: unknown;
+      try {
+        runMigrations(db, [failingMigration]);
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toBeInstanceOf(Error);
+      const errObj = caught as Error & { cause?: unknown };
+      expect(errObj.message).toContain("Migration v1 (auto_rollback_case) failed: simulated disk full / auto-rollback");
+      expect(errObj.cause).toBe(rootCause);
+      expect(db.prepare("PRAGMA user_version;").get()).toEqual({ user_version: 0 });
+
+      expect(errorSpy).toHaveBeenCalledWith(
+        "[Chronicle DB] Migration rollback failed:",
+        expect.objectContaining({
+          operation: "runMigrations.rollback",
+          version: 1,
+          name: "auto_rollback_case",
+        }),
+      );
+      expect(errorSpy).toHaveBeenCalledWith(
+        "[Chronicle DB] Migration failed:",
+        expect.objectContaining({
+          operation: "runMigrations",
+          currentVersion: 0,
+          targetVersion: 1,
+          name: "auto_rollback_case",
+          error: "simulated disk full / auto-rollback",
+        }),
+      );
+    } finally {
+      closeDatabase(db);
+    }
+  });
+
+  it("executes postCommit(db) strictly after COMMIT (VACUUM succeeds) and skips postCommit on rollback", () => {
+    const dir = createTempDir();
+    const dbPath = path.join(dir, "post-commit.db");
+    const db = openDatabase(dbPath);
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      let postCommitRan = false;
+      const migrations: Migration[] = [
+        {
+          version: 1,
+          name: "with_vacuum",
+          up: (conn) => {
+            conn.exec("CREATE TABLE logs (id INTEGER PRIMARY KEY, body TEXT);");
+            conn.exec("INSERT INTO logs (body) VALUES ('entry');");
+          },
+          postCommit: (conn) => {
+            postCommitRan = true;
+            // VACUUM throws if executed inside an active transaction
+            expect(() => conn.exec("VACUUM;")).not.toThrow();
+          },
+        },
+      ];
+
+      runMigrations(db, migrations);
+      expect(postCommitRan).toBe(true);
+      expect(db.prepare("PRAGMA user_version;").get()).toEqual({ user_version: 1 });
+
+      // Rollback case must NOT invoke postCommit
+      const skippedPostCommit = vi.fn();
+      const failingV2: Migration[] = [
+        ...migrations,
+        {
+          version: 2,
+          name: "fail_before_post_commit",
+          up: () => {
+            throw new Error("boom in v2");
+          },
+          postCommit: skippedPostCommit,
+        },
+      ];
+
+      expect(() => runMigrations(db, failingV2)).toThrow(/Migration v2 \(fail_before_post_commit\) failed/);
+      expect(skippedPostCommit).not.toHaveBeenCalled();
+      expect(db.prepare("PRAGMA user_version;").get()).toEqual({ user_version: 1 });
+      expect(errorSpy).toHaveBeenCalled();
+    } finally {
+      closeDatabase(db);
+    }
+  });
+
+  it("toggles PRAGMA foreign_keys = OFF outside BEGIN IMMEDIATE and restores ON in finally on commit, rollback, and restore failure", () => {
+    const db = openDatabase(":memory:");
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      // 1. Success case: foreign_keys === 0 inside up(db), restored to 1 after return
+      let fkInsideUp: number | undefined;
+      const v1: Migration = {
+        version: 1,
+        name: "table_recreate_success",
+        disableForeignKeys: true,
+        up: (conn) => {
+          const row = conn.prepare("PRAGMA foreign_keys;").get() as { foreign_keys: number };
+          fkInsideUp = row.foreign_keys;
+          conn.exec("CREATE TABLE t1 (id INTEGER PRIMARY KEY);");
+        },
+      };
+
+      runMigrations(db, [v1]);
+      expect(fkInsideUp).toBe(0);
+      expect(db.prepare("PRAGMA foreign_keys;").get()).toEqual({ foreign_keys: 1 });
+      expect(db.prepare("PRAGMA user_version;").get()).toEqual({ user_version: 1 });
+
+      // 2. Rollback case: up(db) throws, user_version stays 1, foreign_keys restored to 1
+      let fkInsideFailingUp: number | undefined;
+      const v2Fail: Migration = {
+        version: 2,
+        name: "table_recreate_fail",
+        disableForeignKeys: true,
+        up: (conn) => {
+          const row = conn.prepare("PRAGMA foreign_keys;").get() as { foreign_keys: number };
+          fkInsideFailingUp = row.foreign_keys;
+          throw new Error("recreate exploded");
+        },
+      };
+
+      expect(() => runMigrations(db, [v1, v2Fail])).toThrow(
+        /Migration v2 \(table_recreate_fail\) failed: recreate exploded/,
+      );
+      expect(fkInsideFailingUp).toBe(0);
+      expect(db.prepare("PRAGMA user_version;").get()).toEqual({ user_version: 1 });
+      expect(db.prepare("PRAGMA foreign_keys;").get()).toEqual({ foreign_keys: 1 });
+
+      // 3. Restore failure during in-flight migration failure does NOT mask original migration error
+      const origExec = db.exec.bind(db);
+      const execSpy = vi.spyOn(db, "exec").mockImplementation((sql: string) => {
+        if (sql === "PRAGMA foreign_keys = ON;") {
+          throw new Error("restore fk boom");
+        }
+        return origExec(sql);
+      });
+
+      expect(() => runMigrations(db, [v1, v2Fail])).toThrow(
+        /Migration v2 \(table_recreate_fail\) failed: recreate exploded/,
+      );
+      expect(errorSpy).toHaveBeenCalledWith(
+        "[Chronicle DB] Failed to restore foreign_keys pragma:",
+        expect.objectContaining({
+          operation: "runMigrations.restoreForeignKeys",
+          version: 2,
+          name: "table_recreate_fail",
+          error: "restore fk boom",
+        }),
+      );
+
+      // 4. Restore failure after successful migration logs to stderr and rethrows restore error
+      const v2Success: Migration = {
+        version: 2,
+        name: "restore_fails_after_commit",
+        disableForeignKeys: true,
+        up: (conn) => {
+          conn.exec("CREATE TABLE t2 (id INTEGER PRIMARY KEY);");
+        },
+      };
+      expect(() => runMigrations(db, [v1, v2Success])).toThrow("restore fk boom");
+      execSpy.mockRestore();
+      db.exec("PRAGMA foreign_keys = ON;");
+    } finally {
+      closeDatabase(db);
     }
   });
 });
