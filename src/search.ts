@@ -3,6 +3,7 @@ import path from "node:path";
 import type {
   GranularDetailLevel,
   SessionBenchmarkMetrics,
+  SessionData,
   StepData,
   ToolUsageReport,
   ToolUsageStatsOptions,
@@ -415,8 +416,11 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
   const store = getStore();
 
   let targetSessionId = options.sessionId;
+  let resolvedSession: SessionData | null = null;
+  let hasFetchedTargetSession = false;
   if (targetSessionId) {
-    const resolvedSession = store.getSession(targetSessionId);
+    resolvedSession = store.getSession(targetSessionId);
+    hasFetchedTargetSession = true;
     if (resolvedSession) {
       targetSessionId = resolvedSession.id;
     }
@@ -429,13 +433,15 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
         limit: 1,
       });
       if (recentWorkspaceSessions.length > 0) {
-        targetSessionId = recentWorkspaceSessions[0].id;
+        resolvedSession = recentWorkspaceSessions[0];
+        targetSessionId = resolvedSession.id;
       }
     }
     if (!targetSessionId) {
       const globalRecent = store.listSessions({ limit: 1 });
       if (globalRecent.length > 0) {
-        targetSessionId = globalRecent[0].id;
+        resolvedSession = globalRecent[0];
+        targetSessionId = resolvedSession.id;
       }
     }
   }
@@ -461,7 +467,10 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
   if (options.includeSubtree === true) {
     const subtreeIds = store.getSubtreeSessionIds(targetSessionId);
     for (const sid of subtreeIds) {
-      const sess = store.getSession(sid);
+      const sess =
+        sid === targetSessionId && (hasFetchedTargetSession || resolvedSession !== null)
+          ? resolvedSession
+          : store.getSession(sid);
       const turns = store.getTurns(sid, {
         includeUndone: options.includeUndone,
       });
@@ -488,7 +497,8 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
       allTurns[i].unifiedTurnIndex = i + 1;
     }
   } else {
-    const sess = store.getSession(targetSessionId);
+    const sess =
+      hasFetchedTargetSession || resolvedSession !== null ? resolvedSession : store.getSession(targetSessionId);
     const turns = store.getTurns(targetSessionId, {
       includeUndone: options.includeUndone,
     });
@@ -579,21 +589,27 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
     sessionTurnMap.get(turn.sessionId)!.push(turn.localTurnIndex);
   }
 
+  const hasDialogue = !options.include || options.include.includes("dialogue");
+  const hasThinking = !options.include || options.include.includes("thinking");
+  const hasExecutions = !options.include || options.include.includes("executions");
+  const hasSystem = !options.include || options.include.includes("system_events");
+
+  const needsStepPayloads =
+    resolvedDetail.executions === "full" ||
+    (hasThinking && resolvedDetail.thinking === "full") ||
+    Boolean(options.output?.endsWith(".json"));
+
   const loadedStepsMap = new Map<string, Map<number, StepData[]>>();
   for (const [sid, turnIndices] of sessionTurnMap.entries()) {
     const sMap = store.getStepsForTurns(sid, turnIndices, {
       includeUndone: options.includeUndone,
+      includePayloads: needsStepPayloads,
     });
     loadedStepsMap.set(sid, sMap);
   }
 
   const maxResultChars =
     typeof options.maxResultChars === "number" && options.maxResultChars > 0 ? options.maxResultChars : 2500;
-
-  const hasDialogue = !options.include || options.include.includes("dialogue");
-  const hasThinking = !options.include || options.include.includes("thinking");
-  const hasExecutions = !options.include || options.include.includes("executions");
-  const hasSystem = !options.include || options.include.includes("system_events");
 
   const normalizedFilePath = options.filePath ? options.filePath.replaceAll("\\", "/").toLowerCase() : undefined;
 

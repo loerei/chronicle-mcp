@@ -6,19 +6,21 @@ import type { HistoryStore } from "./storage/types.js";
 export { parseTimeRange, sanitizeFts5Query } from "./storage/filters.js";
 export { computeTurnTextHash, initDatabaseSchema } from "./storage/migrations.js";
 export { SqliteHistoryStore } from "./storage/SqliteHistoryStore.js";
-export type {
-  FTSSearchResult,
-  GetStepsOptions,
-  GetTurnsOptions,
-  HistoryStore,
-  ListSessionsOptions,
-  OpenDatabaseOptions,
-  SearchHistoryFilter,
-  SearchResult,
-  StepCategory,
-  StepSortMode,
-  VectorInput,
-  VectorSearchResult,
+export {
+  type FTSSearchResult,
+  type GetStepsOptions,
+  type GetTurnsOptions,
+  type HistoryStore,
+  type ListSessionsOptions,
+  type OpenDatabaseOptions,
+  type SearchHistoryFilter,
+  type SearchResult,
+  type StepCategory,
+  type StepSortMode,
+  type TurnEmbeddingMeta,
+  turnEmbeddingKey,
+  type VectorInput,
+  type VectorSearchResult,
 } from "./storage/types.js";
 
 function getDefaultDbPath(): string {

@@ -95,11 +95,24 @@ export interface SearchHistoryFilter {
 
 export type VectorInput = Float32Array | Buffer | number[];
 
+export interface TurnEmbeddingMeta {
+  turnIndex: number;
+  isUndone: boolean;
+  textHash: string;
+  model: string;
+  vector: Float32Array;
+}
+
+export function turnEmbeddingKey(turnIndex: number, isUndone: boolean): string {
+  return `${turnIndex}:${isUndone ? 1 : 0}`;
+}
+
 export interface HistoryStore {
   saveSession(session: SessionData, turns?: TurnData[], steps?: StepData[]): void;
   getSession(id: string): SessionData | null;
   listSessions(options?: ListSessionsOptions): SessionData[];
   getTurns(sessionId: string, options?: GetTurnsOptions): TurnData[];
+  getTurnEmbeddingsMeta(sessionId: string): Map<string, TurnEmbeddingMeta>;
   getSteps(sessionId: string, options?: GetStepsOptions): StepData[];
   getStepsForTurns(sessionId: string, turnIndices: number[], options?: GetStepsOptions): Map<number, StepData[]>;
   getSubtreeSessionIds(sessionId: string): string[];

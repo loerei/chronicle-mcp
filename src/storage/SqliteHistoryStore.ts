@@ -24,15 +24,17 @@ import {
 import { computeTurnTextHash, initDatabaseSchema } from "./migrations.js";
 import { decodePayload, encodePayload } from "./payload-codec.js";
 import { closeDatabase, type OpenDatabaseOptions, openDatabase } from "./pragmas.js";
-import type {
-  FTSSearchResult,
-  GetStepsOptions,
-  GetTurnsOptions,
-  HistoryStore,
-  ListSessionsOptions,
-  SearchHistoryFilter,
-  VectorInput,
-  VectorSearchResult,
+import {
+  type FTSSearchResult,
+  type GetStepsOptions,
+  type GetTurnsOptions,
+  type HistoryStore,
+  type ListSessionsOptions,
+  type SearchHistoryFilter,
+  type TurnEmbeddingMeta,
+  turnEmbeddingKey,
+  type VectorInput,
+  type VectorSearchResult,
 } from "./types.js";
 
 function normalizePositiveLimit(value: number): number {
@@ -735,7 +737,6 @@ export class SqliteHistoryStore implements HistoryStore {
     const row = this.db.prepare("SELECT * FROM sessions WHERE id = ?").get(resolvedId) as any;
     if (!row) return null;
 
-    const actualId = row.id;
     return {
       id: row.id,
       adapter: row.adapter,
@@ -763,8 +764,6 @@ export class SqliteHistoryStore implements HistoryStore {
         lastStepIndex: row.last_step_index ?? undefined,
         lastToolExecuted: row.last_tool_executed ?? undefined,
       },
-      turns: this.getTurns(actualId, { includeUndone: true }),
-      steps: this.getSteps(actualId, { includeUndone: true }),
     };
   }
 
@@ -946,6 +945,43 @@ export class SqliteHistoryStore implements HistoryStore {
       isUndone: r.is_undone === 1,
       createdAt: r.created_at,
     }));
+  }
+
+  getTurnEmbeddingsMeta(sessionId: string): Map<string, TurnEmbeddingMeta> {
+    const resolvedId = this.resolveSessionId(sessionId);
+    if (!resolvedId) return new Map();
+
+    const rows = this.db
+      .prepare(
+        `
+          SELECT t.turn_index, t.is_undone, te.text_hash, te.model, te.vector
+          FROM transcript_turns t
+          INNER JOIN turn_embeddings te ON te.turn_id = t.id
+          WHERE t.session_id = ?
+          ORDER BY t.turn_index ASC, t.is_undone ASC
+        `,
+      )
+      .all(resolvedId) as Array<{
+      turn_index: number;
+      is_undone: number;
+      text_hash: string;
+      model: string;
+      vector: Uint8Array;
+    }>;
+
+    const map = new Map<string, TurnEmbeddingMeta>();
+    for (const row of rows) {
+      if (!row.vector) continue;
+      const isUndone = row.is_undone === 1;
+      map.set(turnEmbeddingKey(row.turn_index, isUndone), {
+        turnIndex: row.turn_index,
+        isUndone,
+        textHash: row.text_hash,
+        model: row.model,
+        vector: blobToVector(row.vector as Buffer),
+      });
+    }
+    return map;
   }
 
   getSteps(sessionId: string, options: GetStepsOptions = {}): StepData[] {
