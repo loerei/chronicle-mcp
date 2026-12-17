@@ -394,6 +394,8 @@ describe("Schema V2 Initialization, V1->V2 Migration & FTS5 Integrity", () => {
     const stdoutSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
 
     try {
+      db.exec("PRAGMA foreign_keys = OFF;");
+      db.exec("BEGIN;");
       createLegacyV1Schema(db);
 
       // Broken FKs in legacy 1-layer tables
@@ -479,6 +481,7 @@ describe("Schema V2 Initialization, V1->V2 Migration & FTS5 Integrity", () => {
       );
       // Step with all-NULL / empty payload columns -> must create zero step_payloads row
       insertV1Step.run("sess-1", 1, 2, 2, "system", null, "DONE", null, "", null, null, "", null, null, 1002, 0);
+      db.exec("COMMIT;");
 
       runMigrations(db);
 

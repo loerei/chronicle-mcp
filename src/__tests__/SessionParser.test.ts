@@ -806,6 +806,7 @@ Always write clean code
       const db = new DatabaseSync(tempDbPath);
 
       try {
+        db.exec("BEGIN;");
         db.exec(`
           CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT);
           CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);
@@ -822,6 +823,7 @@ Always write clean code
         db.prepare("INSERT INTO cursorDiskKV VALUES (?, ?)").run("composerData:comp-100", JSON.stringify(composerData));
         db.prepare("INSERT INTO cursorDiskKV VALUES (?, ?)").run("bubbleId:comp-100:b1", JSON.stringify(bubble1));
         db.prepare("INSERT INTO cursorDiskKV VALUES (?, ?)").run("bubbleId:comp-100:b2", JSON.stringify(bubble2));
+        db.exec("COMMIT;");
 
         // Test with injected database connection (connection should remain open after discoverSessions)
         const adapterWithDb = new CursorAdapter(db);

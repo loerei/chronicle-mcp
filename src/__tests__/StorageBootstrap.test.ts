@@ -213,12 +213,14 @@ describe("Storage Bootstrap — PRAGMAs, Options, Quarantine & Shutdown", () => 
     const seedDb = new DatabaseSync(dbPath);
     try {
       seedDb.exec("PRAGMA page_size = 4096;");
+      seedDb.exec("BEGIN;");
       seedDb.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT);");
       const stmt = seedDb.prepare("INSERT INTO items (body) VALUES (?);");
       const payload = "x".repeat(500);
       for (let i = 0; i < 50; i++) {
         stmt.run(`${i}-${payload}`);
       }
+      seedDb.exec("COMMIT;");
     } finally {
       seedDb.close();
     }
