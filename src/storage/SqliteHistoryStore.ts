@@ -2,7 +2,6 @@ import type { DatabaseSync } from "node:sqlite";
 import { getAntigravityAdapter } from "../adapters/Antigravity.js";
 import type {
   ArtifactDescriptor,
-  ChunkData,
   PerToolStat,
   SessionData,
   SessionRelationshipNode,
@@ -31,11 +30,7 @@ import type {
   GetTurnsOptions,
   HistoryStore,
   ListSessionsOptions,
-  QueryOptions,
-  QueryResult,
   SearchHistoryFilter,
-  SearchResult,
-  SessionEmbeddings,
   VectorInput,
   VectorSearchResult,
 } from "./types.js";
@@ -1252,11 +1247,6 @@ export class SqliteHistoryStore implements HistoryStore {
     return descriptors;
   }
 
-  getArtifacts(sessionId: string, includeSubtree = false, artifactName?: string): string[] {
-    const descriptors = this.getArtifactDescriptors(sessionId, includeSubtree, artifactName);
-    return Array.from(new Set(descriptors.map((d) => d.filename)));
-  }
-
   getToolUsageStats(options: ToolUsageStatsOptions = {}): ToolUsageReport {
     let sessionSubquery = `SELECT id FROM sessions`;
     const subWhere: string[] = [];
@@ -1463,103 +1453,4 @@ export class SqliteHistoryStore implements HistoryStore {
   close(): void {
     closeDatabase(this.db);
   }
-
-  // ============================================================
-  // Transitional Shims for S2 Compatibility
-  // ============================================================
-
-  save(session: SessionData, embeddings?: SessionEmbeddings): void {
-    legacySaveShim(this, session, embeddings);
-  }
-
-  query(options: QueryOptions): QueryResult {
-    return legacyQueryShim(this, options);
-  }
-
-  search(
-    queryVector: number[],
-    limit: number,
-    options?: { projectPath?: string; scope?: "workspace" | "all" },
-  ): SearchResult[] {
-    return legacySearchShim(this, queryVector, limit, options);
-  }
-}
-
-export function legacySaveShim(store: HistoryStore, session: SessionData, embeddings?: SessionEmbeddings): void {
-  const turns: TurnData[] = [];
-  const steps: StepData[] = session.steps || [];
-
-  if (session.chunks && session.chunks.length > 0) {
-    let idx = 1;
-    for (const chunk of session.chunks) {
-      const vec = embeddings?.chunks.get(chunk.stepIndex);
-      turns.push({
-        turnIndex: idx++,
-        userPrompt: chunk.text,
-        assistantResponse: "",
-        turnText: chunk.text,
-        turnVector: vec ? Float32Array.from(vec) : new Float32Array(EMBEDDING_DIMENSION),
-      });
-    }
-  }
-
-  store.saveSession(session, turns, steps);
-}
-
-export function legacyQueryShim(store: HistoryStore, options: QueryOptions): QueryResult {
-  let sessions: SessionData[];
-  if (options.sessionId) {
-    const single = store.getSession(options.sessionId);
-    sessions = single ? [single] : [];
-  } else {
-    sessions = store.listSessions({
-      projectPath: options.projectPath,
-      scope: options.scope,
-      timeRange: options.timeRange,
-      limit: options.limit,
-      sortBy: options.sortBy,
-    });
-  }
-
-  const sessionIds = new Set(sessions.map((s) => s.id));
-  let matchedSteps: StepData[] = [];
-  const matchedChunks: ChunkData[] = [];
-
-  for (const sid of sessionIds) {
-    const sSteps = store.getSteps(sid, {
-      stepIndex: options.stepIndex,
-      category: options.category,
-      kind: options.kind || undefined,
-      toolName: options.toolName,
-      serverName: options.serverName,
-      filePath: options.filePath,
-      status: (options.stepStatus || options.status) as any,
-      includeUndone: options.includeUndone,
-    });
-    matchedSteps = matchedSteps.concat(sSteps);
-  }
-
-  return {
-    sessions,
-    steps: matchedSteps,
-    chunks: matchedChunks,
-  };
-}
-
-export function legacySearchShim(
-  store: HistoryStore,
-  queryVector: number[],
-  limit: number,
-  options?: { projectPath?: string; scope?: "workspace" | "all" },
-): SearchResult[] {
-  const results = store.searchTurnsVector(queryVector, limit, options);
-  return results.map((r) => ({
-    sessionId: r.sessionId,
-    adapter: "antigravity",
-    title: r.title,
-    projectPath: r.projectPath,
-    stepIndex: r.turnIndex,
-    chunkText: r.userPrompt,
-    similarity: r.similarity,
-  }));
 }

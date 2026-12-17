@@ -1,6 +1,5 @@
 import type {
   ArtifactDescriptor,
-  ChunkData,
   SessionData,
   SessionRelationshipResult,
   StepData,
@@ -72,53 +71,9 @@ export interface FTSSearchResult {
   createdAt: number;
 }
 
-export interface SessionEmbeddings {
-  summary?: number[];
-  chunks: Map<number, number[]>; // maps stepIndex -> chunkVector
-}
-
 export type StepCategory = "conversation_steps" | "tool_calls" | "tool_results" | "thinking" | "system_events";
 
 export type StepSortMode = "time_old_to_new" | "time_new_to_old" | "category";
-
-export interface QueryOptions {
-  sessionId?: string;
-  parentId?: string | null;
-  adapter?: string;
-  projectPath?: string;
-  scope?: "workspace" | "all";
-  stepIndex?: number;
-  startStep?: number;
-  endStep?: number;
-  stepQuery?: string;
-  stepType?: string;
-  stepStatus?: string;
-  includeSteps?: boolean;
-  includeUndone?: boolean;
-  limit?: number;
-  toolName?: string | string[];
-  serverName?: string;
-  excludeContent?: boolean;
-  timeRange?: string; // Format: "start:end"
-  sortBy?: "created" | "active";
-  conversationStepsOnly?: boolean;
-  reverseSteps?: boolean;
-  startConversationStep?: number;
-  endConversationStep?: number;
-  includeToolResults?: boolean;
-  categories?: StepCategory[];
-  category?: "user" | "agent" | "execution" | "system";
-  kind?: "mcp" | "command" | "native" | "subagent" | null;
-  filePath?: string;
-  status?: string;
-  sort?: StepSortMode;
-}
-
-export interface QueryResult {
-  sessions: SessionData[];
-  steps: StepData[];
-  chunks: ChunkData[];
-}
 
 export interface SearchResult {
   sessionId: string;
@@ -155,7 +110,6 @@ export interface HistoryStore {
     includeMandate?: boolean,
   ): SessionRelationshipResult | null;
   getArtifactDescriptors(sessionId: string, includeSubtree?: boolean, artifactName?: string): ArtifactDescriptor[];
-  getArtifacts(sessionId: string, includeSubtree?: boolean, artifactName?: string): string[];
   getToolUsageStats(options?: ToolUsageStatsOptions): ToolUsageReport;
   getSessionLogStats(): Map<string, { logMtime: number; logSize: number }>;
   searchTurnsVector(
@@ -178,15 +132,4 @@ export interface HistoryStore {
   ): FTSSearchResult[];
   getActiveProjectPath(): string | undefined;
   close(): void;
-
-  /** Transitional compatibility shim */
-  save(session: SessionData, embeddings?: SessionEmbeddings): void;
-  /** Transitional compatibility shim */
-  query(options: QueryOptions): QueryResult;
-  /** Transitional compatibility shim */
-  search(
-    queryVector: number[],
-    limit: number,
-    options?: { projectPath?: string; scope?: "workspace" | "all" },
-  ): SearchResult[];
 }

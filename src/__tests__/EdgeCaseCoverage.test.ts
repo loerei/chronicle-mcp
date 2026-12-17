@@ -119,7 +119,7 @@ describe("Edge-Case Coverage Contracts", () => {
     }
   });
 
-  it("serves getSessionDetailsFromDb and handleCallToolRequest('get_session_details') from SqliteHistoryStore without getDb()", async () => {
+  it("serves getSessionDetailsFromDb and handleCallToolRequest('get_session_details') from SqliteHistoryStore", async () => {
     const sqlite = new SqliteHistoryStore(":memory:");
     try {
       sqlite.saveSession(makeSession("parent-det", { title: "Parent Session" }), [makeTurn(1)], []);
