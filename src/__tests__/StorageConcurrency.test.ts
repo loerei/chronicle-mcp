@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Worker } from "node:worker_threads";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { setAntigravityAdapter } from "../adapters/Antigravity.js";
 import type { SessionData, StepData, TurnData } from "../adapters/types.js";
@@ -265,5 +266,162 @@ describe("Storage Metadata Hydration, Concurrency, and Adapter Decoupling", () =
     expect(undoneMeta.vector[17]).toBeCloseTo(1.0);
 
     expect(store.getTurnEmbeddingsMeta("non-existent-session").size).toBe(0);
+  });
+
+  it("handles true multi-thread SQLite write contention without 0ms SQLITE_BUSY deadlock", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "chronicle-mt-busy-"));
+    const dbPath = path.join(tmpDir, "contention.db");
+    const store = new SqliteHistoryStore(dbPath, { busyTimeoutMs: 2000 });
+    const sab = new SharedArrayBuffer(4);
+    const lockFlag = new Int32Array(sab);
+
+    const workerCode = `
+      const { DatabaseSync } = require("node:sqlite");
+      const { workerData } = require("node:worker_threads");
+      const lockFlag = new Int32Array(workerData.sab);
+      const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+      const db = new DatabaseSync(workerData.dbPath);
+      try {
+        db.exec("PRAGMA busy_timeout = 5000;");
+        db.exec("BEGIN IMMEDIATE;");
+        db.prepare(
+          "INSERT INTO sessions (id, adapter, title, created_at, last_active_at, first_prompt) VALUES (?, ?, ?, ?, ?, ?)",
+        ).run("worker-sess-1", "antigravity", "Worker Session", 1700000000000, 1700000001000, "Worker prompt");
+        Atomics.store(lockFlag, 0, 1);
+        Atomics.notify(lockFlag, 0, 1);
+        Atomics.wait(sleepBuf, 0, 0, 120);
+        db.exec("COMMIT;");
+      } finally {
+        db.close();
+      }
+    `;
+
+    const worker = new Worker(workerCode, {
+      eval: true,
+      workerData: { dbPath, sab },
+    });
+
+    const exitPromise = new Promise<number>((resolve, reject) => {
+      worker.once("exit", (code) => resolve(code));
+      worker.once("error", (err) => reject(err));
+    });
+
+    try {
+      const waitRes = Atomics.wait(lockFlag, 0, 0, 5000);
+      expect(waitRes).not.toBe("timed-out");
+      expect(Atomics.load(lockFlag, 0)).toBe(1);
+
+      expect(() =>
+        store.saveSession(makeSession("main-sess-1"), [
+          {
+            turnIndex: 1,
+            userPrompt: "Main thread prompt under lock contention",
+            assistantResponse: "Committed cleanly after lock release",
+            createdAt: 1700000002000,
+          },
+        ]),
+      ).not.toThrow();
+
+      const exitCode = await exitPromise;
+      expect(exitCode).toBe(0);
+
+      expect(store.getSession("worker-sess-1")?.title).toBe("Worker Session");
+      expect(store.getSession("main-sess-1")?.title).toBe("Session main-sess-1");
+      expect(store.getTurns("main-sess-1")).toHaveLength(1);
+    } finally {
+      await worker.terminate();
+      store.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("commits saveSessions atomically and rolls back the full batch on mid-batch SQLite constraint error", () => {
+    const store = trackStore(new SqliteHistoryStore(":memory:"));
+
+    // Empty batch is a safe no-op
+    expect(() => store.saveSessions([])).not.toThrow();
+
+    const vecA = makeUnitVector(5);
+    const vecB = makeUnitVector(9);
+
+    // 1. Atomic multi-session commit
+    store.saveSessions([
+      {
+        session: makeSession("batch-commit-1"),
+        turns: [
+          {
+            turnIndex: 1,
+            userPrompt: "Batch item 1 prompt",
+            assistantResponse: "Batch item 1 answer",
+            turnVector: vecA,
+            createdAt: 1700000001000,
+          },
+        ],
+        steps: [
+          {
+            stepIndex: 1,
+            turnIndex: 1,
+            stepOrder: 1,
+            category: "agent",
+            status: "DONE",
+            content: "Step 1",
+            createdAt: 1700000001500,
+          },
+        ],
+      },
+      {
+        session: makeSession("batch-commit-2"),
+        turns: [
+          {
+            turnIndex: 1,
+            userPrompt: "Batch item 2 prompt",
+            assistantResponse: "Batch item 2 answer",
+            turnVector: vecB,
+            createdAt: 1700000002000,
+          },
+        ],
+      },
+    ]);
+
+    expect(store.getSession("batch-commit-1")?.totalTurns).toBe(1);
+    expect(store.getSession("batch-commit-2")?.totalTurns).toBe(1);
+    expect(store.getSteps("batch-commit-1")).toHaveLength(1);
+    expect(store.searchTurnsVector(vecA, 5).map((r) => r.sessionId)).toContain("batch-commit-1");
+    expect(store.searchTurnsVector(vecB, 5).map((r) => r.sessionId)).toContain("batch-commit-2");
+
+    // 2. Full-batch rollback when item 2 violates a real SQLite CHECK constraint
+    const rollbackVec = makeUnitVector(21);
+    expect(() =>
+      store.saveSessions([
+        {
+          session: makeSession("batch-rollback-1"),
+          turns: [
+            {
+              turnIndex: 1,
+              userPrompt: "Should be rolled back",
+              assistantResponse: "Must not persist",
+              turnVector: rollbackVec,
+              createdAt: 1700000003000,
+            },
+          ],
+        },
+        {
+          session: makeSession("batch-rollback-2", {
+            lifecycle: {
+              status: "invalid_lifecycle_constraint_violation" as unknown as "completed",
+              hasTurnCompletion: true,
+            },
+          }),
+        },
+      ]),
+    ).toThrow();
+
+    expect(store.getSession("batch-rollback-1")).toBeNull();
+    expect(store.getSession("batch-rollback-2")).toBeNull();
+    expect(store.searchTurnsVector(rollbackVec, 5).map((r) => r.sessionId)).not.toContain("batch-rollback-1");
+
+    // Subsequent transaction succeeds cleanly (proving ROLLBACK cleared the failed tx)
+    expect(() => store.saveSession(makeSession("post-rollback-ok"))).not.toThrow();
+    expect(store.getSession("post-rollback-ok")?.id).toBe("post-rollback-ok");
   });
 });

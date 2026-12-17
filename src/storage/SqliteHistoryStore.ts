@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { getAntigravityAdapter } from "../adapters/Antigravity.js";
 import type {
   ArtifactDescriptor,
@@ -31,6 +31,7 @@ import {
   type HistoryStore,
   type ListSessionsOptions,
   type SearchHistoryFilter,
+  type SessionSaveBatchItem,
   type TurnEmbeddingMeta,
   turnEmbeddingKey,
   type VectorInput,
@@ -354,107 +355,40 @@ export function buildToolUsageReport(
 
 export class SqliteHistoryStore implements HistoryStore {
   private readonly db: DatabaseSync;
+  private vectorEpoch = 0;
+  private readonly stmtSelectExistingSession: StatementSync;
+  private readonly stmtSelectSessionCreatedAt: StatementSync;
+  private readonly stmtSelectParentSession: StatementSync;
+  private readonly stmtInsertParentRootStub: StatementSync;
+  private readonly stmtUpsertSession: StatementSync;
+  private readonly stmtInsertChildStub: StatementSync;
+  private readonly stmtUpdateChildLink: StatementSync;
+  private readonly stmtCountDirectChildren: StatementSync;
+  private readonly stmtCascadeDescendants: StatementSync;
+  private readonly stmtDeleteTurns: StatementSync;
+  private readonly stmtInsertTurn: StatementSync;
+  private readonly stmtInsertEmbedding: StatementSync;
+  private readonly stmtDeleteSteps: StatementSync;
+  private readonly stmtInsertStep: StatementSync;
+  private readonly stmtInsertStepPayload: StatementSync;
+  private readonly stmtGetSessionById: StatementSync;
+  private readonly stmtGetTurnEmbeddingsMeta: StatementSync;
 
   constructor(dbPath: string, options?: OpenDatabaseOptions) {
     const db = openDatabase(dbPath, options);
     try {
       initDatabaseSchema(db);
       this.db = db;
-    } catch (err) {
-      try {
-        db.close();
-      } catch {}
-      throw err;
-    }
-  }
-
-  saveSession(session: SessionData, turns?: TurnData[], steps?: StepData[]): void {
-    const db = this.db;
-    db.exec("BEGIN TRANSACTION;");
-    try {
-      const safeSteps = steps || session.steps || [];
-      const artifactsJson =
-        session.artifacts && session.artifacts.length > 0 ? JSON.stringify(session.artifacts) : null;
-      const filesTouchedJson =
-        session.filesTouched && session.filesTouched.length > 0 ? JSON.stringify(session.filesTouched) : null;
-      const metadataJson =
-        session.metadata && Object.keys(session.metadata).length > 0 ? JSON.stringify(session.metadata) : null;
-
-      const existing = db
-        .prepare(
-          "SELECT parent_id, root_id, depth, title, error_count, total_turns, total_steps FROM sessions WHERE id = ?",
-        )
-        .get(session.id) as any;
-      let effectiveParentId = session.parentId || null;
-      if (!effectiveParentId && existing?.parent_id) {
-        const pCheck = db.prepare("SELECT created_at FROM sessions WHERE id = ?").get(existing.parent_id) as any;
-        if (pCheck && pCheck.created_at <= (session.createdAt ?? Date.now())) {
-          effectiveParentId = existing.parent_id;
-        }
-      }
-      if (effectiveParentId === session.id || session.rootId === session.id) {
-        effectiveParentId = null;
-      }
-
-      let parentRow: any;
-      if (effectiveParentId) {
-        parentRow = db.prepare("SELECT id, root_id, depth FROM sessions WHERE id = ?").get(effectiveParentId) as any;
-      }
-
-      let resolvedDepth = session.depth && session.depth > 0 ? session.depth : 0;
-      if (!resolvedDepth) {
-        resolvedDepth = parentRow ? (parentRow.depth ?? 0) + 1 : (existing?.depth ?? 0);
-      }
-      const resolvedRootId =
-        session.rootId || parentRow?.root_id || parentRow?.id || effectiveParentId || existing?.root_id || null;
-
-      // 1. Pre-insert stub records for parent and root before primary upsert
-      const insertStub = db.prepare(`
+      this.stmtSelectExistingSession = db.prepare(
+        "SELECT parent_id, root_id, depth, title, error_count, total_turns, total_steps FROM sessions WHERE id = ?",
+      );
+      this.stmtSelectSessionCreatedAt = db.prepare("SELECT created_at FROM sessions WHERE id = ?");
+      this.stmtSelectParentSession = db.prepare("SELECT id, root_id, depth FROM sessions WHERE id = ?");
+      this.stmtInsertParentRootStub = db.prepare(`
         INSERT OR IGNORE INTO sessions (id, adapter, title, created_at, last_active_at, first_prompt)
         VALUES (?, ?, 'Unknown Session', ?, ?, '')
       `);
-      if (effectiveParentId) {
-        insertStub.run(
-          effectiveParentId,
-          session.adapter || "unknown",
-          session.createdAt || Date.now(),
-          session.lastActiveAt || Date.now(),
-        );
-      }
-      if (resolvedRootId && resolvedRootId !== effectiveParentId && resolvedRootId !== session.id) {
-        insertStub.run(
-          resolvedRootId,
-          session.adapter || "unknown",
-          session.createdAt || Date.now(),
-          session.lastActiveAt || Date.now(),
-        );
-      }
-
-      const stepTimestamps = safeSteps.map((s) => s.createdAt).filter((t): t is number => t !== undefined);
-      const lastActiveAt =
-        stepTimestamps.length > 0
-          ? Math.max(...stepTimestamps)
-          : (session.lastActiveAt ?? session.createdAt ?? Date.now());
-
-      const totalTurns =
-        turns !== undefined
-          ? turns.filter((t) => !t.isUndone).length
-          : (session.totalTurns ?? existing?.total_turns ?? 0);
-      const totalSteps =
-        steps !== undefined
-          ? steps.filter((s) => !s.isUndone).length
-          : (session.totalSteps ?? existing?.total_steps ?? safeSteps.filter((s) => !s.isUndone).length);
-      const errorCount =
-        turns !== undefined
-          ? turns.reduce((acc, t) => (!t.isUndone ? acc + (t.errorCount ?? 0) : acc), 0)
-          : (session.errorCount ?? existing?.error_count ?? 0);
-      const lifecycleStatus = session.lifecycle?.status ?? "completed";
-      const hasTurnCompletion = session.lifecycle?.hasTurnCompletion !== false ? 1 : 0;
-      const lastStepIndex = session.lifecycle?.lastStepIndex ?? null;
-      const lastToolExecuted = session.lifecycle?.lastToolExecuted ?? null;
-
-      // 2. Primary session upsert
-      db.prepare(`
+      this.stmtUpsertSession = db.prepare(`
         INSERT INTO sessions (
           id, adapter, title, role, project_path, created_at, last_active_at,
           parent_id, root_id, depth, total_turns, total_steps, total_tokens, error_count,
@@ -507,73 +441,20 @@ export class SqliteHistoryStore implements HistoryStore {
           has_turn_completion = excluded.has_turn_completion,
           last_step_index = excluded.last_step_index,
           last_tool_executed = excluded.last_tool_executed;
-      `).run(
-        session.id,
-        session.adapter ?? "unknown",
-        session.title ?? "Untitled Session",
-        session.role ?? null,
-        session.projectPath ?? null,
-        session.createdAt ?? Date.now(),
-        lastActiveAt,
-        effectiveParentId,
-        resolvedRootId,
-        resolvedDepth,
-        totalTurns,
-        totalSteps,
-        session.totalTokens ?? 0,
-        errorCount,
-        artifactsJson,
-        filesTouchedJson,
-        session.firstPrompt ?? "",
-        metadataJson,
-        session.logMtime ?? null,
-        session.logSize ?? null,
-        lifecycleStatus,
-        hasTurnCompletion,
-        lastStepIndex,
-        lastToolExecuted,
-      );
-
-      // 3. Pre-insert child stubs AND resolve backward linkage strictly before transcript_steps
-      const childStubStmt = db.prepare(`
+      `);
+      this.stmtInsertChildStub = db.prepare(`
         INSERT OR IGNORE INTO sessions (id, adapter, title, created_at, last_active_at, first_prompt, parent_id, root_id, depth)
         VALUES (?, ?, 'Unknown Subagent', ?, ?, '', ?, ?, ?)
       `);
-      const updateChildLinkStmt = db.prepare(`
+      this.stmtUpdateChildLink = db.prepare(`
         UPDATE sessions
         SET parent_id = ?,
             root_id = ?,
             depth = CASE WHEN depth = 0 AND ? > 0 THEN ? ELSE depth END
         WHERE id = ? AND parent_id IS NULL AND (created_at >= ? OR created_at IS NULL)
       `);
-      const referencedChildIds = new Set<string>([
-        ...(Array.isArray(session.subagentIds) ? session.subagentIds : []),
-        ...safeSteps.filter((st: any) => st?.subagentSessionId).map((st: any) => st.subagentSessionId as string),
-      ]);
-      for (const childId of referencedChildIds) {
-        if (childId && childId !== session.id) {
-          childStubStmt.run(
-            childId,
-            session.adapter || "unknown",
-            session.createdAt || Date.now(),
-            session.lastActiveAt || Date.now(),
-            session.id,
-            resolvedRootId || session.id,
-            resolvedDepth + 1,
-          );
-          updateChildLinkStmt.run(
-            session.id,
-            resolvedRootId || session.id,
-            resolvedDepth + 1,
-            resolvedDepth + 1,
-            childId,
-            session.createdAt || 0,
-          );
-        }
-      }
-
-      // 4. Depth-bounded recursive multi-level hierarchy descendant cascade
-      const cascadeDescendantsStmt = db.prepare(`
+      this.stmtCountDirectChildren = db.prepare("SELECT COUNT(*) AS cnt FROM sessions WHERE parent_id = ? AND id != ?");
+      this.stmtCascadeDescendants = db.prepare(`
         WITH RECURSIVE descendants(id, new_root, new_depth, path) AS (
           SELECT id, ?, ? + 1, ',' || ? || ',' || id || ','
           FROM sessions
@@ -589,135 +470,324 @@ export class SqliteHistoryStore implements HistoryStore {
             depth = (SELECT new_depth FROM descendants WHERE descendants.id = sessions.id)
         WHERE id IN (SELECT id FROM descendants);
       `);
-      cascadeDescendantsStmt.run(resolvedRootId || session.id, resolvedDepth, session.id, session.id, session.id);
-
-      // 5. Insert transcript_turns and sparse turn_embeddings
-      if (turns !== undefined) {
-        db.prepare("DELETE FROM transcript_turns WHERE session_id = ?").run(session.id);
-
-        if (turns.length > 0) {
-          const insertTurn = db.prepare(`
-            INSERT INTO transcript_turns (
-              session_id, turn_index, user_prompt, assistant_response,
-              input_tokens, output_tokens, thinking_tokens,
-              tool_count, error_count, duration_ms, is_undone, created_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `);
-
-          const insertEmbedding = db.prepare(`
-            INSERT INTO turn_embeddings (turn_id, model, dim, text_hash, vector)
-            VALUES (?, 'Xenova/all-MiniLM-L6-v2', ?, ?, ?)
-          `);
-
-          for (const turn of turns) {
-            const userPrompt = turn.userPrompt ?? "";
-            const assistantResponse = turn.assistantResponse ?? null;
-            const info = insertTurn.run(
-              session.id,
-              turn.turnIndex,
-              userPrompt,
-              assistantResponse,
-              turn.inputTokens ?? 0,
-              turn.outputTokens ?? 0,
-              turn.thinkingTokens ?? 0,
-              turn.toolCount ?? 0,
-              turn.errorCount ?? 0,
-              turn.durationMs ?? 0,
-              turn.isUndone ? 1 : 0,
-              turn.createdAt ?? session.createdAt ?? Date.now(),
-            );
-
-            if (turn.turnVector != null && turn.turnVector.length > 0) {
-              const vectorBlob = normalizeTurnVector(turn.turnVector);
-              const textHash = computeTurnTextHash(userPrompt, assistantResponse);
-              insertEmbedding.run(Number(info.lastInsertRowid), EMBEDDING_DIMENSION, textHash, vectorBlob);
-            }
-          }
-        }
-      }
-
-      // 6. Insert transcript_steps and sparse zstd step_payloads
-      if (steps !== undefined) {
-        db.prepare("DELETE FROM transcript_steps WHERE session_id = ?").run(session.id);
-
-        if (steps.length > 0) {
-          const insertStep = db.prepare(`
-            INSERT INTO transcript_steps (
-              session_id, turn_index, step_index, step_order, category, type, kind,
-              status, tool_name, server_name, file_path,
-              exit_code, tool_duration_ms, subagent_session_id, created_at, is_undone,
-              input_tokens, cache_read_tokens, cache_write_tokens, context_tokens,
-              thinking_tokens, output_tokens, token_source
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `);
-
-          const insertStepPayload = db.prepare(`
-            INSERT INTO step_payloads (
-              step_id, error_message, content_z, thinking_z, tool_args_z, tool_result_z
-            )
-            VALUES (?, ?, ?, ?, ?, ?)
-          `);
-
-          for (const step of steps) {
-            const info = insertStep.run(
-              session.id,
-              step.turnIndex ?? 1,
-              step.stepIndex,
-              step.stepOrder ?? step.stepIndex,
-              step.category ?? "agent",
-              step.type ?? null,
-              step.kind ?? null,
-              step.status ?? "DONE",
-              step.toolName ?? null,
-              step.serverName ?? null,
-              step.filePath ?? null,
-              step.exitCode ?? null,
-              step.toolDurationMs ?? null,
-              step.subagentSessionId ?? null,
-              step.createdAt ?? session.createdAt ?? Date.now(),
-              step.isUndone ? 1 : 0,
-              step.inputTokens ?? null,
-              step.cacheReadTokens ?? null,
-              step.cacheWriteTokens ?? null,
-              step.contextTokens ?? null,
-              step.thinkingTokens ?? null,
-              step.outputTokens ?? null,
-              step.tokenSource ?? null,
-            );
-
-            const errorMessage = step.errorMessage && step.errorMessage.length > 0 ? step.errorMessage : null;
-            const contentZ = encodePayload(step.content);
-            const thinkingZ = encodePayload(step.thinking);
-            const toolArgsZ = encodePayload(step.toolArgs);
-            const toolResultZ = encodePayload(step.toolResult);
-
-            if (
-              errorMessage !== null ||
-              contentZ !== null ||
-              thinkingZ !== null ||
-              toolArgsZ !== null ||
-              toolResultZ !== null
-            ) {
-              insertStepPayload.run(
-                Number(info.lastInsertRowid),
-                errorMessage,
-                contentZ,
-                thinkingZ,
-                toolArgsZ,
-                toolResultZ,
-              );
-            }
-          }
-        }
-      }
-
-      db.exec("COMMIT;");
+      this.stmtDeleteTurns = db.prepare("DELETE FROM transcript_turns WHERE session_id = ?");
+      this.stmtInsertTurn = db.prepare(`
+        INSERT INTO transcript_turns (
+          session_id, turn_index, user_prompt, assistant_response,
+          input_tokens, output_tokens, thinking_tokens,
+          tool_count, error_count, duration_ms, is_undone, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      this.stmtInsertEmbedding = db.prepare(`
+        INSERT INTO turn_embeddings (turn_id, model, dim, text_hash, vector)
+        VALUES (?, 'Xenova/all-MiniLM-L6-v2', ?, ?, ?)
+      `);
+      this.stmtDeleteSteps = db.prepare("DELETE FROM transcript_steps WHERE session_id = ?");
+      this.stmtInsertStep = db.prepare(`
+        INSERT INTO transcript_steps (
+          session_id, turn_index, step_index, step_order, category, type, kind,
+          status, tool_name, server_name, file_path,
+          exit_code, tool_duration_ms, subagent_session_id, created_at, is_undone,
+          input_tokens, cache_read_tokens, cache_write_tokens, context_tokens,
+          thinking_tokens, output_tokens, token_source
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      this.stmtInsertStepPayload = db.prepare(`
+        INSERT INTO step_payloads (
+          step_id, error_message, content_z, thinking_z, tool_args_z, tool_result_z
+        )
+        VALUES (?, ?, ?, ?, ?, ?)
+      `);
+      this.stmtGetSessionById = db.prepare("SELECT * FROM sessions WHERE id = ?");
+      this.stmtGetTurnEmbeddingsMeta = db.prepare(`
+        SELECT t.turn_index, t.is_undone, te.text_hash, te.model, te.vector
+        FROM transcript_turns t
+        INNER JOIN turn_embeddings te ON te.turn_id = t.id
+        WHERE t.session_id = ?
+        ORDER BY t.turn_index ASC, t.is_undone ASC
+      `);
     } catch (err) {
-      db.exec("ROLLBACK;");
+      try {
+        db.close();
+      } catch {}
       throw err;
     }
+  }
+
+  saveSession(session: SessionData, turns?: TurnData[], steps?: StepData[]): void {
+    this.saveSessions([{ session, turns, steps }]);
+  }
+
+  saveSessions(items: readonly SessionSaveBatchItem[]): void {
+    if (items.length === 0) {
+      return;
+    }
+    const db = this.db;
+    let vectorsModified = false;
+    db.exec("BEGIN IMMEDIATE;");
+    try {
+      for (const item of items) {
+        if (this.saveSessionInTx(item.session, item.turns, item.steps)) {
+          vectorsModified = true;
+        }
+      }
+      db.exec("COMMIT;");
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK;");
+      } catch {}
+      throw err;
+    }
+    if (vectorsModified) {
+      this.vectorEpoch += 1;
+    }
+  }
+
+  private saveSessionInTx(session: SessionData, turns?: TurnData[], steps?: StepData[]): boolean {
+    let vectorsModified = false;
+    const safeSteps = steps || session.steps || [];
+    const artifactsJson = session.artifacts && session.artifacts.length > 0 ? JSON.stringify(session.artifacts) : null;
+    const filesTouchedJson =
+      session.filesTouched && session.filesTouched.length > 0 ? JSON.stringify(session.filesTouched) : null;
+    const metadataJson =
+      session.metadata && Object.keys(session.metadata).length > 0 ? JSON.stringify(session.metadata) : null;
+
+    const existing = this.stmtSelectExistingSession.get(session.id) as any;
+    let effectiveParentId = session.parentId || null;
+    if (!effectiveParentId && existing?.parent_id) {
+      const pCheck = this.stmtSelectSessionCreatedAt.get(existing.parent_id) as any;
+      if (pCheck && pCheck.created_at <= (session.createdAt ?? Date.now())) {
+        effectiveParentId = existing.parent_id;
+      }
+    }
+    if (effectiveParentId === session.id || session.rootId === session.id) {
+      effectiveParentId = null;
+    }
+
+    let parentRow: any;
+    if (effectiveParentId) {
+      parentRow = this.stmtSelectParentSession.get(effectiveParentId) as any;
+    }
+
+    let resolvedDepth = session.depth && session.depth > 0 ? session.depth : 0;
+    if (!resolvedDepth) {
+      resolvedDepth = parentRow ? (parentRow.depth ?? 0) + 1 : (existing?.depth ?? 0);
+    }
+    const resolvedRootId =
+      session.rootId || parentRow?.root_id || parentRow?.id || effectiveParentId || existing?.root_id || null;
+
+    // 1. Pre-insert stub records for parent and root before primary upsert
+    if (effectiveParentId) {
+      this.stmtInsertParentRootStub.run(
+        effectiveParentId,
+        session.adapter || "unknown",
+        session.createdAt || Date.now(),
+        session.lastActiveAt || Date.now(),
+      );
+    }
+    if (resolvedRootId && resolvedRootId !== effectiveParentId && resolvedRootId !== session.id) {
+      this.stmtInsertParentRootStub.run(
+        resolvedRootId,
+        session.adapter || "unknown",
+        session.createdAt || Date.now(),
+        session.lastActiveAt || Date.now(),
+      );
+    }
+
+    let maxStepTs = -Infinity;
+    for (let i = 0; i < safeSteps.length; i++) {
+      const ts = safeSteps[i].createdAt;
+      if (ts !== undefined && ts > maxStepTs) {
+        maxStepTs = ts;
+      }
+    }
+    const lastActiveAt =
+      maxStepTs !== -Infinity ? maxStepTs : (session.lastActiveAt ?? session.createdAt ?? Date.now());
+
+    const totalTurns =
+      turns !== undefined
+        ? turns.filter((t) => !t.isUndone).length
+        : (session.totalTurns ?? existing?.total_turns ?? 0);
+    const totalSteps =
+      steps !== undefined
+        ? steps.filter((s) => !s.isUndone).length
+        : (session.totalSteps ?? existing?.total_steps ?? safeSteps.filter((s) => !s.isUndone).length);
+    const errorCount =
+      turns !== undefined
+        ? turns.reduce((acc, t) => (!t.isUndone ? acc + (t.errorCount ?? 0) : acc), 0)
+        : (session.errorCount ?? existing?.error_count ?? 0);
+    const lifecycleStatus = session.lifecycle?.status ?? "completed";
+    const hasTurnCompletion = session.lifecycle?.hasTurnCompletion !== false ? 1 : 0;
+    const lastStepIndex = session.lifecycle?.lastStepIndex ?? null;
+    const lastToolExecuted = session.lifecycle?.lastToolExecuted ?? null;
+
+    // 2. Primary session upsert
+    this.stmtUpsertSession.run(
+      session.id,
+      session.adapter ?? "unknown",
+      session.title ?? "Untitled Session",
+      session.role ?? null,
+      session.projectPath ?? null,
+      session.createdAt ?? Date.now(),
+      lastActiveAt,
+      effectiveParentId,
+      resolvedRootId,
+      resolvedDepth,
+      totalTurns,
+      totalSteps,
+      session.totalTokens ?? 0,
+      errorCount,
+      artifactsJson,
+      filesTouchedJson,
+      session.firstPrompt ?? "",
+      metadataJson,
+      session.logMtime ?? null,
+      session.logSize ?? null,
+      lifecycleStatus,
+      hasTurnCompletion,
+      lastStepIndex,
+      lastToolExecuted,
+    );
+
+    // 3. Pre-insert child stubs AND resolve backward linkage strictly before transcript_steps
+    const referencedChildIds = new Set<string>();
+    if (Array.isArray(session.subagentIds)) {
+      for (const id of session.subagentIds) {
+        if (id) referencedChildIds.add(id);
+      }
+    }
+    for (let i = 0; i < safeSteps.length; i++) {
+      const subId = safeSteps[i]?.subagentSessionId;
+      if (subId) referencedChildIds.add(subId);
+    }
+    for (const childId of referencedChildIds) {
+      if (childId && childId !== session.id) {
+        this.stmtInsertChildStub.run(
+          childId,
+          session.adapter || "unknown",
+          session.createdAt || Date.now(),
+          session.lastActiveAt || Date.now(),
+          session.id,
+          resolvedRootId || session.id,
+          resolvedDepth + 1,
+        );
+        this.stmtUpdateChildLink.run(
+          session.id,
+          resolvedRootId || session.id,
+          resolvedDepth + 1,
+          resolvedDepth + 1,
+          childId,
+          session.createdAt || 0,
+        );
+      }
+    }
+
+    // 4. Depth-bounded recursive multi-level hierarchy descendant cascade (skipped on leaf sessions)
+    const childCountRow = this.stmtCountDirectChildren.get(session.id, session.id) as { cnt: number } | undefined;
+    if ((childCountRow?.cnt ?? 0) > 0) {
+      this.stmtCascadeDescendants.run(resolvedRootId || session.id, resolvedDepth, session.id, session.id, session.id);
+    }
+
+    // 5. Insert transcript_turns and sparse turn_embeddings
+    if (turns !== undefined) {
+      const delInfo = this.stmtDeleteTurns.run(session.id);
+      const deleteTurnsChanges = Number(delInfo.changes ?? 0);
+      let insertedEmbeddingCount = 0;
+
+      if (turns.length > 0) {
+        for (const turn of turns) {
+          const userPrompt = turn.userPrompt ?? "";
+          const assistantResponse = turn.assistantResponse ?? null;
+          const info = this.stmtInsertTurn.run(
+            session.id,
+            turn.turnIndex,
+            userPrompt,
+            assistantResponse,
+            turn.inputTokens ?? 0,
+            turn.outputTokens ?? 0,
+            turn.thinkingTokens ?? 0,
+            turn.toolCount ?? 0,
+            turn.errorCount ?? 0,
+            turn.durationMs ?? 0,
+            turn.isUndone ? 1 : 0,
+            turn.createdAt ?? session.createdAt ?? Date.now(),
+          );
+
+          if (turn.turnVector != null && turn.turnVector.length > 0) {
+            const vectorBlob = normalizeTurnVector(turn.turnVector);
+            const textHash = computeTurnTextHash(userPrompt, assistantResponse);
+            this.stmtInsertEmbedding.run(Number(info.lastInsertRowid), EMBEDDING_DIMENSION, textHash, vectorBlob);
+            insertedEmbeddingCount += 1;
+          }
+        }
+      }
+
+      if (deleteTurnsChanges > 0 || insertedEmbeddingCount > 0) {
+        vectorsModified = true;
+      }
+    }
+
+    // 6. Insert transcript_steps and sparse zstd step_payloads
+    if (steps !== undefined) {
+      this.stmtDeleteSteps.run(session.id);
+
+      if (steps.length > 0) {
+        for (const step of steps) {
+          const info = this.stmtInsertStep.run(
+            session.id,
+            step.turnIndex ?? 1,
+            step.stepIndex,
+            step.stepOrder ?? step.stepIndex,
+            step.category ?? "agent",
+            step.type ?? null,
+            step.kind ?? null,
+            step.status ?? "DONE",
+            step.toolName ?? null,
+            step.serverName ?? null,
+            step.filePath ?? null,
+            step.exitCode ?? null,
+            step.toolDurationMs ?? null,
+            step.subagentSessionId ?? null,
+            step.createdAt ?? session.createdAt ?? Date.now(),
+            step.isUndone ? 1 : 0,
+            step.inputTokens ?? null,
+            step.cacheReadTokens ?? null,
+            step.cacheWriteTokens ?? null,
+            step.contextTokens ?? null,
+            step.thinkingTokens ?? null,
+            step.outputTokens ?? null,
+            step.tokenSource ?? null,
+          );
+
+          const errorMessage = step.errorMessage && step.errorMessage.length > 0 ? step.errorMessage : null;
+          const contentZ = encodePayload(step.content);
+          const thinkingZ = encodePayload(step.thinking);
+          const toolArgsZ = encodePayload(step.toolArgs);
+          const toolResultZ = encodePayload(step.toolResult);
+
+          if (
+            errorMessage !== null ||
+            contentZ !== null ||
+            thinkingZ !== null ||
+            toolArgsZ !== null ||
+            toolResultZ !== null
+          ) {
+            this.stmtInsertStepPayload.run(
+              Number(info.lastInsertRowid),
+              errorMessage,
+              contentZ,
+              thinkingZ,
+              toolArgsZ,
+              toolResultZ,
+            );
+          }
+        }
+      }
+    }
+
+    return vectorsModified;
   }
 
   getSessionLogStats(): Map<string, { logMtime: number; logSize: number }> {
@@ -734,7 +804,7 @@ export class SqliteHistoryStore implements HistoryStore {
   getSession(id: string): SessionData | null {
     const resolvedId = this.resolveSessionId(id);
     if (!resolvedId) return null;
-    const row = this.db.prepare("SELECT * FROM sessions WHERE id = ?").get(resolvedId) as any;
+    const row = this.stmtGetSessionById.get(resolvedId) as any;
     if (!row) return null;
 
     return {
@@ -951,17 +1021,7 @@ export class SqliteHistoryStore implements HistoryStore {
     const resolvedId = this.resolveSessionId(sessionId);
     if (!resolvedId) return new Map();
 
-    const rows = this.db
-      .prepare(
-        `
-          SELECT t.turn_index, t.is_undone, te.text_hash, te.model, te.vector
-          FROM transcript_turns t
-          INNER JOIN turn_embeddings te ON te.turn_id = t.id
-          WHERE t.session_id = ?
-          ORDER BY t.turn_index ASC, t.is_undone ASC
-        `,
-      )
-      .all(resolvedId) as Array<{
+    const rows = this.stmtGetTurnEmbeddingsMeta.all(resolvedId) as Array<{
       turn_index: number;
       is_undone: number;
       text_hash: string;

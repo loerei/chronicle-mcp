@@ -107,8 +107,15 @@ export function turnEmbeddingKey(turnIndex: number, isUndone: boolean): string {
   return `${turnIndex}:${isUndone ? 1 : 0}`;
 }
 
+export interface SessionSaveBatchItem {
+  session: SessionData;
+  turns?: TurnData[];
+  steps?: StepData[];
+}
+
 export interface HistoryStore {
   saveSession(session: SessionData, turns?: TurnData[], steps?: StepData[]): void;
+  saveSessions(items: readonly SessionSaveBatchItem[]): void;
   getSession(id: string): SessionData | null;
   listSessions(options?: ListSessionsOptions): SessionData[];
   getTurns(sessionId: string, options?: GetTurnsOptions): TurnData[];

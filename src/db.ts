@@ -15,6 +15,7 @@ export {
   type OpenDatabaseOptions,
   type SearchHistoryFilter,
   type SearchResult,
+  type SessionSaveBatchItem,
   type StepCategory,
   type StepSortMode,
   type TurnEmbeddingMeta,
