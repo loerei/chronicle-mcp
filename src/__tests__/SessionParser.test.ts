@@ -5,9 +5,10 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, it } from "vitest";
 import { AntigravityAdapter, discoverBrainArtifacts, parseAntigravity } from "../adapters/antigravity/index.js";
-import { CursorAdapter } from "../adapters/Cursor.js";
+import { CursorAdapter } from "../adapters/cursor/index.js";
+import { parseCursorComposer } from "../adapters/cursor/parser.js";
 import { ADAPTERS, type DiscoverSessionsOptions, type HistoryAdapter } from "../adapters/index.js";
-import { cleanUserRequest, countTokens, SessionParser } from "../adapters/SessionParser.js";
+import { cleanUserRequest, estimateTokensFromText as countTokens } from "../adapters/utils.js";
 import { SqliteHistoryStore, setStore } from "../db.js";
 import { type EmbeddingClient, getEmbeddingClient, setEmbeddingClient } from "../embeddings.js";
 import { syncHistory, syncSingleSession } from "../index.js";
@@ -782,7 +783,7 @@ Always write clean code
         ],
       };
 
-      const session = SessionParser.parseCursorComposer(composerId, composerState);
+      const session = parseCursorComposer(composerId, composerState);
       assert.ok(session);
       assert.strictEqual(session.id, composerId);
       assert.strictEqual(session.adapter, "cursor");
