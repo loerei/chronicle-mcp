@@ -1,38 +1,26 @@
-import { getEncoding, type Tiktoken } from "js-tiktoken";
 import type { ChunkData, SessionData, SessionLifecycle, StepData, TurnData } from "./types.js";
+import {
+  cleanUserRequest,
+  estimateTokensFromText,
+  extractDirectoryPathsFromCall,
+  extractFilePathsFromCall,
+  inferProjectPath,
+  inferToolKind,
+  normalizePayload,
+  type ParserToolKind,
+  parseToolCallMeta,
+} from "./utils.js";
 
-// Top-level pre-compiled regular expressions for prompt sanitization
-const RE_ADDITIONAL_METADATA = /<ADDITIONAL_METADATA\b[^>]*>[\s\S]*?<\/ADDITIONAL_METADATA>/gi;
-const RE_SYSTEM_PROMPT = /<SYSTEM_PROMPT\b[^>]*>[\s\S]*?<\/SYSTEM_PROMPT>/gi;
-const RE_USER_INSTRUCTIONS = /<user_instructions\b[^>]*>[\s\S]*?<\/user_instructions>/gi;
-const RE_USER_REQUEST_TAGS = /<\/?USER_REQUEST\b[^>]*>/gi;
-
-let cachedTokenizer: Tiktoken | null = null;
-
-function getTokenizer(): Tiktoken {
-  cachedTokenizer ??= getEncoding("cl100k_base");
-  return cachedTokenizer;
-}
+export {
+  cleanUserRequest,
+  extractDirectoryPathsFromCall,
+  extractFilePathsFromCall,
+  normalizePayload,
+  type ParserToolKind,
+};
 
 export function countTokens(text: string | null | undefined): number {
-  if (!text) return 0;
-  const str = String(text);
-  const clean = typeof (str as any).toWellFormed === "function" ? (str as any).toWellFormed() : str;
-  try {
-    return getTokenizer().encode(clean).length;
-  } catch {
-    return Math.ceil(clean.length / 4);
-  }
-}
-
-export function cleanUserRequest(text: string): string {
-  if (!text) return "";
-  let cleaned = text;
-  cleaned = cleaned.replace(RE_ADDITIONAL_METADATA, "");
-  cleaned = cleaned.replace(RE_SYSTEM_PROMPT, "");
-  cleaned = cleaned.replace(RE_USER_INSTRUCTIONS, "");
-  cleaned = cleaned.replace(RE_USER_REQUEST_TAGS, "");
-  return cleaned.trim();
+  return estimateTokensFromText(text);
 }
 
 function jsonParse(str: string): any {
@@ -43,140 +31,8 @@ function jsonParse(str: string): any {
   }
 }
 
-export function normalizePayload(val: any): string | undefined {
-  if (val === undefined || val === null) {
-    return undefined;
-  }
-  if (typeof val === "string") {
-    return val;
-  }
-  try {
-    return JSON.stringify(val);
-  } catch {
-    return String(val);
-  }
-}
-
-const FILE_ARG_KEYS = [
-  "target_file",
-  "TargetFile",
-  "AbsolutePath",
-  "filePath",
-  "file_path",
-  "NotebookPath",
-  "ImagePaths",
-  "image_paths",
-  "target_path",
-  "TargetPath",
-];
-
-const DIR_ARG_KEYS = ["Cwd", "cwd", "DirectoryPath", "directoryPath", "SearchPath", "search_path"];
-
-function sanitizePath(raw: string): string | null {
-  if (typeof raw !== "string") return null;
-  let p = raw.trim();
-  if (!p) return null;
-  if (p.startsWith("file:///")) {
-    p = p.slice(8);
-  } else if (p.startsWith("file://")) {
-    p = p.slice(7);
-  }
-  return p.replaceAll("\\", "/");
-}
-
-export function extractFilePathsFromCall(call: any): string[] {
-  if (!call) return [];
-  const args = call.args || call.arguments || {};
-  const paths: string[] = [];
-
-  const checkValue = (val: any) => {
-    if (typeof val === "string") {
-      const sanitized = sanitizePath(val);
-      if (sanitized) paths.push(sanitized);
-    } else if (Array.isArray(val)) {
-      for (const item of val) {
-        if (typeof item === "string") {
-          const sanitized = sanitizePath(item);
-          if (sanitized) paths.push(sanitized);
-        }
-      }
-    }
-  };
-
-  for (const key of FILE_ARG_KEYS) {
-    if (args[key] !== undefined) {
-      checkValue(args[key]);
-    }
-  }
-
-  if (args.Arguments && typeof args.Arguments === "object") {
-    const nested = args.Arguments;
-    for (const key of FILE_ARG_KEYS) {
-      if (nested[key] !== undefined) {
-        checkValue(nested[key]);
-      }
-    }
-  }
-
-  return paths;
-}
-
-export function extractDirectoryPathsFromCall(call: any): string[] {
-  if (!call) return [];
-  const args = call.args || call.arguments || {};
-  const dirs: string[] = [];
-
-  const checkValue = (val: any) => {
-    if (typeof val === "string") {
-      const sanitized = sanitizePath(val);
-      if (sanitized) dirs.push(sanitized);
-    }
-  };
-
-  for (const key of DIR_ARG_KEYS) {
-    if (args[key] !== undefined) {
-      checkValue(args[key]);
-    }
-  }
-
-  if (args.Arguments && typeof args.Arguments === "object") {
-    const nested = args.Arguments;
-    for (const key of DIR_ARG_KEYS) {
-      if (nested[key] !== undefined) {
-        checkValue(nested[key]);
-      }
-    }
-  }
-
-  return dirs;
-}
-
-function parseUsersPath(parts: string[]): string | null {
-  if (parts.length >= 5 && parts[1].toLowerCase() === "users" && parts[2]) {
-    const isGemini = parts[3] === ".gemini";
-    const isProjects = parts[3].toLowerCase() === "projects";
-    if ((isGemini || isProjects) && parts[4]) {
-      return `${parts[0]}/${parts[1]}/${parts[2]}/${parts[3]}/${parts[4]}`;
-    }
-  }
-  return null;
-}
-
 function parseProjectFromPath(normalized: string): string | null {
-  const projMatch = /^([a-zA-Z]:\/[Pp]rojects\/[a-zA-Z0-9_-]+)/.exec(normalized);
-  if (projMatch) {
-    return projMatch[1];
-  }
-
-  const parts = normalized.split("/");
-  if (parts.length >= 3 && /^[a-zA-Z]:$/.exec(parts[0])) {
-    if (parts[1].toLowerCase() === "projects" && parts[2]) {
-      return `${parts[0]}/${parts[1]}/${parts[2]}`;
-    }
-    const usersProj = parseUsersPath(parts);
-    if (usersProj) return usersProj;
-  }
-  return null;
+  return inferProjectPath(normalized);
 }
 
 function extractProjectPathFromToolCalls(toolCalls: any[]): string | null {
@@ -195,8 +51,6 @@ function extractProjectPathFromToolCalls(toolCalls: any[]): string | null {
   return null;
 }
 
-export type ParserToolKind = "mcp" | "command" | "native" | "subagent";
-
 interface PendingToolCall {
   toolName: string;
   serverName?: string;
@@ -206,98 +60,6 @@ interface PendingToolCall {
   stepIndex: number;
   createdAt?: number;
   isUndone?: boolean;
-}
-
-function inferToolKind(toolName: string, serverName?: string): ParserToolKind {
-  const lowerTool = (toolName || "").toLowerCase();
-  const lowerServer = (serverName || "").toLowerCase();
-
-  if (
-    lowerServer === "github" ||
-    lowerServer === "google-workspace" ||
-    lowerServer === "patchitright" ||
-    lowerServer === "chronicle" ||
-    lowerServer === "jcodemunch" ||
-    lowerServer === "jdocmunch" ||
-    lowerServer === "sonarqube" ||
-    lowerServer === "chrome-devtools-mcp"
-  ) {
-    return "mcp";
-  }
-  if (
-    lowerTool === "run_command" ||
-    lowerTool === "execute_command" ||
-    lowerTool === "bash" ||
-    lowerTool === "terminal"
-  ) {
-    return "command";
-  }
-  if (
-    lowerTool === "invoke_subagent" ||
-    lowerTool === "send_message" ||
-    lowerTool === "spawn_subagent" ||
-    lowerTool === "manage_subagents"
-  ) {
-    return "subagent";
-  }
-  if (lowerServer || lowerTool.startsWith("mcp_")) {
-    return "mcp";
-  }
-  return "native";
-}
-
-const KNOWN_SERVERS = [
-  "github",
-  "google-workspace",
-  "google_workspace",
-  "patchitright",
-  "chronicle",
-  "jcodemunch",
-  "jdocmunch",
-  "sonarqube",
-  "chrome-devtools-mcp",
-  "chrome_devtools_mcp",
-];
-
-function parseToolCallMeta(call: any): {
-  toolName: string;
-  serverName?: string;
-  kind: "mcp" | "command" | "native" | "subagent";
-  filePath?: string;
-  toolArgs?: string;
-} {
-  let rawName: string = call.name || call.tool_name || call.ToolName || "";
-  let serverName: string | undefined = call.server_name || call.ServerName || undefined;
-  const args = call.args || call.arguments || call.Arguments || {};
-
-  // Handle call_mcp_tool wrapper pattern
-  if (rawName === "call_mcp_tool" && args.ToolName) {
-    rawName = args.ToolName;
-    if (args.ServerName) {
-      serverName = args.ServerName;
-    }
-  } else if (rawName.startsWith("mcp_")) {
-    const parts = rawName.split("_");
-    if (parts.length >= 3) {
-      serverName = parts[1];
-      rawName = parts.slice(2).join("_");
-    }
-  } else {
-    for (const s of KNOWN_SERVERS) {
-      if (rawName.startsWith(s + "_")) {
-        serverName = s.replaceAll("_", "-");
-        rawName = rawName.slice(s.length + 1);
-        break;
-      }
-    }
-  }
-
-  const kind = inferToolKind(rawName, serverName);
-  const filePaths = extractFilePathsFromCall(call);
-  const filePath = filePaths.length > 0 ? filePaths[0] : undefined;
-  const toolArgs = normalizePayload(args);
-
-  return { toolName: rawName, serverName, kind, filePath, toolArgs };
 }
 
 export class SessionParser {
@@ -422,9 +184,13 @@ export class SessionParser {
 
         // Extract projectPath from user prompt if present
         if (rawContent.includes("Workspace mapping") || rawContent.includes("active workspaces")) {
-          const match = rawContent.match(/d:\\Projects\\[a-z0-9_-]+/i) || rawContent.match(/[a-zA-Z]:\\[^\s]+/);
+          const match =
+            rawContent.match(/\\\\[^\s<>"']+/) ||
+            rawContent.match(/[a-zA-Z]:\\[^\s<>"']+/) ||
+            rawContent.match(/\/(?:Users|home|workspace)\/[^\s<>"']+/);
           if (match) {
-            projectPath = match[0].replaceAll("\\", "/");
+            const candidate = match[0].replaceAll("\\", "/");
+            projectPath = parseProjectFromPath(candidate) || candidate;
           }
         }
 

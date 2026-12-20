@@ -16,11 +16,9 @@ import { getEmbeddingClient } from "./embeddings.js";
 
 export type { GranularDetailLevel, TranscriptComponentDetailLevel, TranscriptDetailLevel };
 
-import { getEncoding } from "js-tiktoken";
 import { getAntigravityAdapter } from "./adapters/Antigravity.js";
+import { estimateTokensFromText, stripAnsi } from "./adapters/utils.js";
 import { formatSearchHistoryMarkdown, projectFields } from "./presentation.js";
-
-const encoder = getEncoding("cl100k_base");
 
 export type SearchResult = DbSearchResult;
 
@@ -105,9 +103,7 @@ function tryFormatPayload(data: any, maxChars: number): string {
       const parsed = JSON.parse(data);
       text = JSON.stringify(parsed, null, 2);
     } catch {
-      // Strip ANSI escape codes
-      // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional ANSI escape code stripping
-      text = data.replace(/\x1b\[[0-9;]*m/g, "");
+      text = stripAnsi(data);
     }
   } else {
     try {
@@ -948,8 +944,8 @@ function analyzeSteps(steps: StepData[]): StepAnalysis {
     }
 
     const thinkingStr = step.thinking || "";
-    stepContextTokens.push(contextText ? encoder.encode(contextText).length : 0);
-    stepThinkingTokens.push(thinkingStr ? encoder.encode(thinkingStr).length : 0);
+    stepContextTokens.push(contextText ? estimateTokensFromText(contextText) : 0);
+    stepThinkingTokens.push(thinkingStr ? estimateTokensFromText(thinkingStr) : 0);
   }
 
   return { minCreatedAt, maxCreatedAt, errorStepsCount, toolCallsCount, stepContextTokens, stepThinkingTokens };
@@ -1140,7 +1136,7 @@ function computeSingleSessionMetrics(sessionId: string, session: any, steps: Ste
     }
 
     if (fullChunksText) {
-      const total = encoder.encode(fullChunksText).length;
+      const total = estimateTokensFromText(fullChunksText);
       cacheMissTokens = Math.ceil(total * 0.6);
       estimatedOutputTokens = Math.ceil(total * 0.4);
       cumulativeInputTokens = cacheMissTokens;

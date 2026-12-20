@@ -35,8 +35,7 @@
   },
   "dependencies": {
     "@huggingface/transformers": "^3.0.0",
-    "@modelcontextprotocol/sdk": "^1.0.1",
-    "js-tiktoken": "^1.0.21"
+    "@modelcontextprotocol/sdk": "^1.0.1"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.11",
