@@ -84,6 +84,11 @@ Always write clean code
       const tokens = countTokens(loneSurrogate);
       assert.ok(tokens > 0);
     });
+
+    it("should safely handle <|endoftext|> special tokens via byte estimation", () => {
+      const special = "before <|endoftext|> after";
+      assert.strictEqual(countTokens(special), Math.ceil(Buffer.byteLength(special, "utf8") / 4));
+    });
   });
 
   describe("parseAntigravity Turn Segmentation & Paired Tool Execution", () => {
