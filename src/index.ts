@@ -6,8 +6,7 @@ import { fileURLToPath } from "node:url";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js"; // NOSONAR
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { getAntigravityAdapter } from "./adapters/Antigravity.js";
-import { ADAPTERS } from "./adapters/index.js";
+import { ADAPTERS, formatSessionLink, getInboxForSession, getSessionArtifactDir } from "./adapters/index.js";
 import type { SessionRelationshipNode, SessionRelationshipResult, TurnData } from "./adapters/types.js";
 import { closeStore, getStore, type StepCategory } from "./db.js";
 import { getEmbeddingClient } from "./embeddings.js";
@@ -1232,9 +1231,7 @@ export async function handleGetSessionRelationship(args: any): Promise<any> {
       maxDepth,
       includeAncestors,
       includeMandate,
-      inboxProvider: includeInbox
-        ? (id, adapter) => (adapter === "antigravity" ? getAntigravityAdapter().getInbox(id) : undefined)
-        : undefined,
+      inboxProvider: includeInbox ? (id, adapter) => getInboxForSession(id, adapter) : undefined,
     });
 
     if (!rel) {
@@ -1412,8 +1409,7 @@ async function handleGetSessionDetails(args: any): Promise<any> {
   if (details.parent_id) {
     const parent = store.getSession(details.parent_id);
     if (parent) {
-      const homedir = os.homedir();
-      md += `* **Parent Session**: **[${parent.title}](file:///${homedir.replaceAll("\\", "/")}/.gemini/antigravity/brain/${details.parent_id})** (\`${details.parent_id}\`)\n`;
+      md += `* **Parent Session**: **${formatSessionLink(details.parent_id, parent.adapter, parent.title)}** (\`${details.parent_id}\`)\n`;
     }
   }
   md += `\n--- \n\n`;
@@ -1438,9 +1434,8 @@ async function handleGetSessionDetails(args: any): Promise<any> {
   const subagents = store.listSessions({ parentId: details.id });
   if (subagents && subagents.length > 0) {
     md += `### Subagents Spawned\n`;
-    const homedir = os.homedir();
     for (const sub of subagents) {
-      md += `*   **[${sub.title}](file:///${homedir.replaceAll("\\", "/")}/.gemini/antigravity/brain/${sub.id})** (\`${sub.id}\`)\n`;
+      md += `*   **${formatSessionLink(sub.id, sub.adapter, sub.title)}** (\`${sub.id}\`)\n`;
     }
     md += `\n`;
   }
@@ -1478,16 +1473,26 @@ export async function handleGetSessionArtifacts(args: any, brainBaseDir?: string
 
     const includeSubtree = args?.includeSubtree === true;
     const artifactNameFilter = args?.artifactName as string | undefined;
-    const homedir = os.homedir();
-    const brainDir = brainBaseDir || path.join(homedir, ".gemini", "antigravity", "brain");
 
     const store = getStore();
+    const resolveArtifactDir = (sid: string): string | null => {
+      if (brainBaseDir) {
+        const base = path.resolve(brainBaseDir);
+        const clean = sid.replace(/^["']|["']$/g, "").trim();
+        if (!clean) return null;
+        const resolved = path.resolve(base, clean);
+        const rel = path.relative(base, resolved);
+        return rel && !rel.startsWith("..") && !path.isAbsolute(rel) ? resolved : null;
+      }
+      return getSessionArtifactDir(sid, store.getSession(sid)?.adapter);
+    };
+
     const descriptors = store.getArtifactDescriptors(sessionId, includeSubtree, artifactNameFilter);
 
     // Fallback: If DB had no descriptors for current session, inspect disk
     if (descriptors.length === 0) {
-      const sessionDir = path.join(brainDir, sessionId);
-      if (fs.existsSync(sessionDir)) {
+      const sessionDir = resolveArtifactDir(sessionId);
+      if (sessionDir && fs.existsSync(sessionDir)) {
         try {
           const diskFiles = fs.readdirSync(sessionDir).filter((f) => f.endsWith(".md"));
           for (const df of diskFiles) {
@@ -1516,7 +1521,12 @@ export async function handleGetSessionArtifacts(args: any, brainBaseDir?: string
     const MAX_ARTIFACT_BYTES = 512 * 1024; // 512 KB
 
     for (const desc of descriptors) {
-      const targetSessionDir = path.join(brainDir, desc.sessionId);
+      const targetSessionDir = resolveArtifactDir(desc.sessionId);
+      if (!targetSessionDir) {
+        md += `## File: ${desc.filename} (Session: ${desc.sessionId})\n\n`;
+        md += `> [!WARNING]\n> Path traversal blocked or artifact directory unavailable for session "${desc.sessionId}".\n\n---\n\n`;
+        continue;
+      }
       const targetPath = path.resolve(targetSessionDir, desc.filename);
 
       // Sibling directory escape & containment check
@@ -1862,8 +1872,8 @@ export async function handleGetSessionBenchmarks(args: any): Promise<any> {
 
       const durationText = m.durationMs === null ? "N/A" : `${(m.durationMs / 1000).toFixed(1)}s`;
       const titleText = m.title.length > 40 ? m.title.slice(0, 37) + "..." : m.title;
-      const homedir = os.homedir();
-      const sessionLink = `[${titleText}](file:///${homedir.replaceAll("\\", "/")}/.gemini/antigravity/brain/${m.sessionId})`;
+      const adapterName = getStore().getSession(m.sessionId)?.adapter;
+      const sessionLink = formatSessionLink(m.sessionId, adapterName, titleText);
 
       md += `| ${sessionLink}<br>\`${m.sessionId.slice(0, 8)}\` | ${groupName} | ${m.totalSteps} | ${m.toolCallsCount} | ${durationText} | ${m.cumulativeInputTokens.toLocaleString()} | ${m.cacheHitRate.toFixed(1)}% | ${m.estimatedCostSavings.toFixed(1)}% | ${m.peakContextSize.toLocaleString()} | ${m.currentContextSize.toLocaleString()} | ${m.estimatedOutputTokens.toLocaleString()} | ${m.checkpointsCount ?? 0} | ${m.errorStepsCount} |\n`;
     }

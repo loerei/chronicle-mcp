@@ -636,7 +636,7 @@ export class SessionParser {
           status: "interrupted_mid_turn",
           hasTurnCompletion: false,
           lastStepIndex: lastStep.stepIndex,
-          lastToolExecuted: lastStep.toolName,
+          lastToolExecuted: lastStep.category === undefined ? lastStep.toolName : undefined,
         };
       }
     }

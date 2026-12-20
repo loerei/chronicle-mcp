@@ -3,6 +3,7 @@ import type {
   ArtifactDescriptor,
   PerToolStat,
   SessionData,
+  SessionLifecycle,
   SessionRelationshipNode,
   SessionRelationshipResult,
   StepData,
@@ -96,26 +97,35 @@ function decodeStepPayloadColumn(
   }
 }
 
+export function toSessionLifecycle(
+  status: string | null | undefined,
+  hasTurnCompletion?: number | boolean | null,
+  lastStepIndex?: number | null,
+  lastToolExecuted?: string | null,
+): SessionLifecycle {
+  const stepIndex = lastStepIndex ?? undefined;
+  const toolExecuted = lastToolExecuted ?? undefined;
+  if (status === "interrupted_mid_turn" || status === "in_flight" || status === "orphaned") {
+    return { status, hasTurnCompletion: false, lastStepIndex: stepIndex, lastToolExecuted: toolExecuted };
+  }
+  if (hasTurnCompletion === false || hasTurnCompletion === 0) {
+    return {
+      status: "interrupted_mid_turn",
+      hasTurnCompletion: false,
+      lastStepIndex: stepIndex,
+      lastToolExecuted: toolExecuted,
+    };
+  }
+  return { status: "completed", hasTurnCompletion: true, lastStepIndex: stepIndex, lastToolExecuted: toolExecuted };
+}
+
 export function mapRowToStepData(r: any): StepData {
-  return {
+  const base = {
     stepIndex: r.step_index,
     turnIndex: r.turn_index,
     stepOrder: r.step_order,
-    category: r.category,
     type: r.type ?? undefined,
-    kind: r.kind ?? undefined,
     status: r.status,
-    content: decodeStepPayloadColumn(r, "content_z", r.content_z),
-    thinking: decodeStepPayloadColumn(r, "thinking_z", r.thinking_z),
-    toolName: r.tool_name ?? undefined,
-    serverName: r.server_name ?? undefined,
-    filePath: r.file_path ?? undefined,
-    exitCode: r.exit_code ?? undefined,
-    errorMessage: r.error_message ?? undefined,
-    toolArgs: decodeStepPayloadColumn(r, "tool_args_z", r.tool_args_z),
-    toolResult: decodeStepPayloadColumn(r, "tool_result_z", r.tool_result_z),
-    toolDurationMs: r.tool_duration_ms ?? undefined,
-    subagentSessionId: r.subagent_session_id ?? undefined,
     createdAt: r.created_at,
     isUndone: r.is_undone === 1,
     inputTokens: r.input_tokens ?? undefined,
@@ -125,6 +135,60 @@ export function mapRowToStepData(r: any): StepData {
     thinkingTokens: r.thinking_tokens ?? undefined,
     outputTokens: r.output_tokens ?? undefined,
     tokenSource: (r.token_source as StepData["tokenSource"]) ?? undefined,
+  };
+  const content = decodeStepPayloadColumn(r, "content_z", r.content_z);
+  const thinking = decodeStepPayloadColumn(r, "thinking_z", r.thinking_z);
+  const toolArgs = decodeStepPayloadColumn(r, "tool_args_z", r.tool_args_z);
+  const toolResult = decodeStepPayloadColumn(r, "tool_result_z", r.tool_result_z);
+  const hasDialogueFields = content !== undefined || thinking !== undefined;
+  const hasExecutionFields =
+    r.kind != null ||
+    r.tool_name != null ||
+    r.server_name != null ||
+    r.file_path != null ||
+    r.exit_code != null ||
+    r.error_message != null ||
+    toolArgs !== undefined ||
+    toolResult !== undefined ||
+    r.tool_duration_ms != null ||
+    r.subagent_session_id != null;
+  if (r.category === "user" || r.category === "system") {
+    return { ...base, category: r.category, content };
+  }
+  if (r.category === "agent" && !hasExecutionFields) {
+    return { ...base, category: "agent", content, thinking };
+  }
+  if (r.category === "execution" && !hasDialogueFields) {
+    return {
+      ...base,
+      category: "execution",
+      kind: r.kind ?? undefined,
+      toolName: r.tool_name ?? undefined,
+      serverName: r.server_name ?? undefined,
+      filePath: r.file_path ?? undefined,
+      exitCode: r.exit_code ?? undefined,
+      errorMessage: r.error_message ?? undefined,
+      toolArgs,
+      toolResult,
+      toolDurationMs: r.tool_duration_ms ?? undefined,
+      subagentSessionId: r.subagent_session_id ?? undefined,
+    };
+  }
+  return {
+    ...base,
+    category: undefined,
+    kind: r.kind ?? undefined,
+    content,
+    thinking,
+    toolName: r.tool_name ?? undefined,
+    serverName: r.server_name ?? undefined,
+    filePath: r.file_path ?? undefined,
+    exitCode: r.exit_code ?? undefined,
+    errorMessage: r.error_message ?? undefined,
+    toolArgs,
+    toolResult,
+    toolDurationMs: r.tool_duration_ms ?? undefined,
+    subagentSessionId: r.subagent_session_id ?? undefined,
   };
 }
 
@@ -671,7 +735,9 @@ export class SqliteHistoryStore implements HistoryStore {
       }
     }
     for (let i = 0; i < safeSteps.length; i++) {
-      const subId = safeSteps[i]?.subagentSessionId;
+      const step = safeSteps[i];
+      const subId =
+        step && (step.category === "execution" || step.category === undefined) ? step.subagentSessionId : undefined;
       if (subId) referencedChildIds.add(subId);
     }
     for (const childId of referencedChildIds) {
@@ -752,21 +818,33 @@ export class SqliteHistoryStore implements HistoryStore {
 
       if (steps.length > 0) {
         for (const step of steps) {
+          const isExecLike = step.category === "execution" || step.category === undefined;
+          const storedCategory =
+            step.category ??
+            (step.toolName != null ||
+            step.toolArgs != null ||
+            step.toolResult != null ||
+            step.errorMessage != null ||
+            step.serverName != null ||
+            step.filePath != null ||
+            step.kind != null
+              ? "execution"
+              : "agent");
           const info = this.stmtInsertStep.run(
             session.id,
             step.turnIndex ?? 1,
             step.stepIndex,
             step.stepOrder ?? step.stepIndex,
-            step.category ?? "agent",
-            step.type ?? null,
-            step.kind ?? null,
+            storedCategory,
+            typeof step.type === "string" ? step.type : null,
+            isExecLike ? (step.kind ?? null) : null,
             step.status ?? "DONE",
-            step.toolName ?? null,
-            step.serverName ?? null,
-            step.filePath ?? null,
-            step.exitCode ?? null,
-            step.toolDurationMs ?? null,
-            step.subagentSessionId ?? null,
+            isExecLike ? (step.toolName ?? null) : null,
+            isExecLike ? (step.serverName ?? null) : null,
+            isExecLike ? (step.filePath ?? null) : null,
+            isExecLike ? (step.exitCode ?? null) : null,
+            isExecLike ? (step.toolDurationMs ?? null) : null,
+            isExecLike ? (step.subagentSessionId ?? null) : null,
             step.createdAt ?? session.createdAt ?? Date.now(),
             step.isUndone ? 1 : 0,
             step.inputTokens ?? null,
@@ -778,11 +856,14 @@ export class SqliteHistoryStore implements HistoryStore {
             step.tokenSource ?? null,
           );
 
-          const errorMessage = step.errorMessage && step.errorMessage.length > 0 ? step.errorMessage : null;
-          const contentZ = encodePayload(step.content);
-          const thinkingZ = encodePayload(step.thinking);
-          const toolArgsZ = encodePayload(step.toolArgs);
-          const toolResultZ = encodePayload(step.toolResult);
+          const rawError = isExecLike ? step.errorMessage : undefined;
+          const errorMessage = rawError && rawError.length > 0 ? rawError : null;
+          const contentZ = encodePayload(step.category === "execution" ? undefined : step.content);
+          const thinkingZ = encodePayload(
+            step.category === "agent" || step.category === undefined ? step.thinking : undefined,
+          );
+          const toolArgsZ = encodePayload(isExecLike ? step.toolArgs : undefined);
+          const toolResultZ = encodePayload(isExecLike ? step.toolResult : undefined);
 
           if (
             errorMessage !== null ||
@@ -845,12 +926,12 @@ export class SqliteHistoryStore implements HistoryStore {
       metadata: row.metadata ? JSON.parse(row.metadata) : {},
       logMtime: row.log_mtime ?? undefined,
       logSize: row.log_size ?? undefined,
-      lifecycle: {
-        status: row.lifecycle_status || "completed",
-        hasTurnCompletion: row.has_turn_completion !== 0,
-        lastStepIndex: row.last_step_index ?? undefined,
-        lastToolExecuted: row.last_tool_executed ?? undefined,
-      },
+      lifecycle: toSessionLifecycle(
+        row.lifecycle_status,
+        row.has_turn_completion,
+        row.last_step_index,
+        row.last_tool_executed,
+      ),
     };
   }
 
@@ -883,12 +964,7 @@ export class SqliteHistoryStore implements HistoryStore {
       metadata: r.metadata ? JSON.parse(r.metadata) : {},
       logMtime: r.log_mtime ?? undefined,
       logSize: r.log_size ?? undefined,
-      lifecycle: {
-        status: r.lifecycle_status || "completed",
-        hasTurnCompletion: r.has_turn_completion !== 0,
-        lastStepIndex: r.last_step_index ?? undefined,
-        lastToolExecuted: r.last_tool_executed ?? undefined,
-      },
+      lifecycle: toSessionLifecycle(r.lifecycle_status, r.has_turn_completion, r.last_step_index, r.last_tool_executed),
     }));
   }
 
@@ -1217,12 +1293,12 @@ export class SqliteHistoryStore implements HistoryStore {
         depth,
         totalTurns: row.total_turns,
         artifacts: row.artifacts ? (typeof row.artifacts === "string" ? JSON.parse(row.artifacts) : row.artifacts) : [],
-        lifecycle: {
-          status: row.lifecycle_status || "completed",
-          hasTurnCompletion: row.has_turn_completion !== 0,
-          lastStepIndex: row.last_step_index ?? undefined,
-          lastToolExecuted: row.last_tool_executed ?? undefined,
-        },
+        lifecycle: toSessionLifecycle(
+          row.lifecycle_status,
+          row.has_turn_completion,
+          row.last_step_index,
+          row.last_tool_executed,
+        ),
       };
       if (includeMandate && row.first_prompt) {
         node.mandate = row.first_prompt;

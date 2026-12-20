@@ -43,7 +43,7 @@ export class AntigravityAdapter implements HistoryAdapter {
     if (!session.steps) return;
     for (const step of session.steps) {
       if (step.type === "CONVERSATION_HISTORY" || step.category === "system") {
-        const historyText = step.content || "";
+        const historyText = step.category !== "execution" ? step.content || "" : "";
         const linesInHistory = historyText.split("\n");
         for (const hLine of linesInHistory) {
           const match = /## Conversation\s+([a-fA-F0-9-]+):\s*(.*)/.exec(hLine);
@@ -216,6 +216,32 @@ export class AntigravityAdapter implements HistoryAdapter {
     return sessions;
   }
 
+  getArtifactBaseDir(): string {
+    return this.brainDir;
+  }
+
+  getSessionArtifactDir(sessionId: string): string | null {
+    const cleanId = String(sessionId ?? "")
+      .replace(/^["']|["']$/g, "")
+      .trim();
+    if (!cleanId) return null;
+    const base = path.resolve(this.brainDir);
+    const resolved = path.resolve(base, cleanId);
+    const rel = path.relative(base, resolved);
+    return rel && !rel.startsWith("..") && !path.isAbsolute(rel) ? resolved : null;
+  }
+
+  discoverArtifacts(sessionId: string): string[] {
+    const dir = this.getSessionArtifactDir(sessionId);
+    return dir ? discoverBrainArtifacts(dir) : [];
+  }
+
+  formatSessionUri(sessionId: string): string {
+    const dir = this.getSessionArtifactDir(sessionId);
+    if (!dir) return `conversation://${sessionId}`;
+    return `file:///${dir.replaceAll("\\", "/")}`;
+  }
+
   getInbox(sessionId: string): SessionInbox {
     const cleanId = String(sessionId)
       .replace(/^["']|["']$/g, "")
@@ -275,6 +301,14 @@ export class AntigravityAdapter implements HistoryAdapter {
   }
 }
 
+type AdapterChangeListener = (active: AntigravityAdapter) => void;
+const adapterChangeListeners = new Set<AdapterChangeListener>();
+
+export function onAntigravityAdapterChange(listener: AdapterChangeListener): () => void {
+  adapterChangeListeners.add(listener);
+  return () => adapterChangeListeners.delete(listener);
+}
+
 let defaultAntigravityAdapter: AntigravityAdapter | null = null;
 export function getAntigravityAdapter(): AntigravityAdapter {
   if (!defaultAntigravityAdapter) {
@@ -285,4 +319,8 @@ export function getAntigravityAdapter(): AntigravityAdapter {
 
 export function setAntigravityAdapter(adapter: AntigravityAdapter | null): void {
   defaultAntigravityAdapter = adapter;
+  const active = getAntigravityAdapter();
+  for (const listener of adapterChangeListeners) {
+    listener(active);
+  }
 }
