@@ -953,4 +953,59 @@ describe("Benchmarking Logic", () => {
     assert.strictEqual(m.checkpointsCount, 1);
     assert.ok(m.cacheHitRate > 90 && m.cacheHitRate < 91, `Expected ~90.5% cache hit rate, got ${m.cacheHitRate}`);
   });
+
+  it("handles missing optional exact token fields and keeps historical peak above final context", async () => {
+    setStore(sqliteStore);
+    const sessionId = "bench-exact-usage-fallback-1";
+
+    const steps: StepData[] = [
+      {
+        stepIndex: 0,
+        turnIndex: 1,
+        category: "agent",
+        type: "PLANNER_RESPONSE",
+        source: "MODEL",
+        status: "DONE",
+        content: "Peak step",
+        createdAt: 1000,
+        inputTokens: 1000,
+        cacheReadTokens: 9000,
+        tokenSource: "exact",
+      },
+      {
+        stepIndex: 1,
+        turnIndex: 2,
+        category: "agent",
+        type: "PLANNER_RESPONSE",
+        source: "MODEL",
+        status: "DONE",
+        content: "Post-compaction step",
+        createdAt: 2000,
+        cacheReadTokens: 500,
+        outputTokens: 100,
+        tokenSource: "exact",
+      },
+    ];
+
+    const session: SessionData = {
+      id: sessionId,
+      adapter: "antigravity",
+      title: "Exact Usage Fallback Bench",
+      createdAt: 1000,
+      firstPrompt: "Start",
+    };
+
+    sqliteStore.saveSession(session, [], steps);
+
+    const benchmarks = await computeSessionBenchmarks([sessionId]);
+    assert.strictEqual(benchmarks.length, 1);
+    const m = benchmarks[0];
+
+    assert.strictEqual(m.cumulativeInputTokens, 10000 + 500);
+    assert.strictEqual(m.cacheHitTokens, 9500);
+    assert.strictEqual(m.cacheMissTokens, 1000);
+    assert.strictEqual(m.estimatedOutputTokens, 100);
+    assert.strictEqual(m.peakContextSize, 10000);
+    assert.strictEqual(m.currentContextSize, 600);
+  });
 });
