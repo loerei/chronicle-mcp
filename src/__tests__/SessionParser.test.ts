@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, it } from "vitest";
-import { AntigravityAdapter, discoverBrainArtifacts } from "../adapters/Antigravity.js";
+import { AntigravityAdapter, discoverBrainArtifacts, parseAntigravity } from "../adapters/antigravity/index.js";
 import { CursorAdapter } from "../adapters/Cursor.js";
 import { ADAPTERS, type DiscoverSessionsOptions, type HistoryAdapter } from "../adapters/index.js";
 import { cleanUserRequest, countTokens, SessionParser } from "../adapters/SessionParser.js";
@@ -132,7 +132,7 @@ Always write clean code
         }),
       ].join("\n");
 
-      const session = SessionParser.parseAntigravity(sessionId, jsonl);
+      const session = parseAntigravity(sessionId, jsonl);
       assert.ok(session);
       assert.strictEqual(session.id, sessionId);
       assert.strictEqual(session.adapter, "antigravity");
@@ -209,7 +209,7 @@ Always write clean code
         }),
       ].join("\n");
 
-      const session = SessionParser.parseAntigravity(sessionId, jsonl);
+      const session = parseAntigravity(sessionId, jsonl);
       assert.ok(session);
       const turn = session.turns![0];
       // Expect 1 user step and 1 execution step (NO phantom agent step)
@@ -254,7 +254,7 @@ Always write clean code
         }),
       ].join("\n");
 
-      const session = SessionParser.parseAntigravity(sessionId, jsonl);
+      const session = parseAntigravity(sessionId, jsonl);
       assert.ok(session);
       assert.strictEqual(session.turns?.length, 2);
 
@@ -315,7 +315,7 @@ Always write clean code
         }),
       ].join("\n");
 
-      const session = SessionParser.parseAntigravity(sessionId, jsonl);
+      const session = parseAntigravity(sessionId, jsonl);
       assert.ok(session);
       const turn = session.turns![0];
       assert.strictEqual(turn.toolCount, 4); // 2 executed + 1 unsolicited + 1 pending
@@ -377,7 +377,7 @@ Always write clean code
         }),
       ].join("\n");
 
-      const session = SessionParser.parseAntigravity(sessionId, jsonl);
+      const session = parseAntigravity(sessionId, jsonl);
       assert.ok(session);
       assert.strictEqual(session.turns?.length, 3); // 1 active Turn 1, 1 undone Turn 2, 1 active Turn 3
       assert.strictEqual(session.totalTurns, 2); // only active turns
@@ -429,7 +429,7 @@ Always write clean code
         }),
       ].join("\n");
 
-      const session = SessionParser.parseAntigravity(sessionId, jsonl);
+      const session = parseAntigravity(sessionId, jsonl);
       assert.ok(session);
       assert.deepStrictEqual(session.subagentIds, ["child-subagent-uuid-1"]);
     });
@@ -467,7 +467,7 @@ Always write clean code
         }),
       ].join("\n");
 
-      const session = SessionParser.parseAntigravity(sessionId, jsonl);
+      const session = parseAntigravity(sessionId, jsonl);
       assert.ok(session);
       assert.ok(session.filesTouched?.includes("d:/Projects/app/img1.png"));
       assert.ok(session.filesTouched?.includes("d:/Projects/app/img2.png"));
@@ -492,7 +492,7 @@ Always write clean code
         }),
       ].join("\n");
 
-      const session = SessionParser.parseAntigravity(sessionId, jsonl);
+      const session = parseAntigravity(sessionId, jsonl);
       assert.ok(session);
       assert.deepStrictEqual(session.lifecycle, {
         status: "completed",
@@ -526,7 +526,7 @@ Always write clean code
         }),
       ].join("\n");
 
-      const session = SessionParser.parseAntigravity(sessionId, jsonl);
+      const session = parseAntigravity(sessionId, jsonl);
       assert.ok(session);
       assert.deepStrictEqual(session.lifecycle, {
         status: "interrupted_mid_turn",
@@ -536,9 +536,9 @@ Always write clean code
       });
     });
 
-    it("should stably sort raw events by step_index ASC when logs flush out-of-order", () => {
+    it("should process raw events in arrival order and treat decreasing step_index as rollback (INTENTIONALLY_CHANGED)", () => {
       const sessionId = "session-out-of-order";
-      // step 2 appears before step 1 in raw JSONL lines due to async flush
+      // step 1 arriving after step 2 triggers rollback detection instead of global pre-sorting
       const jsonl = [
         JSON.stringify({
           type: "USER_INPUT",
@@ -550,26 +550,28 @@ Always write clean code
           type: "MCP_TOOL",
           step_index: 2,
           status: "DONE",
-          content: "File contents here",
+          content: "Superseded result",
           created_at: "2026-08-20T10:00:03.000Z",
         }),
         JSON.stringify({
           type: "PLANNER_RESPONSE",
           step_index: 1,
-          content: "",
+          content: "Surviving reply",
           tool_calls: [{ name: "view_file", arguments: { AbsolutePath: "d:/file.ts" } }],
           created_at: "2026-08-20T10:00:01.000Z",
         }),
       ].join("\n");
 
-      const session = SessionParser.parseAntigravity(sessionId, jsonl);
+      const session = parseAntigravity(sessionId, jsonl);
       assert.ok(session);
       const turn = session.turns![0];
-      const execStep = turn.steps?.find((s) => s.category === "execution");
-      assert.ok(execStep);
-      assert.strictEqual(execStep.toolName, "view_file");
-      assert.strictEqual(execStep.status, "DONE");
-      assert.strictEqual(execStep.toolResult, "File contents here");
+      const undoneExec = turn.steps?.find((s) => s.stepIndex === 2);
+      assert.ok(undoneExec);
+      assert.strictEqual(undoneExec.isUndone, true);
+      const survivingAgent = turn.steps?.find((s) => s.stepIndex === 1 && s.category === "agent");
+      assert.ok(survivingAgent);
+      assert.strictEqual(survivingAgent.isUndone, false);
+      assert.strictEqual(turn.assistantResponse, "Surviving reply");
     });
 
     it("should classify compaction resumption headers as system CHECKPOINT steps", () => {
@@ -597,7 +599,7 @@ Always write clean code
         }),
       ].join("\n");
 
-      const session = SessionParser.parseAntigravity(sessionId, jsonl);
+      const session = parseAntigravity(sessionId, jsonl);
       assert.ok(session);
       const allSteps = session.turns!.flatMap((t) => t.steps || []);
       const ckpt = allSteps.find((s) => s.type === "CHECKPOINT");

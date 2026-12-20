@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "vitest";
-import { AntigravityAdapter, getAntigravityAdapter, setAntigravityAdapter } from "../adapters/Antigravity.js";
+import { AntigravityAdapter, getAntigravityAdapter, setAntigravityAdapter } from "../adapters/antigravity/index.js";
 import { ADAPTERS, formatSessionLink, getSessionArtifactDir } from "../adapters/index.js";
 import type { SessionData, StepData, TurnData } from "../adapters/types.js";
 import { SqliteHistoryStore, setStore } from "../db.js";
