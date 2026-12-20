@@ -1,13 +1,15 @@
 import assert from "node:assert";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { ProgressNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, beforeEach, describe, it } from "vitest";
 import { ADAPTERS, type DiscoverSessionsOptions, type HistoryAdapter } from "../adapters/index.js";
 import type { SessionData, StepData, TurnData } from "../adapters/types.js";
+import { loadConfig } from "../config.js";
 import { SqliteHistoryStore, setStore } from "../db.js";
 import { type EmbeddingClient, getEmbeddingClient, setEmbeddingClient } from "../embeddings.js";
-import { resetKillswitchState, server } from "../index.js";
+import { createChronicleServer } from "../index.js";
 import { MockEmbeddingClient } from "./doubles/MockEmbeddingClient.js";
 
 function extractFirstText(result: Record<string, unknown>): string {
@@ -25,8 +27,9 @@ describe("MCP Protocol Wire Contract (InMemoryTransport)", () => {
   let originalEmbeddingClient: EmbeddingClient;
   let originalAdapters: HistoryAdapter[];
   let origAutoSync: string | undefined;
-  let origLegacyTools: string | undefined;
   let client: Client;
+  let mcpServer: McpServer;
+  let closeStoreCalls: number;
   let clientTransport: InMemoryTransport;
   let serverTransport: InMemoryTransport;
   let stubDiscoverCalls: number;
@@ -166,10 +169,8 @@ describe("MCP Protocol Wire Contract (InMemoryTransport)", () => {
     seedGoldenFixtures();
 
     origAutoSync = process.env.CHRONICLE_AUTO_SYNC;
-    origLegacyTools = process.env.CHRONICLE_ENABLE_LEGACY_TOOLS;
     delete process.env.CHRONICLE_AUTO_SYNC;
-    delete process.env.CHRONICLE_ENABLE_LEGACY_TOOLS;
-    resetKillswitchState();
+    closeStoreCalls = 0;
 
     stubDiscoverCalls = 0;
     lastDiscoverOptions = undefined;
@@ -213,18 +214,26 @@ describe("MCP Protocol Wire Contract (InMemoryTransport)", () => {
     ADAPTERS.splice(0, ADAPTERS.length, stubAdapter);
 
     [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    mcpServer = createChronicleServer(loadConfig([], {}), {
+      store,
+      adapters: [stubAdapter],
+      embeddingClient: new MockEmbeddingClient(),
+      closeStore: () => {
+        closeStoreCalls++;
+      },
+    });
     client = new Client({
       name: "chronicle-contract-test-client",
       version: "1.0.0",
     });
 
-    await server.connect(serverTransport);
+    await mcpServer.connect(serverTransport);
     await client.connect(clientTransport);
   });
 
   afterEach(async () => {
     await client.close();
-    await server.close();
+    await mcpServer.close();
     await clientTransport.close();
     await serverTransport.close();
 
@@ -238,12 +247,6 @@ describe("MCP Protocol Wire Contract (InMemoryTransport)", () => {
     } else {
       delete process.env.CHRONICLE_AUTO_SYNC;
     }
-    if (origLegacyTools !== undefined) {
-      process.env.CHRONICLE_ENABLE_LEGACY_TOOLS = origLegacyTools;
-    } else {
-      delete process.env.CHRONICLE_ENABLE_LEGACY_TOOLS;
-    }
-    resetKillswitchState();
   });
 
   it("lists all 9 active default tools with schemas and excludes legacy tools by default", async () => {
@@ -275,6 +278,18 @@ describe("MCP Protocol Wire Contract (InMemoryTransport)", () => {
     assert.ok(byName.get("get_session_relationship")?.inputSchema.required?.includes("sessionId"));
     assert.ok(byName.get("get_session_artifacts")?.inputSchema.required?.includes("sessionId"));
     assert.ok(byName.get("search_history")?.inputSchema.required?.includes("query"));
+
+    // Verify official MCP ToolAnnotations on every registered tool
+    for (const tool of tools) {
+      assert.ok(tool.annotations, `Tool ${tool.name} must declare ToolAnnotations`);
+      assert.strictEqual(tool.annotations.idempotentHint, true);
+      assert.strictEqual(tool.annotations.openWorldHint, false);
+      if (tool.name === "sync_history") {
+        assert.strictEqual(tool.annotations.readOnlyHint, false);
+      } else {
+        assert.strictEqual(tool.annotations.readOnlyHint, true);
+      }
+    }
   });
 
   it("executes chronicle_guide and sync_history over JSON-RPC", async () => {
@@ -498,7 +513,7 @@ describe("MCP Protocol Wire Contract (InMemoryTransport)", () => {
       arguments: {},
     });
     assert.strictEqual(unknownRes.isError, true);
-    assert.ok(extractFirstText(unknownRes).includes('Tool "non_existent_tool" not found.'));
+    assert.ok(extractFirstText(unknownRes).includes("not found"));
 
     const missingRelRes = await client.callTool({
       name: "get_session_relationship",
@@ -512,7 +527,32 @@ describe("MCP Protocol Wire Contract (InMemoryTransport)", () => {
       arguments: {},
     });
     assert.strictEqual(missingArtRes.isError, true);
-    assert.ok(extractFirstText(missingArtRes).includes("Missing required parameter 'sessionId'"));
+    assert.ok(extractFirstText(missingArtRes).includes("sessionId"));
+
+    // Zod bounds validation rejections
+    const badLimitRes = await client.callTool({
+      name: "list_sessions",
+      arguments: { limit: 999 },
+    });
+    assert.strictEqual(badLimitRes.isError, true);
+
+    const badDepthRes = await client.callTool({
+      name: "get_session_relationship",
+      arguments: { sessionId: "contract-root-1", maxDepth: 99 },
+    });
+    assert.strictEqual(badDepthRes.isError, true);
+
+    const emptyBenchRes = await client.callTool({
+      name: "get_session_benchmarks",
+      arguments: { sessionIds: [] },
+    });
+    assert.strictEqual(emptyBenchRes.isError, true);
+
+    const wrongTypeLimitRes = await client.callTool({
+      name: "search_history",
+      arguments: { query: "storage", limit: "five" as unknown as number },
+    });
+    assert.strictEqual(wrongTypeLimitRes.isError, true);
 
     const unknownRelRes = await client.callTool({
       name: "get_session_relationship",
@@ -531,5 +571,56 @@ describe("MCP Protocol Wire Contract (InMemoryTransport)", () => {
     // Verify transport remains open and responsive after error envelopes
     const { tools } = await client.listTools();
     assert.strictEqual(tools.length, 9);
+  });
+
+  it("closes injected store cleanly when server closes", async () => {
+    const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
+    let localCloseCount = 0;
+    const localStore = new SqliteHistoryStore(":memory:");
+    const localServer = createChronicleServer(loadConfig([], {}), {
+      store: localStore,
+      adapters: [],
+      embeddingClient: new MockEmbeddingClient(),
+      closeStore: () => {
+        localCloseCount++;
+      },
+    });
+    const localClient = new Client({ name: "close-test-client", version: "1.0.0" });
+    await localServer.connect(sTrans);
+    await localClient.connect(cTrans);
+    await localClient.close();
+    await localServer.close();
+    assert.strictEqual(localCloseCount >= 1, true);
+    localStore.close();
+  });
+
+  it("supports isolated parallel createChronicleServer instances and hides sync_history when autoSync is true", async () => {
+    const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
+    const localStore = new SqliteHistoryStore(":memory:");
+    const autoSyncServer = createChronicleServer(loadConfig(["--auto-sync"], {}), {
+      store: localStore,
+      adapters: [],
+      embeddingClient: new MockEmbeddingClient(),
+      closeStore: () => {},
+    });
+    const localClient = new Client({ name: "autosync-client", version: "1.0.0" });
+    await autoSyncServer.connect(sTrans);
+    await localClient.connect(cTrans);
+    try {
+      const { tools } = await localClient.listTools();
+      assert.strictEqual(tools.length, 8);
+      assert.strictEqual(
+        tools.some((t) => t.name === "sync_history"),
+        false,
+      );
+      // Original server still exposes 9 tools (no shared mutable state)
+      const outerTools = await client.listTools();
+      assert.strictEqual(outerTools.tools.length, 9);
+      assert.strictEqual(closeStoreCalls, 0);
+    } finally {
+      await localClient.close();
+      await autoSyncServer.close();
+      localStore.close();
+    }
   });
 });

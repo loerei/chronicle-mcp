@@ -1,7 +1,10 @@
 import assert from "node:assert";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { describe, it } from "vitest";
+import { loadConfig } from "../config.js";
 import { type ChronicleGuideArgs, handleChronicleGuide } from "../guide.js";
-import { getMcpToolDefinitions, handleCallToolRequest } from "../index.js";
+import { createChronicleServer, handleCallToolRequest } from "../index.js";
 
 describe("Dynamic Topic-Based chronicle_guide Test Suite", () => {
   // Helper to extract parsed guide content
@@ -157,14 +160,25 @@ describe("Dynamic Topic-Based chronicle_guide Test Suite", () => {
   });
 
   it("TC-GUIDE-16: should dispatch chronicle_guide via handleCallToolRequest with args and schema metadata", async () => {
-    // 1. Schema metadata check
-    const defs = getMcpToolDefinitions();
-    const guideDef = defs.find((d) => d.name === "chronicle_guide");
-    assert.ok(guideDef);
-    assert.ok(guideDef.inputSchema.properties.topic);
-    assert.ok(guideDef.inputSchema.properties.topics);
-    assert.ok(Array.isArray(guideDef.inputSchema.properties.topic.enum));
-    assert.ok(guideDef.inputSchema.properties.topic.enum.includes("search"));
+    // 1. Schema metadata check via McpServer + InMemoryTransport
+    const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
+    const mcpServer = createChronicleServer(loadConfig([], {}), { closeStore: () => {} });
+    const client = new Client({ name: "guide-test-client", version: "1.0.0" });
+    await mcpServer.connect(sTrans);
+    await client.connect(cTrans);
+    try {
+      const { tools } = await client.listTools();
+      const guideDef = tools.find((d) => d.name === "chronicle_guide");
+      assert.ok(guideDef);
+      assert.ok(guideDef.inputSchema.properties?.topic);
+      assert.ok(guideDef.inputSchema.properties?.topics);
+      const topicsProp = guideDef.inputSchema.properties?.topics as { items?: { enum?: string[] } } | undefined;
+      assert.ok(Array.isArray(topicsProp?.items?.enum));
+      assert.ok(topicsProp?.items?.enum?.includes("search"));
+    } finally {
+      await client.close();
+      await mcpServer.close();
+    }
 
     // 2. Dispatcher check
     const res = await handleCallToolRequest("chronicle_guide", { topic: "subagents" });
