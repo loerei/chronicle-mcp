@@ -111,14 +111,14 @@ export async function searchHistory(
   const limit =
     typeof options.limit === "number" && !Number.isNaN(options.limit)
       ? Math.max(1, Math.min(Math.floor(options.limit), 100))
-      : 10;
+      : 5;
   const maxSnippetChars =
     typeof options.maxSnippetChars === "number" && !Number.isNaN(options.maxSnippetChars)
       ? Math.max(20, Math.min(Math.floor(options.maxSnippetChars), 500))
       : 120;
   const candidateLimit = Math.max(limit * 3, 20);
   const projectPath = options.projectPath;
-  const scope = options.scope;
+  const scope = options.scope ?? "workspace";
   const filter = options.filter;
 
   let candidates: SearchHistoryResult[] = [];
