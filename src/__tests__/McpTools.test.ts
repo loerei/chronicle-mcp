@@ -22,6 +22,7 @@ import {
   handleSearchHistory,
   isProgressiveDisclosureEnabled,
   resetKillswitchState,
+  setLegacyFlags,
 } from "../index.js";
 import { MockEmbeddingClient } from "./doubles/MockEmbeddingClient.js";
 
@@ -841,14 +842,15 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
     resetKillswitchState();
 
     try {
-      // Test falsy variants
+      // Test falsy variants via boot flag initialization
       for (const falsyVal of ["false", "0", "off", "no"]) {
         process.env.CHRONICLE_PROGRESSIVE_DISCLOSURE_ENABLED = falsyVal;
+        resetKillswitchState();
         assert.strictEqual(isProgressiveDisclosureEnabled(), false);
       }
 
       // Reverting search_history default to full JSON
-      process.env.CHRONICLE_PROGRESSIVE_DISCLOSURE_ENABLED = "false";
+      setLegacyFlags({ progressiveDisclosureEnabled: false });
       const searchRes = await handleSearchHistory({ query: "benchmark" });
       const searchData = JSON.parse(searchRes.content[0].text);
       assert.ok(Array.isArray(searchData));
