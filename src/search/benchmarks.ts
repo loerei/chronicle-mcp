@@ -1,0 +1,420 @@
+import type { SessionBenchmarkMetrics, StepData, ToolUsageReport, ToolUsageStatsOptions } from "../adapters/types.js";
+import { estimateTokensFromText } from "../adapters/utils.js";
+import { getStore } from "../db.js";
+
+interface StepAnalysis {
+  minCreatedAt: number;
+  maxCreatedAt: number;
+  errorStepsCount: number;
+  toolCallsCount: number;
+  stepContextTokens: number[];
+  stepThinkingTokens: number[];
+}
+
+function countToolCalls(toolCalls: unknown): number {
+  if (typeof toolCalls !== "string" || !toolCalls) return 0;
+  try {
+    const parsed = JSON.parse(toolCalls);
+    return Array.isArray(parsed) ? parsed.length : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function analyzeSteps(steps: StepData[]): StepAnalysis {
+  let minCreatedAt = Infinity;
+  let maxCreatedAt = -Infinity;
+  let errorStepsCount = 0;
+  let toolCallsCount = 0;
+  const stepContextTokens: number[] = [];
+  const stepThinkingTokens: number[] = [];
+
+  for (const step of steps) {
+    if (step.createdAt !== undefined) {
+      minCreatedAt = Math.min(minCreatedAt, step.createdAt);
+      maxCreatedAt = Math.max(maxCreatedAt, step.createdAt);
+    }
+
+    if (step.status === "ERROR") {
+      errorStepsCount++;
+    }
+
+    if (step.category === "execution" || (step.category === undefined && step.toolName !== undefined)) {
+      toolCallsCount++;
+    } else {
+      toolCallsCount += countToolCalls(step.type === "PLANNER_RESPONSE" ? step.toolCalls : undefined);
+    }
+
+    let contextText = "";
+    if (step.category === "user") {
+      contextText = step.content || "";
+    } else if (step.category === "agent") {
+      contextText = (step.content || "") + "\n" + (step.thinking || "");
+    } else if (step.category === "execution") {
+      contextText = [
+        step.toolName || "",
+        step.serverName || "",
+        step.filePath || "",
+        step.toolArgs || "",
+        step.toolResult || "",
+        step.errorMessage || "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+    } else if (step.category === "system") {
+      contextText = step.content || "";
+    } else {
+      // Legacy structure
+      const contentStr = step.content || "";
+      const toolCallsStr = typeof step.toolCalls === "string" ? step.toolCalls : "";
+      contextText = contentStr + toolCallsStr;
+    }
+
+    const thinkingStr = step.category === "agent" || step.category === undefined ? step.thinking || "" : "";
+    stepContextTokens.push(contextText ? estimateTokensFromText(contextText) : 0);
+    stepThinkingTokens.push(thinkingStr ? estimateTokensFromText(thinkingStr) : 0);
+  }
+
+  return { minCreatedAt, maxCreatedAt, errorStepsCount, toolCallsCount, stepContextTokens, stepThinkingTokens };
+}
+
+interface CachingMetrics {
+  cumulativeInputTokens: number;
+  cacheHitTokens: number;
+  cacheMissTokens: number;
+  estimatedOutputTokens: number;
+  lastModelCallIndex: number;
+  peakContextSize: number;
+  currentContextSize: number;
+  checkpointsCount: number;
+}
+
+export function sumTokens(tokens: number[], start: number, end: number): number {
+  let sum = 0;
+  for (let i = start; i < end; i++) {
+    sum += tokens[i];
+  }
+  return sum;
+}
+
+export function isCheckpointStep(step: StepData): boolean {
+  if (step.type === "CHECKPOINT") return true;
+  if (
+    step.category === "system" &&
+    step.content &&
+    (step.content.startsWith("{{ CHECKPOINT") ||
+      step.content.includes("CHECKPOINT") ||
+      step.content.startsWith("# Resuming from a compaction"))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function isConversationalStep(step: StepData): boolean {
+  if (step.category === "user") return true;
+  if (step.source === "USER_EXPLICIT" || step.type === "USER_INPUT") return true;
+  return false;
+}
+
+export function isPlannerResponseStep(step: StepData): boolean {
+  if (step.category === "agent") return true;
+  if (step.type === "PLANNER_RESPONSE") return true;
+  if (step.source === "MODEL" && !step.category && (!step.type || step.type === "PLANNER_RESPONSE")) return true;
+  return false;
+}
+
+function isPlannerModelCall(step: StepData, index: number, steps: StepData[]): boolean {
+  if (step.type === "PLANNER_RESPONSE" || step.source === "MODEL") return true;
+  if (step.category === "agent") return true;
+  if (step.category === "execution") {
+    // If previous step was an agent step (dialogue/thoughts) within the same model response,
+    // they share the same model call. Otherwise, sequential tool calls are distinct model invocations.
+    if (index > 0 && steps[index - 1].category === "agent") {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function simulateCaching(steps: StepData[], stepContextTokens: number[], stepThinkingTokens: number[]): CachingMetrics {
+  let cumulativeInputTokens = 0;
+  let cacheHitTokens = 0;
+  let cacheMissTokens = 0;
+  let estimatedOutputTokens = 0;
+  let peakContextSize = 0;
+  let lastModelCallIndex = -1;
+  let activeStartIndex = 0;
+  let checkpointsCount = 0;
+
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i];
+    if (isCheckpointStep(step)) {
+      activeStartIndex = i;
+      checkpointsCount++;
+      continue;
+    }
+
+    if (!isPlannerModelCall(step, i, steps)) continue;
+
+    // The context size presented to the model at step i is all accumulated preceding active steps
+    const currentContextTokens = Math.max(
+      stepContextTokens[activeStartIndex] || 0,
+      sumTokens(stepContextTokens, activeStartIndex, i),
+    );
+
+    cumulativeInputTokens += currentContextTokens;
+    if (currentContextTokens > peakContextSize) {
+      peakContextSize = currentContextTokens;
+    }
+
+    let hit = 0;
+    let miss = 0;
+
+    if (lastModelCallIndex === -1 || lastModelCallIndex < activeStartIndex) {
+      miss = currentContextTokens;
+    } else {
+      const prevContextTokens = Math.max(
+        stepContextTokens[activeStartIndex] || 0,
+        sumTokens(stepContextTokens, activeStartIndex, lastModelCallIndex + 1),
+      );
+      hit = Math.min(prevContextTokens, currentContextTokens);
+      miss = Math.max(0, currentContextTokens - prevContextTokens);
+    }
+
+    cacheHitTokens += hit;
+    cacheMissTokens += miss;
+    estimatedOutputTokens += stepContextTokens[i] + stepThinkingTokens[i];
+
+    lastModelCallIndex = i;
+  }
+
+  const currentContextSize = sumTokens(stepContextTokens, activeStartIndex, steps.length);
+
+  return {
+    cumulativeInputTokens,
+    cacheHitTokens,
+    cacheMissTokens,
+    estimatedOutputTokens,
+    lastModelCallIndex,
+    peakContextSize,
+    currentContextSize,
+    checkpointsCount,
+  };
+}
+
+function computeExactUsageMetrics(steps: StepData[], exactSteps: StepData[]): CachingMetrics {
+  let cumulativeInputTokens = 0;
+  let cacheHitTokens = 0;
+  let cacheMissTokens = 0;
+  let estimatedOutputTokens = 0;
+  let peakContextSize = 0;
+  let currentContextSize = 0;
+
+  for (const step of exactSteps) {
+    const input = step.inputTokens ?? 0;
+    const cacheRead = step.cacheReadTokens ?? 0;
+    const cacheWrite = step.cacheWriteTokens ?? 0;
+    const context = step.contextTokens ?? input + cacheRead + cacheWrite;
+    const output = step.outputTokens ?? 0;
+    const thinking = step.thinkingTokens ?? 0;
+
+    cumulativeInputTokens += context;
+    cacheHitTokens += cacheRead;
+    cacheMissTokens += input + cacheWrite;
+    estimatedOutputTokens += output + thinking;
+
+    if (context > peakContextSize) {
+      peakContextSize = context;
+    }
+    currentContextSize = context + output + thinking;
+  }
+
+  if (currentContextSize > peakContextSize) {
+    peakContextSize = currentContextSize;
+  }
+
+  const checkpointsCount = steps.filter(isCheckpointStep).length;
+
+  return {
+    cumulativeInputTokens,
+    cacheHitTokens,
+    cacheMissTokens,
+    estimatedOutputTokens,
+    lastModelCallIndex: exactSteps.length - 1,
+    peakContextSize,
+    currentContextSize,
+    checkpointsCount,
+  };
+}
+
+function computeSingleSessionMetrics(sessionId: string, session: any, steps: StepData[]): SessionBenchmarkMetrics {
+  const hasDetailedSteps = steps.length > 0;
+
+  let totalSteps = steps.length;
+  let toolCallsCount = 0;
+  let durationMs: number | null = null;
+  let cumulativeInputTokens = 0;
+  let cacheHitTokens = 0;
+  let cacheMissTokens = 0;
+  let cacheHitRate = 0;
+  let estimatedCostSavings = 0;
+  let peakContextSize = 0;
+  let currentContextSize = 0;
+  let checkpointsCount = 0;
+  let estimatedOutputTokens = 0;
+  let errorStepsCount = 0;
+
+  if (hasDetailedSteps) {
+    const analysis = analyzeSteps(steps);
+    errorStepsCount = analysis.errorStepsCount;
+    toolCallsCount = analysis.toolCallsCount;
+    const { stepContextTokens, stepThinkingTokens } = analysis;
+
+    const exactSteps = steps.filter(
+      (s) =>
+        s.tokenSource === "exact" &&
+        (s.contextTokens !== undefined ||
+          s.inputTokens !== undefined ||
+          s.cacheReadTokens !== undefined ||
+          s.cacheWriteTokens !== undefined),
+    );
+    const cache =
+      exactSteps.length > 0
+        ? computeExactUsageMetrics(steps, exactSteps)
+        : simulateCaching(steps, stepContextTokens, stepThinkingTokens);
+    cumulativeInputTokens = cache.cumulativeInputTokens;
+    cacheHitTokens = cache.cacheHitTokens;
+    cacheMissTokens = cache.cacheMissTokens;
+    estimatedOutputTokens = cache.estimatedOutputTokens;
+    peakContextSize = cache.peakContextSize;
+    currentContextSize = cache.currentContextSize;
+    checkpointsCount = cache.checkpointsCount;
+    const lastModelCallIndex = cache.lastModelCallIndex;
+
+    if (lastModelCallIndex === -1) {
+      const total = stepContextTokens.reduce((a, b) => a + b, 0);
+      cacheMissTokens = total;
+      cumulativeInputTokens = total;
+      peakContextSize = total;
+      currentContextSize = total;
+    }
+
+    if (cumulativeInputTokens > 0) {
+      cacheHitRate = (cacheHitTokens / cumulativeInputTokens) * 100;
+      estimatedCostSavings = (1 - (cacheMissTokens + 0.1 * cacheHitTokens) / cumulativeInputTokens) * 100;
+    }
+
+    if (analysis.minCreatedAt !== Infinity && analysis.maxCreatedAt !== -Infinity) {
+      durationMs = analysis.maxCreatedAt - analysis.minCreatedAt;
+    }
+  } else {
+    // Fallback
+    const chunks = session.chunks || [];
+    totalSteps = chunks.length || (session.totalSteps ?? 0);
+    let fullChunksText = "";
+    for (const chunk of chunks) {
+      fullChunksText += (chunk.text || "") + "\n";
+    }
+
+    if (fullChunksText) {
+      const total = estimateTokensFromText(fullChunksText);
+      cacheMissTokens = Math.ceil(total * 0.6);
+      estimatedOutputTokens = Math.ceil(total * 0.4);
+      cumulativeInputTokens = cacheMissTokens;
+      peakContextSize = total;
+      currentContextSize = total;
+    }
+  }
+
+  return {
+    sessionId,
+    title: session.title,
+    totalSteps,
+    toolCallsCount,
+    durationMs,
+    cumulativeInputTokens,
+    cacheHitTokens,
+    cacheMissTokens,
+    cacheHitRate,
+    estimatedCostSavings,
+    peakContextSize,
+    currentContextSize,
+    checkpointsCount,
+    estimatedOutputTokens,
+    errorStepsCount,
+    hasDetailedSteps,
+  };
+}
+
+export async function computeSessionBenchmarks(sessionIds: string[]): Promise<SessionBenchmarkMetrics[]> {
+  const store = getStore();
+  const metricsList: SessionBenchmarkMetrics[] = [];
+
+  for (const sessionId of sessionIds) {
+    const session = store.getSession(sessionId);
+    if (!session) {
+      continue;
+    }
+
+    const turns = store.getTurns(session.id, { includeUndone: false });
+    const steps = store.getSteps(session.id, { includeUndone: false });
+
+    const metrics = computeSingleSessionMetrics(session.id, session, steps);
+    if (turns.length > 0) {
+      metrics.totalTurns = turns.length;
+      let cumOutput = 0;
+      let cumThinking = 0;
+      let toolCnt = 0;
+      let errCnt = 0;
+      let totalDur = 0;
+
+      for (const turn of turns) {
+        cumOutput += turn.outputTokens ?? 0;
+        cumThinking += turn.thinkingTokens ?? 0;
+        toolCnt += turn.toolCount ?? 0;
+        errCnt += turn.errorCount ?? 0;
+        totalDur += turn.durationMs ?? 0;
+      }
+
+      if (metrics.cumulativeInputTokens === 0) {
+        let cumInput = 0;
+        for (const turn of turns) {
+          cumInput += turn.inputTokens ?? 0;
+        }
+        if (cumInput > 0) {
+          metrics.cumulativeInputTokens = cumInput;
+          metrics.peakContextSize = cumInput;
+          metrics.currentContextSize = cumInput;
+          metrics.cacheHitTokens = Math.max(0, cumInput - (turns[0].inputTokens ?? 0));
+          metrics.cacheMissTokens = cumInput - metrics.cacheHitTokens;
+          metrics.cacheHitRate = (metrics.cacheHitTokens / cumInput) * 100;
+          metrics.estimatedCostSavings =
+            (1 - (metrics.cacheMissTokens + 0.1 * metrics.cacheHitTokens) / cumInput) * 100;
+        }
+      }
+
+      if (cumOutput + cumThinking > 0) {
+        metrics.estimatedOutputTokens = Math.max(metrics.estimatedOutputTokens, cumOutput + cumThinking);
+      }
+      if (toolCnt > 0) {
+        metrics.toolCallsCount = Math.max(metrics.toolCallsCount, toolCnt);
+      }
+      if (errCnt > 0) {
+        metrics.errorStepsCount = Math.max(metrics.errorStepsCount, errCnt);
+      }
+      if (totalDur > 0 && !metrics.durationMs) {
+        metrics.durationMs = totalDur;
+      }
+    }
+    metricsList.push(metrics);
+  }
+
+  return metricsList;
+}
+
+export async function getToolUsageStats(options: ToolUsageStatsOptions = {}): Promise<ToolUsageReport> {
+  const store = getStore();
+  return store.getToolUsageStats(options);
+}
