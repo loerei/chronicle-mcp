@@ -6,20 +6,20 @@ Developer agents operating across multiple sessions and workspaces often struggl
 2. **High Noise Ratio**: Actual developer-agent dialogue is buried within raw JSON logs, requiring parsing to extract clean context.
 3. **No Cross-Session Search**: Finding past solutions or specific execution errors (such as failed tool calls) across multiple workspaces is impossible without reading log files sequentially.
 
-This local Model Context Protocol (MCP) server indexes, synchronizes, and exposes agent conversation logs, tool execution steps, subagent hierarchies, and execution benchmarks from **Antigravity** and **Cursor** workspaces. It provides vector search capabilities, BPE token analysis, and prompt caching simulations over transactional SQLite storage.
+This local Model Context Protocol (MCP) server indexes, synchronizes, and exposes agent conversation logs, tool execution steps, subagent hierarchies, and execution benchmarks from **Antigravity** and **Cursor** workspaces. It provides hybrid search (FTS5 + vector RRF), BPE token analysis, exact usage aggregation when recorded, and prompt caching simulations over transactional SQLite storage.
 
 ## Features
 
-- **Incremental History Synchronization**: Scans and parses local logs (`transcript.jsonl` and Composer states) from your active agent workspace. Skips previously indexed sessions to complete subsequent syncs in less than a second using SQLite `ON CONFLICT DO UPDATE` constraints.
-- **Background Auto-Sync**: Optional background synchronization (`CHRONICLE_AUTO_SYNC=true` or `--auto-sync` flag) runs automatically before executing any query tools, utilizing coalesced locking (to avoid SQLite write locks) and a 5-second cooldown.
-- **Workspace-level Isolation & Resolution**: Supports automatic workspace project path inference (analyzing logs/tool working directories) and a dynamic `scope: "workspace"` parameter. This resolves queries to the current active project workspace automatically without requiring manual configuration.
-- **Hierarchical Vector Search**: Two-stage search that ranks matching sessions by summary vector, then ranks individual chunks within those top sessions to return contextually relevant history.
-- **Subagent Linking and Discoverability**: Automatically extracts subagent conversation IDs from steps of type `INVOKE_SUBAGENT`. Links child sessions to their parent sessions dynamically, allowing bidirectional traversal of agent hierarchies.
-- **Deep Tool & Step Inspection**: Indexes all `USER_INPUT`, `PLANNER_RESPONSE`, and `MCP_TOOL` steps (including thinking blocks, arguments, and return values). Retrieve specific step details, slice steps by range, filter steps by `toolName`/`serverName`, or search for errors and failed tool calls.
-- **Field Payload Exclusion**: Supports `excludeContent` across details and step searches to strip large `content` and `thinking` payloads, preventing context window and token bloat.
-- **Tool Execution Analytics**: Aggregates execution frequency counts across recent sessions using `get_tool_usage_stats` to diagnose latency bottlenecks.
-- **Performance Benchmarking & Caching Simulation**: Computes steps, tool calls, duration, errors, and standard BPE token counts (via `js-tiktoken`). Simulates turn-by-turn prefix prompt caching to calculate cumulative input tokens, peak context sizes, cache hit rates, and estimated cost savings. *Note: Caching calculations assume a continuous hot cache, without simulating TTL expiration or provider-specific minimum token limits.*
-- **Zero Native Dependencies**: Built on pure `node:sqlite` using SQLite WAL mode for fast queries without native MSBuild/Python build requirements on Windows.
+- **Incremental History Synchronization**: Scans and parses local logs (`transcript.jsonl` and Composer states) from your active agent workspace. Skips unchanged sessions via stat caching and updates changed records using SQLite `ON CONFLICT DO UPDATE`.
+- **Background Auto-Sync**: Optional background synchronization (`CHRONICLE_AUTO_SYNC=true` or `--auto-sync` flag) runs automatically before query tools, with coalesced locking and a configurable cooldown (`CHRONICLE_AUTO_SYNC_COOLDOWN_MS`, default `5000` ms).
+- **Workspace Isolation & Resolution**: Infers project workspace paths from logs/tool working directories and supports `scope: "workspace"` (default for `search_history`) or `scope: "all"`.
+- **Hybrid Turn-Level Search**: Combines SQLite FTS5 keyword search with vector cosine similarity using Reciprocal Rank Fusion (RRF), plus `keyword` and `semantic` modes.
+- **2-Layer Progressive Disclosure**: Compact 1-line markdown outputs by default across `list_sessions`, `search_history`, and `get_session_relationship`, with granular `detailLevel` (`compact`, `summary`, `full`, or `{ dialogue, executions, thinking, system }`) in `query_transcript`.
+- **Subagent Linking & Timelines**: Extracts child session links, renders hierarchy trees via `get_session_relationship`, and merges multi-agent timelines chronologically with `includeSubtree: true`.
+- **Tool Execution Analytics**: Aggregates per-tool call counts, error rates, average duration, and thrashing loop detection via `get_tool_usage_stats`.
+- **Performance Benchmarking & Context Charts**: Uses exact server-side token usage when available and falls back to BPE token estimation (`js-tiktoken`) with prefix caching simulation. Exports interactive HTML context-window timelines via `linechart_output` (auto-disambiguated per session for multi-session runs).
+- **Confined Export & Artifact Security**: Routes all `output` writes through a symlink-safe (`fs.realpathSync`) writer restricted to workspace `cwd`, `os.tmpdir()`, configured export directories (`CHRONICLE_EXPORT_DIR`), and adapter brain directories while blocking Chronicle's own database directory. `get_session_artifacts` validates `sessionId`, rejects symlinks, enforces `.md` allowlisting, and rejects files over `512 KB` before reading.
+- **Runtime Dependencies**: Uses Node.js built-in `node:sqlite` (WAL mode) for storage alongside local native `onnxruntime-node` CPU inference via `@huggingface/transformers` for embeddings.
 
 ## Support Matrix
 
@@ -27,70 +27,68 @@ This local Model Context Protocol (MCP) server indexes, synchronizes, and expose
 | :--- | :--- | :--- |
 | **Log Source** | File-based JSON Lines (`transcript.jsonl`, `transcript_full.jsonl`) | SQLite database (`state.vscdb`) |
 | **Workspace Paths** | Resolved from step-level execution directories | Extracted from `workspacePath` in Composer state |
-| **Granular Steps** | Complete step history (`USER_INPUT`, `PLANNER_RESPONSE`, `MCP_TOOL`, etc.) | Conversation history turns (`user` prompts and `ai`/`assistant` replies) |
-| **Performance Benchmarking** | Detailed step-level duration, error tracking, and caching simulation | Limited (estimates derived from plain text/tokens and session creation time) |
+| **Granular Steps** | Complete step history (`user`, `agent`, `execution`, `system`) | Conversation history turns (`user` prompts and `agent` replies) |
+| **Performance Benchmarking** | Exact usage metrics when recorded; step-level fallback simulation | Estimates derived from text tokens and session timestamps |
 | **Subagent Linking** | Bidirectional traversal of parent/child relationships | Not supported (no subagent hierarchy concept in Cursor Composer) |
 
 ## Tech Stack
 
 - **Core**: Node.js & TypeScript
 - **Database**: `node:sqlite` (SQLite WAL mode)
-- **Embeddings**: `@huggingface/transformers` (local ONNX pipeline running on CPU)
-- **SDK**: `@modelcontextprotocol/sdk`
+- **Embeddings**: `@huggingface/transformers` with native `onnxruntime-node` (local CPU inference)
+- **Validation & SDK**: `@modelcontextprotocol/sdk` (`McpServer`) + `zod`
 
 ## Project Structure
 
 ```text
 chronicle-mcp/
 ├── src/
-│   ├── __tests__/           # Test suite (HistoryStore, SessionParser, EmbeddingClient, etc.)
-│   ├── adapters/            # Log & state format parsers
-│   │   ├── Antigravity.ts   # Antigravity log adapter
-│   │   ├── Cursor.ts        # Cursor Composer state adapter
-│   │   ├── SessionParser.ts # Pure in-process log parser
-│   │   └── types.ts         # Data models and interfaces
-│   ├── db.ts                # HistoryStore adapters (SQLite & In-Memory)
-│   ├── embeddings.ts        # EmbeddingClient adapters (transformers & mock)
-│   ├── index.ts             # MCP server entry point and tool schema handlers
-│   └── search.ts            # Search controllers and details retrieval
+│   ├── __tests__/           # Unit, contract, and security regression tests
+│   ├── adapters/            # Antigravity & Cursor log adapters
+│   ├── search/              # Hybrid search, transcript slicer, benchmarks, HTML chart
+│   ├── storage/             # SQLite schema, migrations, filters, HistoryStore
+│   ├── config.ts            # Boot-time CLI + Zod env config loader
+│   ├── db.ts                # Store singleton & re-exports
+│   ├── embeddings.ts        # Local embedding client
+│   ├── guide.ts             # Self-documentation tool (chronicle_guide)
+│   ├── index.ts             # McpServer entrypoint & tool handlers
+│   ├── logger.ts            # Structured JSON stderr logger with path redaction
+│   ├── output.ts            # Symlink-safe confined output writer
+│   ├── presentation.ts      # Markdown formatters, field projection, backtick fencing
+│   └── sync.ts              # Incremental sync coordinator
 ├── package.json
 └── tsconfig.json
 ```
 
 ## Install
 
-Clone, build, and install dependencies:
+Run directly via `npx` (recommended), or clone and build locally:
 
 ```bash
 git clone https://github.com/loerei/chronicle-mcp.git
 cd chronicle-mcp
-npm install
-npm run build
+pnpm install
+pnpm run build
 ```
 
 ## Client Configuration
 
 Add the server to your MCP client configuration (e.g. Claude Desktop at `%APPDATA%\Claude\claude_desktop_config.json`).
 
-### Option 1: Using Command-Line Arguments (recommended)
-Add the `--auto-sync` flag to automate database synchronization before every tool execution. This ensures search queries and session listings always return the most up-to-date data without requiring manual calls to `sync_history`. When active, the manual `sync_history` tool is automatically hidden from the client to simplify the tool schema.
+### Option 1: Using `npx` (recommended)
 
 ```json
 {
   "mcpServers": {
     "chronicle-mcp": {
-      "command": "node",
-      "args": [
-        "D:/Projects/chronicle-mcp/dist/index.js",
-        "--auto-sync"
-      ]
+      "command": "npx",
+      "args": ["-y", "chronicle-mcp", "--auto-sync"]
     }
   }
 }
 ```
 
-### Option 2: Using Environment Variables
-Alternatively, you can enable auto-syncing by setting the `CHRONICLE_AUTO_SYNC` environment variable to `"true"`:
+### Option 2: Local Build with Environment Variables
 
 ```json
 {
@@ -99,12 +97,25 @@ Alternatively, you can enable auto-syncing by setting the `CHRONICLE_AUTO_SYNC` 
       "command": "node",
       "args": ["D:/Projects/chronicle-mcp/dist/index.js"],
       "env": {
-        "CHRONICLE_AUTO_SYNC": "true"
+        "CHRONICLE_AUTO_SYNC": "true",
+        "CHRONICLE_AUTO_SYNC_COOLDOWN_MS": "5000",
+        "CHRONICLE_EXPORT_DIR": "D:/Projects/chronicle-mcp/.scratch"
       }
     }
   }
 }
 ```
+
+### Configuration Reference
+
+| Flag / Env Var | Default | Description |
+| :--- | :--- | :--- |
+| `--auto-sync` / `CHRONICLE_AUTO_SYNC` | `false` | Run incremental sync automatically before query tools (respects cooldown). |
+| `CHRONICLE_AUTO_SYNC_COOLDOWN_MS` | `5000` | Minimum interval in ms between automatic background sync runs. |
+| `CHRONICLE_DB_PATH` | `~/.config/chronicle-mcp/history.db` | Override SQLite database location. |
+| `CHRONICLE_EXPORT_DIR` | unset | Additional authorized root directory for `output` file exports. |
+| `CHRONICLE_FORCE_FULL_SYNC` | `false` | Force full re-scan on sync. |
+| `CHRONICLE_DISABLE_STAT_CACHE` | `false` | Bypass mtime/size stat fast-path during sync. |
 
 ## Tools
 
@@ -112,30 +123,35 @@ Alternatively, you can enable auto-syncing by setting the `CHRONICLE_AUTO_SYNC` 
 
 ```mermaid
 flowchart TD
-    Task["Need Session History or Tool Step Context"] --> Choice{"What is the query objective?"}
-    
-    Choice -->|"Search past solutions / natural query"| SearchHist["1. search_history(query, scope)"]
-    SearchHist --> ViewSess["2. get_session_details(sessionId, conversationStepsOnly=true)"]
-    
-    Choice -->|"Read MOST RECENT dialogue turns first"| ReadRecent["get_session_details(sessionId, reverseSteps=true, conversationStepsOnly=true)"]
-    
-    Choice -->|"Read SPECIFIC turn range (e.g. turns 5 to 10)"| ReadRange["get_session_details(sessionId, startConversationStep=5, endConversationStep=10)"]
-    
-    Choice -->|"Debug failed tool call / error traceback"| SearchError["1. search_steps(status='ERROR', type='MCP_TOOL')"]
-    SearchError --> InspectStep["2. get_step_details(sessionId, stepIndex)"]
-    
-    Choice -->|"Export session logs / benchmarks to disk"| ExportDisk["get_session_details or get_session_benchmarks with output='path'"]
+    Task["Need Session History or Tool Logs"] --> Choice{"What is the query objective?"}
+
+    Choice -->|"Search past solutions / code / error codes"| SearchHist["1. search_history(query, mode='hybrid', scope='workspace'|'all')"]
+    SearchHist --> ViewTurn["2. query_transcript(sessionId, turnIndex=..., detailLevel='compact')"]
+
+    Choice -->|"List recent sessions or filter by role/errors"| ListSess["list_sessions(scope='workspace', limit=10)"]
+
+    Choice -->|"Read recent dialogue"| ReadDialogue["query_transcript(sessionId, lastTurns=5, detailLevel='compact')"]
+
+    Choice -->|"Inspect tool calls / errors / system events"| DeepInspect["query_transcript(sessionId, turnIndex=-1, detailLevel='full')"]
+
+    Choice -->|"Trace subagent hierarchy"| RelTree["get_session_relationship(sessionId, maxDepth=3)"]
+
+    Choice -->|"Retrieve markdown artifacts"| Artifacts["get_session_artifacts(sessionId, includeSubtree=true)"]
+
+    Choice -->|"Audit tool health & thrashing"| ToolStats["get_tool_usage_stats(limit=30, format='markdown')"]
+
+    Choice -->|"Compare token benchmarks & export chart"| Benchmarks["get_session_benchmarks(sessionIds=['...'], linechart_output='...')"]
 ```
 
-- **`chronicle_guide`**: Self-guide tool providing usage patterns, tool selection matrix, and token-saving rules.
-- **`sync_history`**: Triggers incremental synchronization of local history logs (hidden when auto-sync is active).
-- **`list_sessions`**: Lists synced sessions with optional filter parameters (`adapter`, `projectPath`, `scope`, `limit`). Supports automatically resolving the current project workspace when `scope: "workspace"`.
-- **`get_session_details`**: Retrieves formatted Markdown of a session's conversation history. Supports range slicing (`startStep`/`endStep`), optional detailed blocks (`includeToolCalls`, `includeCallResults`), and `excludeContent` to omit large payloads to prevent token bloat.
-- **`get_step_details`**: Retrieves the raw JSON structure of a specific step (including thinking, tool calls, and results).
-- **`get_session_benchmarks`**: Calculates and compares execution metrics (steps, tool calls, duration, cumulative input tokens, output tokens, errors, peak context size, simulated cache hit rate, and cost savings assuming cache reads are billed at a 10% rate under hot cache assumptions) across one or more sessions, with optional grouping.
-- **`search_history`**: Performs semantic search against synced session summaries and chunks. Supports filtering by `projectPath` and `scope` (`workspace` | `all`).
-- **`search_steps`**: Searches logged steps with filters for `sessionId`, step `type` (e.g., `PLANNER_RESPONSE`, `MCP_TOOL`, `COMMAND`), step `status` (e.g., `ERROR`, `DONE`), `projectPath`, `scope` (`workspace` | `all`), `toolName`, `serverName`, `excludeContent`, and an optional text keyword `query`. Used to retrieve failed tool calls, specific command executions, or search within specific tool contexts.
-- **`get_tool_usage_stats`**: Retrieves tool execution statistics (counts) across recent sessions (default 30). Supports filtering by `projectPath` and `scope` (`workspace` | `all`).
+- **`chronicle_guide`**: Self-guide tool providing usage recipes, decision router, and parameter documentation (`topic: "general" | "search" | "artifacts" | "subagents" | "benchmarks" | "debug_errors" | "all"`).
+- **`sync_history`**: Triggers incremental or full (`force?: boolean`) synchronization of local history logs.
+- **`list_sessions`**: Lists indexed sessions with filters (`adapter`, `projectPath`, `scope`, `parentId`, `role`, `hasErrors`, `sortBy`, `limit`, `format`, `fields`, `output`).
+- **`search_history`**: Zero-copy turn-level search (`mode: "hybrid" | "keyword" | "semantic"`, defaults: `limit: 5`, `scope: "workspace"`). Supports `format: "markdown" | "json"`, `fields`, and confined `output` export.
+- **`query_transcript`**: Slices and renders conversation transcripts by `turnIndex` (canonical in single-session mode; supports negative indices like `-1`), `startTurn`/`endTurn`, `lastTurns`, `detailLevel` (`compact`, `summary`, `full`, or granular object), `include` (`dialogue`, `thinking`, `executions`, `system_events`), `toolFilter`, `filePath`, `includeSubtree`, and confined `output` export.
+- **`get_session_relationship`**: Returns parent, root, ancestor, sibling, and child subagent hierarchy as a compact Markdown tree or JSON (`maxDepth`, `includeAncestors`, `includeMandate`, `includeInbox`, `output`).
+- **`get_session_artifacts`**: Retrieves markdown artifacts produced by a session (or subtree) with strict `sessionId` validation, symlink rejection, `.md` allowlist, `512 KB` pre-read size guard, and breakout-safe markdown fencing.
+- **`get_tool_usage_stats`**: Aggregates per-tool call counts, failure counts/rates, average duration, and thrashing loop alerts (`limit`, `scope`, `projectPath`, `timeRange`, `format`, `output`).
+- **`get_session_benchmarks`**: Compares exact or simulated token/cache metrics across sessions and optional groups (resolving short ID prefixes to canonical IDs) and exports XSS-safe interactive HTML context-window charts via `linechart_output`.
 
 ## License
 

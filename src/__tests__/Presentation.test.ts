@@ -89,7 +89,7 @@ describe("Presentation Layer Tests", () => {
     });
 
     it("formats sessions into compact 1-line numbered markdown with error badge pluralization", () => {
-      const mockSessions: (SessionData & Record<string, any>)[] = [
+      const mockSessions: SessionData[] = [
         {
           id: "105081dd-a4e8-4b79-983e-267df2d178ab",
           adapter: "antigravity",
@@ -105,10 +105,10 @@ describe("Presentation Layer Tests", () => {
           id: "829fc62c-4705-4dce-99dc-2dfd4a8592b9",
           adapter: "antigravity",
           title: "Single Error Session",
-          project_path: "d:/Projects/chronicle-mcp",
-          total_turns: 10,
-          total_steps: 40,
-          error_count: 1,
+          projectPath: "d:/Projects/chronicle-mcp",
+          totalTurns: 10,
+          totalSteps: 40,
+          errorCount: 1,
           createdAt: 1700001000,
           firstPrompt: "init",
         },
@@ -321,6 +321,69 @@ describe("Presentation Layer Tests", () => {
 
       projected[0].title = "Mutated";
       assert.equal(source.title, "Original");
+    });
+  });
+
+  describe("formatRelationshipTreeMarkdown & formatSessionBenchmarksMarkdown", () => {
+    it("renders relationship tree and benchmark markdown from presentation.ts", async () => {
+      const { formatRelationshipTreeMarkdown, formatSessionBenchmarksMarkdown } = await import("../presentation.js");
+      const relMd = formatRelationshipTreeMarkdown({
+        sessionId: "root-12345678",
+        rootSessionId: "root-12345678",
+        current: {
+          id: "root-12345678",
+          adapter: "antigravity",
+          title: "Root session",
+          createdAt: 1000,
+          totalTurns: 2,
+          lifecycle: { status: "completed", hasTurnCompletion: true },
+        },
+        parent: null,
+        ancestors: [],
+        children: [
+          {
+            id: "child-abcdef12",
+            adapter: "antigravity",
+            title: "Child worker",
+            role: "researcher",
+            createdAt: 1100,
+            totalTurns: 1,
+            lifecycle: { status: "completed", hasTurnCompletion: true },
+            children: [],
+          },
+        ],
+        siblings: [],
+      });
+      assert.ok(relMd.includes("# Session Hierarchy for `root-12345678`"));
+      assert.ok(relMd.includes("[CURRENT / ROOT]"));
+      assert.ok(relMd.includes("[researcher]"));
+
+      const benchMd = formatSessionBenchmarksMarkdown(
+        [
+          {
+            sessionId: "sess-11112222",
+            title: "Alpha Session",
+            totalSteps: 10,
+            toolCallsCount: 4,
+            durationMs: 2500,
+            cumulativeInputTokens: 1000,
+            cacheHitTokens: 600,
+            cacheMissTokens: 400,
+            cacheHitRate: 60,
+            estimatedCostSavings: 54,
+            peakContextSize: 500,
+            currentContextSize: 300,
+            checkpointsCount: 1,
+            estimatedOutputTokens: 200,
+            errorStepsCount: 0,
+            hasDetailedSteps: true,
+          },
+        ],
+        { groups: [{ name: "Variant A", sessionIds: ["sess-11112222"] }] },
+      );
+      assert.ok(benchMd.includes("## Group Comparison"));
+      assert.ok(benchMd.includes("**Variant A** (1 sessions)"));
+      assert.ok(benchMd.includes("54.0%"));
     });
   });
 });

@@ -547,7 +547,7 @@ describe("Benchmarking Logic", () => {
     const html = generateInteractiveContextChartHtml("test-chart-id", "Test Session Chart", steps);
     assert.ok(html.includes("<!DOCTYPE html>"));
     assert.ok(html.includes("Context Window Timeline"));
-    assert.ok(html.includes("CHECKPOINT 1"));
+    assert.ok(html.includes("'CHECKPOINT ' + checkpointNum"));
     assert.ok(html.includes("test-chart-id"));
     assert.ok(html.includes("svg"));
   });
@@ -757,7 +757,7 @@ describe("Benchmarking Logic", () => {
     // Chart HTML verification
     const html = generateInteractiveContextChartHtml(sessionId, session.title, steps);
     assert.ok(html.includes("Checkpoints: <strong>1</strong>"), "Chart should report 1 checkpoint detected");
-    assert.ok(html.includes("CHECKPOINT 1"), "Chart should render CHECKPOINT marker");
+    assert.ok(html.includes("'CHECKPOINT ' + checkpointNum"), "Chart should render CHECKPOINT marker client-side");
 
     const b64Match = html.match(/const pointsDataB64 = "([^"]+)"/);
     assert.ok(b64Match);
@@ -1007,5 +1007,150 @@ describe("Benchmarking Logic", () => {
     assert.strictEqual(m.estimatedOutputTokens, 100);
     assert.strictEqual(m.peakContextSize, 10000);
     assert.strictEqual(m.currentContextSize, 600);
+  });
+
+  it("does not double-count thinking tokens or inflate output with toolResult in fallback simulateCaching", async () => {
+    const store = sqliteStore;
+    setStore(store);
+
+    const sessionId = "fallback-math-no-double-count";
+    const thinkingText = "Deep reasoning tokens. ".repeat(40);
+    const toolResultText = "HUGE_TOOL_RESULT_PAYLOAD ".repeat(200);
+    const toolArgsText = JSON.stringify({ path: "src/index.ts" });
+
+    const steps: StepData[] = [
+      {
+        stepIndex: 0,
+        turnIndex: 1,
+        category: "user",
+        type: "USER_INPUT",
+        source: "USER_EXPLICIT",
+        status: "DONE",
+        content: "Inspect src/index.ts",
+        createdAt: 1000,
+      },
+      {
+        stepIndex: 1,
+        turnIndex: 1,
+        category: "agent",
+        type: "PLANNER_RESPONSE",
+        source: "MODEL",
+        status: "DONE",
+        content: "Reading file.",
+        thinking: thinkingText,
+        createdAt: 1100,
+      },
+      {
+        stepIndex: 2,
+        turnIndex: 1,
+        category: "execution",
+        type: "MCP_TOOL",
+        status: "DONE",
+        toolName: "read_file",
+        serverName: "fs",
+        toolArgs: toolArgsText,
+        toolResult: toolResultText,
+        createdAt: 1200,
+      },
+    ];
+
+    store.saveSession(
+      {
+        id: sessionId,
+        adapter: "antigravity",
+        title: "Fallback Math Test",
+        createdAt: 1000,
+        firstPrompt: "Inspect src/index.ts",
+      },
+      [],
+      steps,
+    );
+
+    const [m] = await computeSessionBenchmarks([sessionId]);
+    const { estimateTokensFromText } = await import("../adapters/utils.js");
+    const expectedAgentOut = estimateTokensFromText(`Reading file.\n${thinkingText}`);
+    const expectedToolOut = estimateTokensFromText(`read_file fs ${toolArgsText}`);
+
+    // Output must NOT double-count thinking and must NOT include toolResultText
+    assert.strictEqual(m.estimatedOutputTokens, expectedAgentOut + expectedToolOut);
+    assert.ok(m.estimatedOutputTokens < estimateTokensFromText(toolResultText));
+  });
+
+  it("maps session ID prefixes to canonical IDs in grouped benchmarks and disambiguates multi-session linechart_output", async () => {
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const { handleGetSessionBenchmarks } = await import("../index.js");
+
+    const store = sqliteStore;
+    setStore(store);
+
+    const idA = "aaaa1111-0000-4000-8000-000000000001";
+    const idB = "bbbb2222-0000-4000-8000-000000000002";
+
+    for (const [id, title] of [
+      [idA, "Session A"],
+      [idB, "Session B"],
+    ] as const) {
+      store.saveSession(
+        { id, adapter: "antigravity", title, createdAt: 1000, firstPrompt: "hi" },
+        [],
+        [
+          { stepIndex: 0, turnIndex: 1, category: "user", status: "DONE", content: "hi", createdAt: 1000 },
+          { stepIndex: 1, turnIndex: 1, category: "agent", status: "DONE", content: "hello", createdAt: 1100 },
+        ],
+      );
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "chronicle-chart-multi-"));
+    try {
+      const chartBase = path.join(tmpDir, "timeline.html");
+      const res = await handleGetSessionBenchmarks({
+        sessionIds: [idA.slice(0, 8), idB.slice(0, 8)],
+        groups: [
+          { name: "Group A", sessionIds: [idA.slice(0, 8)] },
+          { name: "Group B", sessionIds: [idB.slice(0, 8)] },
+        ],
+        linechart_output: chartBase,
+      });
+
+      const text = res.content[0].text as string;
+      assert.ok(text.includes("**Group A** (1 sessions)"));
+      assert.ok(text.includes("**Group B** (1 sessions)"));
+      assert.ok(fs.existsSync(path.join(tmpDir, "timeline_aaaa1111.html")));
+      assert.ok(fs.existsSync(path.join(tmpDir, "timeline_bbbb2222.html")));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("escapes XSS payloads in generated chart HTML with CSP header and zero innerHTML sinks", async () => {
+    const { generateInteractiveContextChartHtml } = await import("../search.js");
+    const xssSessionId = `<script>alert(1)</script>`;
+    const xssTitle = `<img src=x onerror=alert(2)>`;
+    const xssTool = `"><svg onload=alert(3)>`;
+    const xssSource = `</script><script>alert(4)</script>`;
+
+    const steps: StepData[] = [
+      {
+        stepIndex: 0,
+        turnIndex: 1,
+        category: "execution",
+        type: "MCP_TOOL",
+        source: xssSource,
+        status: "DONE",
+        toolName: xssTool,
+        toolArgs: "{}",
+        createdAt: 1000,
+      },
+    ];
+
+    const html = generateInteractiveContextChartHtml(xssSessionId, xssTitle, steps);
+    assert.ok(html.includes('http-equiv="Content-Security-Policy"'));
+    assert.ok(!html.includes(".innerHTML"));
+    assert.ok(!html.includes(xssSessionId));
+    assert.ok(!html.includes(xssTitle));
+    assert.ok(html.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert.ok(html.includes("&lt;img src=x onerror=alert(2)&gt;"));
   });
 });
