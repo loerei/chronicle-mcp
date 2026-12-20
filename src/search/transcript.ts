@@ -302,10 +302,10 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
       } else {
         slicedTurns = [];
       }
-    } else if (options.turnIndex <= T) {
-      slicedTurns = [allTurns[options.turnIndex - 1]];
+    } else if (options.includeSubtree === true) {
+      slicedTurns = options.turnIndex <= T ? [allTurns[options.turnIndex - 1]] : [];
     } else {
-      slicedTurns = [];
+      slicedTurns = allTurns.filter((t) => t.localTurnIndex === options.turnIndex);
     }
   } else if (options.lastTurns !== undefined) {
     if (options.lastTurns <= 0) {
@@ -314,19 +314,37 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
       slicedTurns = allTurns.slice(-Math.min(T, options.lastTurns));
     }
   } else if (options.startTurn !== undefined || options.endTurn !== undefined) {
-    let start = 1;
-    if (options.startTurn !== undefined) {
-      start = options.startTurn < 0 ? Math.max(1, T + 1 + options.startTurn) : Math.max(1, options.startTurn);
-    }
-    let end = T;
-    if (options.endTurn !== undefined) {
-      end = options.endTurn < 0 ? Math.min(T, Math.max(1, T + 1 + options.endTurn)) : Math.min(T, options.endTurn);
-    }
+    if (options.includeSubtree === true) {
+      let start = 1;
+      if (options.startTurn !== undefined) {
+        start = options.startTurn < 0 ? Math.max(1, T + 1 + options.startTurn) : Math.max(1, options.startTurn);
+      }
+      let end = T;
+      if (options.endTurn !== undefined) {
+        end = options.endTurn < 0 ? Math.min(T, Math.max(1, T + 1 + options.endTurn)) : Math.min(T, options.endTurn);
+      }
 
-    if (start <= end) {
-      slicedTurns = allTurns.slice(start - 1, end);
+      if (start <= end) {
+        slicedTurns = allTurns.slice(start - 1, end);
+      } else {
+        slicedTurns = [];
+      }
     } else {
-      slicedTurns = [];
+      const maxCanonical = Math.max(...allTurns.map((t) => t.localTurnIndex));
+      let start = 1;
+      if (options.startTurn !== undefined) {
+        start = options.startTurn < 0 ? Math.max(1, T + 1 + options.startTurn) : Math.max(1, options.startTurn);
+      }
+      let end = maxCanonical;
+      if (options.endTurn !== undefined) {
+        end = options.endTurn < 0 ? Math.max(1, T + 1 + options.endTurn) : options.endTurn;
+      }
+
+      if (start <= end) {
+        slicedTurns = allTurns.filter((t) => t.localTurnIndex >= start && t.localTurnIndex <= end);
+      } else {
+        slicedTurns = [];
+      }
     }
   } else if (!hasExplicitSlicing && !isExplicitFullOrDiskExport && T > 100) {
     slicedTurns = allTurns.slice(-100);
@@ -352,6 +370,7 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
   const needsStepPayloads =
     resolvedDetail.executions === "full" ||
     (hasThinking && resolvedDetail.thinking === "full") ||
+    (hasSystem && resolvedDetail.system === "full") ||
     Boolean(options.output?.endsWith(".json"));
 
   const loadedStepsMap = new Map<string, Map<number, StepData[]>>();
@@ -377,9 +396,9 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
   }
 
   for (const turn of slicedTurns) {
-    const unifiedIndex = turn.unifiedTurnIndex;
+    const displayTurnIndex = options.includeSubtree === true ? turn.unifiedTurnIndex : turn.localTurnIndex;
 
-    let header = `### [Turn ${unifiedIndex}]`;
+    let header = `### [Turn ${displayTurnIndex}]`;
     if (options.includeSubtree === true || turn.sessionId !== targetSessionId) {
       const roleStr = turn.role ? `Role: ${turn.role}, ` : "";
       header += ` (${roleStr}Session: ${turn.sessionId}, Local Turn: ${turn.localTurnIndex})`;
@@ -430,7 +449,11 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
       return true;
     });
 
-    // Render Executions / Thinking
+    // Render Executions / Thinking / System Events
+    const execOnlySteps = turnSteps.filter(
+      (step): step is Extract<StepData, { category: "execution" } | { category?: undefined }> =>
+        step.category === "execution" || (step.category === undefined && Boolean(step.toolName)),
+    );
     if (resolvedDetail.executions === "full") {
       for (const step of turnSteps) {
         const thinkingText = step.category === "agent" || step.category === undefined ? step.thinking : undefined;
@@ -443,7 +466,11 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
           outputSections.push(`> [!NOTE] Thinking\n> ${thinkingText.replaceAll("\n", "\n> ")}`);
         }
 
-        if (step.category === "execution" || (step.category === undefined && step.toolName)) {
+        if (step.category === "system" && hasSystem && resolvedDetail.system === "full") {
+          const sysType = step.type || "SYSTEM";
+          const sysBody = step.content ? `\n> ${step.content.replaceAll("\n", "\n> ")}` : "";
+          outputSections.push(`> [!NOTE] System Event: ${sysType}${sysBody}`);
+        } else if (step.category === "execution" || (step.category === undefined && step.toolName)) {
           outputSections.push(...formatFullExecutionStep(step, maxResultChars, store));
         }
       }
@@ -457,15 +484,14 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
         }
       }
 
-      if (turnSteps.length > 0) {
+      if (hasExecutions && execOnlySteps.length > 0) {
         outputSections.push("**Executions**:");
-        for (const step of turnSteps) {
-          const isExecLike = step.category === "execution" || step.category === undefined;
-          const sName = isExecLike && step.serverName ? `${step.serverName}/` : "";
-          const tName = (isExecLike ? step.toolName : undefined) || step.category;
-          const target = isExecLike && step.filePath ? ` \`${step.filePath}\`` : "";
-          const dur = isExecLike && step.toolDurationMs !== undefined ? ` (${step.toolDurationMs}ms)` : "";
-          const err = isExecLike && step.errorMessage ? ` - ERROR: ${step.errorMessage.slice(0, 100)}` : "";
+        for (const step of execOnlySteps) {
+          const sName = step.serverName ? `${step.serverName}/` : "";
+          const tName = step.toolName || "execution";
+          const target = step.filePath ? ` \`${step.filePath}\`` : "";
+          const dur = step.toolDurationMs !== undefined ? ` (${step.toolDurationMs}ms)` : "";
+          const err = step.errorMessage ? ` - ERROR: ${step.errorMessage.slice(0, 100)}` : "";
           outputSections.push(`- [${sName}${tName}]${target} - ${step.status}${dur}${err}`);
         }
       }
