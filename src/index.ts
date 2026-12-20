@@ -8,9 +8,11 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { ADAPTERS, formatSessionLink, getInboxForSession, getSessionArtifactDir } from "./adapters/index.js";
 import type { SessionData, SessionRelationshipNode, SessionRelationshipResult } from "./adapters/types.js";
+import { type AppConfig, loadConfig } from "./config.js";
 import { closeStore, getStore, type StepCategory } from "./db.js";
 import { type EmbeddingClient, getEmbeddingClient } from "./embeddings.js";
 import { handleChronicleGuide } from "./guide.js";
+import { getErrorMessage, isEnoentError, logger } from "./logger.js";
 import { formatListSessionsMarkdown, formatToolUsageStatsMarkdown, projectFields } from "./presentation.js";
 import { type ProgressNotify, ProgressReporter } from "./progress.js";
 import {
@@ -31,33 +33,77 @@ export { handleChronicleGuide } from "./guide.js";
 
 type ScopeType = "workspace" | "all";
 
-export function isAutoSyncEnabled(): boolean {
-  return process.env.CHRONICLE_AUTO_SYNC === "true" || process.argv.includes("--auto-sync");
-}
-
-export function isLegacyToolsEnabled(): boolean {
-  return process.env.CHRONICLE_ENABLE_LEGACY_TOOLS === "true" || process.argv.includes("--enable-legacy-tools");
-}
-
+let activeConfig: AppConfig | null = null;
+let legacyFlags: { enableLegacyTools: boolean; progressiveDisclosureEnabled: boolean } | null = null;
 let hasLoggedKillswitchNotice = false;
 
-export function resetKillswitchState(): void {
+const FALSY_FLAG_VALUES = new Set(["false", "0", "off", "no"]);
+
+function readLegacyFlagsFromBoot(): { enableLegacyTools: boolean; progressiveDisclosureEnabled: boolean } {
+  const enableLegacyTools =
+    process.env.CHRONICLE_ENABLE_LEGACY_TOOLS === "true" || process.argv.includes("--enable-legacy-tools");
+  const pdEnv = process.env.CHRONICLE_PROGRESSIVE_DISCLOSURE_ENABLED;
+  const progressiveDisclosureEnabled = pdEnv === undefined ? true : !FALSY_FLAG_VALUES.has(pdEnv.trim().toLowerCase());
+  return { enableLegacyTools, progressiveDisclosureEnabled };
+}
+
+export function getConfig(): AppConfig {
+  if (activeConfig === null) {
+    activeConfig = loadConfig();
+  }
+  return activeConfig;
+}
+
+export function setConfig(config: AppConfig): void {
+  activeConfig = Object.freeze({ ...config });
+}
+
+export function resetConfig(): void {
+  activeConfig = null;
+  legacyFlags = null;
   hasLoggedKillswitchNotice = false;
 }
 
+export function setLegacyFlags(
+  flags: Partial<{ enableLegacyTools: boolean; progressiveDisclosureEnabled: boolean }>,
+): void {
+  const current = legacyFlags ?? readLegacyFlagsFromBoot();
+  legacyFlags = {
+    enableLegacyTools: flags.enableLegacyTools ?? current.enableLegacyTools,
+    progressiveDisclosureEnabled: flags.progressiveDisclosureEnabled ?? current.progressiveDisclosureEnabled,
+  };
+}
+
+function getLegacyFlags(): { enableLegacyTools: boolean; progressiveDisclosureEnabled: boolean } {
+  if (legacyFlags === null) {
+    legacyFlags = readLegacyFlagsFromBoot();
+  }
+  return legacyFlags;
+}
+
+export function isAutoSyncEnabled(config: AppConfig = getConfig()): boolean {
+  return config.autoSync;
+}
+
+export function isLegacyToolsEnabled(): boolean {
+  return getLegacyFlags().enableLegacyTools;
+}
+
+export function resetKillswitchState(): void {
+  hasLoggedKillswitchNotice = false;
+  legacyFlags = null;
+}
+
 export function isProgressiveDisclosureEnabled(): boolean {
-  const envVal = process.env.CHRONICLE_PROGRESSIVE_DISCLOSURE_ENABLED;
-  if (envVal !== undefined) {
-    const clean = envVal.trim().toLowerCase();
-    if (["false", "0", "off", "no"].includes(clean)) {
-      if (!hasLoggedKillswitchNotice) {
-        process.stderr.write(
-          `[Chronicle MCP] Operational kill-switch active: Progressive disclosure defaults disabled. Reverting to legacy JSON output.\n`,
-        );
-        hasLoggedKillswitchNotice = true;
-      }
-      return false;
+  if (!getLegacyFlags().progressiveDisclosureEnabled) {
+    if (!hasLoggedKillswitchNotice) {
+      logger.warn(
+        "config.killswitch_active",
+        "Operational kill-switch active: Progressive disclosure defaults disabled. Reverting to legacy JSON output.",
+      );
+      hasLoggedKillswitchNotice = true;
     }
+    return false;
   }
   return true;
 }
@@ -74,8 +120,10 @@ export async function syncSingleSession(
 export async function syncHistory(
   force: boolean = false,
   reporter?: ProgressReporter,
-  options?: { isAutoSync?: boolean; signal?: AbortSignal },
+  options?: { isAutoSync?: boolean; signal?: AbortSignal; config?: AppConfig },
 ): Promise<SyncResult> {
+  const config = options?.config ?? getConfig();
+  const isAutoSync = options?.isAutoSync ?? false;
   const onProgress = reporter
     ? (e: { current: number; total: number; detail?: string }) => reporter.update(e.current, e.total, e.detail ?? "")
     : undefined;
@@ -89,7 +137,10 @@ export async function syncHistory(
       },
       {
         force,
-        isAutoSync: options?.isAutoSync ?? false,
+        forceFullSync: config.forceFullSync,
+        disableStatCache: config.disableStatCache,
+        isAutoSync,
+        cooldownMs: isAutoSync ? config.autoSyncCooldownMs : 0,
         signal: options?.signal,
         onProgress,
       },
@@ -750,7 +801,12 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
   return { tools: getMcpToolDefinitions() };
 });
 
-export function handleOutputWrite(content: string | object, outputPath?: string, defaultFilename?: string): any {
+export function handleOutputWrite(
+  content: string | object,
+  outputPath?: string,
+  defaultFilename?: string,
+  config: AppConfig = getConfig(),
+): any {
   if (!outputPath) {
     const text = typeof content === "string" ? content : JSON.stringify(content, null, 2);
     return {
@@ -764,9 +820,7 @@ export function handleOutputWrite(content: string | object, outputPath?: string,
   }
 
   if (typeof outputPath !== "string" || !outputPath.trim() || outputPath.includes("\0")) {
-    process.stderr.write(
-      `[Chronicle MCP] [Security] Blocked path traversal attempt in output parameter: "${outputPath}" outside authorized roots.\n`,
-    );
+    logger.warn("security.path_blocked", "Blocked invalid output path parameter outside authorized roots.");
     return {
       isError: true,
       content: [
@@ -782,12 +836,7 @@ export function handleOutputWrite(content: string | object, outputPath?: string,
     const resolvedPath = path.resolve(outputPath);
     const normalizedTargetPath = resolvedPath.replaceAll("\\", "/").toLowerCase();
 
-    const authorizedRoots = [
-      process.cwd(),
-      os.tmpdir(),
-      process.env.APPDATA || "",
-      process.env.HOME || process.env.USERPROFILE || "",
-    ]
+    const authorizedRoots = [process.cwd(), os.tmpdir(), os.homedir(), config.exportDir ?? ""]
       .filter(Boolean)
       .map((r) => path.resolve(r).replaceAll("\\", "/").toLowerCase());
 
@@ -797,8 +846,9 @@ export function handleOutputWrite(content: string | object, outputPath?: string,
     );
 
     if (!isAuthorized) {
-      process.stderr.write(
-        `[Chronicle MCP] [Security] Blocked path traversal attempt in output parameter: "${resolvedPath}" outside authorized roots.\n`,
+      logger.warn(
+        "security.path_blocked",
+        `Blocked path traversal attempt in output parameter for "${path.basename(resolvedPath)}" outside authorized roots.`,
       );
       return {
         isError: true,
@@ -817,7 +867,16 @@ export function handleOutputWrite(content: string | object, outputPath?: string,
       if (fs.existsSync(resolvedPath) && fs.statSync(resolvedPath).isDirectory()) {
         isDir = true;
       }
-    } catch {
+    } catch (e: unknown) {
+      if (!isEnoentError(e)) {
+        logger.warn(
+          "io.stat_error",
+          `Failed to stat output path "${path.basename(resolvedPath)}": ${getErrorMessage(e)}`,
+          {
+            error: e,
+          },
+        );
+      }
       const ext = path.extname(resolvedPath).toLowerCase();
       if (![".md", ".json", ".txt", ".html"].includes(ext)) {
         isDir = true;
@@ -843,12 +902,16 @@ export function handleOutputWrite(content: string | object, outputPath?: string,
         },
       ],
     };
-  } catch (e: any) {
+  } catch (e: unknown) {
+    const msg = getErrorMessage(e);
+    logger.error("io.write_error", `Failed to save output file "${path.basename(outputPath)}": ${msg}`, {
+      error: e,
+    });
     return {
       content: [
         {
           type: "text",
-          text: `Error saving output to ${outputPath}: ${e.message}`,
+          text: `Error saving output to ${outputPath}: ${msg}`,
         },
       ],
       isError: true,
@@ -954,14 +1017,19 @@ export async function handleListSessions(args: any): Promise<any> {
         },
       ],
     };
-  } catch (e: any) {
-    process.stderr.write(`[Chronicle MCP] Tool "list_sessions" failed: ${e.message}\n${e.stack}\n`);
+  } catch (e: unknown) {
+    const msg = getErrorMessage(e);
+    logger.error("tool.error", `Tool "list_sessions" failed: ${msg}`, {
+      tool: "list_sessions",
+      error: e,
+      includeStack: true,
+    });
     return {
       isError: true,
       content: [
         {
           type: "text",
-          text: `Error: ${e.message}`,
+          text: `Error: ${msg}`,
         },
       ],
     };
@@ -1161,14 +1229,19 @@ export async function handleGetSessionRelationship(args: any): Promise<any> {
     // format === "compact"
     const md = formatRelationshipTreeMarkdown(rel);
     return handleOutputWrite(md, outputPath, `relationship_${rel.sessionId.slice(0, 8)}_${Date.now()}.md`);
-  } catch (e: any) {
-    process.stderr.write(`[Chronicle MCP] Tool "get_session_relationship" failed: ${e.message}\n${e.stack}\n`);
+  } catch (e: unknown) {
+    const msg = getErrorMessage(e);
+    logger.error("tool.error", `Tool "get_session_relationship" failed: ${msg}`, {
+      tool: "get_session_relationship",
+      error: e,
+      includeStack: true,
+    });
     return {
       isError: true,
       content: [
         {
           type: "text",
-          text: `Error: ${e.message}`,
+          text: `Error: ${msg}`,
         },
       ],
     };
@@ -1209,7 +1282,8 @@ function formatStepToMarkdown(
     if (step.tool_calls) {
       try {
         body += `**Tool Calls**:\n\`\`\`json\n${JSON.stringify(JSON.parse(step.tool_calls), null, 2)}\n\`\`\`\n\n`;
-      } catch {
+      } catch (e: unknown) {
+        logger.warn("parse.tool_calls_error", `Failed to parse tool_calls JSON: ${getErrorMessage(e)}`, { error: e });
         body += `**Tool Calls**: ${step.tool_calls}\n\n`;
       }
     }
@@ -1384,7 +1458,15 @@ export async function handleGetSessionArtifacts(args: any, brainBaseDir?: string
               descriptors.push({ sessionId, filename: df });
             }
           }
-        } catch {}
+        } catch (e: unknown) {
+          if (!isEnoentError(e)) {
+            logger.warn(
+              "io.readdir_error",
+              `Failed to read artifact directory for session ${sessionId}: ${getErrorMessage(e)}`,
+              { tool: "get_session_artifacts", entityId: sessionId, error: e },
+            );
+          }
+        }
       }
     }
 
@@ -1444,22 +1526,33 @@ export async function handleGetSessionArtifacts(args: any, brainBaseDir?: string
         md += `## File: [${desc.filename}](file:///${targetPath.replaceAll("\\", "/")}) (Session: ${desc.sessionId})\n\n`;
         md += `${content}\n\n`;
         md += `--- \n\n`;
-      } catch (e: any) {
+      } catch (e: unknown) {
+        const msg = getErrorMessage(e);
+        logger.warn("io.read_error", `Failed to read artifact "${path.basename(desc.filename)}": ${msg}`, {
+          tool: "get_session_artifacts",
+          entityId: desc.sessionId,
+          error: e,
+        });
         md += `## File: ${desc.filename} (Session: ${desc.sessionId})\n\n`;
-        md += `> [!WARNING]\n> Error reading artifact: ${e?.message || String(e)}\n\n---\n\n`;
+        md += `> [!WARNING]\n> Error reading artifact: ${msg}\n\n---\n\n`;
       }
     }
 
     const outputPath = args?.output as string | undefined;
     return handleOutputWrite(md, outputPath, `artifacts_${sessionId}.md`);
-  } catch (e: any) {
-    process.stderr.write(`[Chronicle MCP] Tool "get_session_artifacts" failed: ${e.message}\n${e.stack}\n`);
+  } catch (e: unknown) {
+    const msg = getErrorMessage(e);
+    logger.error("tool.error", `Tool "get_session_artifacts" failed: ${msg}`, {
+      tool: "get_session_artifacts",
+      error: e,
+      includeStack: true,
+    });
     return {
       isError: true,
       content: [
         {
           type: "text",
-          text: `Error: ${e.message}`,
+          text: `Error: ${msg}`,
         },
       ],
     };
@@ -1505,14 +1598,19 @@ export async function handleQueryTranscript(args: any): Promise<any> {
         },
       ],
     };
-  } catch (e: any) {
-    process.stderr.write(`[Chronicle MCP] Tool "query_transcript" failed: ${e.message}\n${e.stack}\n`);
+  } catch (e: unknown) {
+    const msg = getErrorMessage(e);
+    logger.error("tool.error", `Tool "query_transcript" failed: ${msg}`, {
+      tool: "query_transcript",
+      error: e,
+      includeStack: true,
+    });
     return {
       isError: true,
       content: [
         {
           type: "text",
-          text: `Error: ${e.message}`,
+          text: `Error: ${msg}`,
         },
       ],
     };
@@ -1592,14 +1690,19 @@ export async function handleSearchHistory(args: any): Promise<any> {
         },
       ],
     };
-  } catch (e: any) {
-    process.stderr.write(`[Chronicle MCP] Tool "search_history" failed: ${e.message}\n${e.stack}\n`);
+  } catch (e: unknown) {
+    const msg = getErrorMessage(e);
+    logger.error("tool.error", `Tool "search_history" failed: ${msg}`, {
+      tool: "search_history",
+      error: e,
+      includeStack: true,
+    });
     return {
       isError: true,
       content: [
         {
           type: "text",
-          text: `Error: ${e.message}`,
+          text: `Error: ${msg}`,
         },
       ],
     };
@@ -1656,14 +1759,19 @@ export async function handleGetToolUsageStats(args: any): Promise<any> {
         },
       ],
     };
-  } catch (e: any) {
-    process.stderr.write(`[Chronicle MCP] Tool "get_tool_usage_stats" failed: ${e.message}\n${e.stack}\n`);
+  } catch (e: unknown) {
+    const msg = getErrorMessage(e);
+    logger.error("tool.error", `Tool "get_tool_usage_stats" failed: ${msg}`, {
+      tool: "get_tool_usage_stats",
+      error: e,
+      includeStack: true,
+    });
     return {
       isError: true,
       content: [
         {
           type: "text",
-          text: `Error: ${e.message}`,
+          text: `Error: ${msg}`,
         },
       ],
     };
@@ -1784,14 +1892,19 @@ export async function handleGetSessionBenchmarks(args: any): Promise<any> {
 
     const outputPath = args?.output as string | undefined;
     return handleOutputWrite(md, outputPath, `benchmarks_${Date.now()}.md`);
-  } catch (e: any) {
-    process.stderr.write(`[Chronicle MCP] Tool "get_session_benchmarks" failed: ${e.message}\n${e.stack}\n`);
+  } catch (e: unknown) {
+    const msg = getErrorMessage(e);
+    logger.error("tool.error", `Tool "get_session_benchmarks" failed: ${msg}`, {
+      tool: "get_session_benchmarks",
+      error: e,
+      includeStack: true,
+    });
     return {
       isError: true,
       content: [
         {
           type: "text",
-          text: `Error: ${e.message}`,
+          text: `Error: ${msg}`,
         },
       ],
     };
@@ -1865,13 +1978,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
   try {
     return await handleCallToolRequest(name, args, reporter);
-  } catch (e: any) {
-    process.stderr.write(`[Chronicle MCP] Tool "${name}" failed: ${e.message}\n${e.stack}\n`);
+  } catch (e: unknown) {
+    const msg = getErrorMessage(e);
+    logger.error("tool.error", `Tool "${name}" failed: ${msg}`, {
+      tool: name,
+      error: e,
+      includeStack: true,
+    });
     return {
       content: [
         {
           type: "text",
-          text: `Error executing tool "${name}": ${e.message}`,
+          text: `Error executing tool "${name}": ${msg}`,
         },
       ],
       isError: true,
@@ -1890,21 +2008,25 @@ function isExecutedDirectly(): boolean {
     const realModule = fs.realpathSync(modulePath);
     const realEntry = fs.realpathSync(entryPath);
     return realModule === realEntry || realModule.replace(/\.js$/, ".ts") === realEntry;
-  } catch {
+  } catch (e: unknown) {
+    if (!isEnoentError(e)) {
+      logger.warn("io.realpath_error", `Failed to resolve entry path: ${getErrorMessage(e)}`, { error: e });
+    }
     return false;
   }
 }
 
 if (isExecutedDirectly()) {
+  const bootConfig = loadConfig();
+  setConfig(bootConfig);
+
   const safeCloseStore = () => {
     try {
       closeStore();
     } catch (e: unknown) {
-      console.error("[Chronicle MCP] Error closing store during shutdown:", {
-        operation: "shutdown.closeStore",
-        error: e instanceof Error ? e.message : String(e),
-        stack: e instanceof Error ? e.stack : undefined,
-        timestamp: new Date().toISOString(),
+      logger.error("shutdown.close_store_error", `Error closing store during shutdown: ${getErrorMessage(e)}`, {
+        error: e,
+        includeStack: true,
       });
     }
   };
@@ -1923,11 +2045,14 @@ if (isExecutedDirectly()) {
 
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error("[Chronicle MCP] Unified History Server running on stdio transport.");
+  logger.info("server.started", "Unified History Server running on stdio transport.");
 
   try {
-    await syncHistory();
-  } catch (e: any) {
-    console.error("[Chronicle MCP] Initial sync failed:", e.message || String(e));
+    await syncHistory(false, undefined, { config: bootConfig });
+  } catch (e: unknown) {
+    logger.error("sync.initial_error", `Initial sync failed: ${getErrorMessage(e)}`, {
+      error: e,
+      includeStack: true,
+    });
   }
 }
