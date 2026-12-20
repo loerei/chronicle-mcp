@@ -59,6 +59,25 @@ const DEFAULT_SEARCH_COMPACT_FIELDS = ["sessionId", "turnIndex", "score", "snipp
 const DEFAULT_SESSION_COMPACT_FIELDS = ["id", "title", "project_path", "total_turns", "total_steps", "role"];
 
 /**
+ * Wraps untrusted content in a dynamic backtick fence (at least 3 backticks, or
+ * max contiguous backtick run + 1) so embedded backticks cannot break out.
+ */
+export function wrapMarkdownFence(content: string, info = ""): string {
+  const text = content ?? "";
+  let maxRun = 0;
+  const matches = text.match(/`+/g);
+  if (matches) {
+    for (const m of matches) {
+      if (m.length > maxRun) {
+        maxRun = m.length;
+      }
+    }
+  }
+  const fence = "`".repeat(Math.max(3, maxRun + 1));
+  return `${fence}${info}\n${text}\n${fence}`;
+}
+
+/**
  * Sanitizes multi-line text into a single line and truncates safely without breaking UTF-16 surrogate pairs.
  */
 export function sanitizeSnippet(text?: string | null, maxSnippetChars = 120): string {

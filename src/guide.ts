@@ -271,11 +271,11 @@ When exporting large markdown summaries, full benchmark dumps, or multi-turn tra
 {
   "sessionId": "105081dd",
   "detailLevel": "full",
-  "output": "C:/Users/sayus/.gemini/antigravity/brain/105081dd/full_transcript.md"
+  "output": "<workspace>/.scratch/full_transcript.md"
 }
 \`\`\`
 - **Zero Context Pollution**: Writes output directly to disk and returns a markdown link.
-- **Path Security**: Validates containment within authorized roots (workspace root, OS temp directory, AppData directory, Home/UserProfile). Traversal attempts (\`../\`) outside authorized roots are rejected.
+- **Path Security**: Validates symlink-safe containment (\`fs.realpathSync\`) within narrowed authorized roots (workspace root, OS temp directory, and explicitly configured export/brain directories; unrestricted Home/AppData roots and Chronicle's database directory are excluded). Traversal and symlink escape attempts outside authorized roots are rejected.
 - **Supported Tools**: Direct disk export via \`output\` is supported on \`query_transcript\` (for session/subagent transcripts), \`get_session_relationship\` (for subagent hierarchy trees), and \`get_session_benchmarks\` (for benchmark summaries).`;
 }
 
