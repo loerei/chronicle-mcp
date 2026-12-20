@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { ProgressReporter } from "../../progress.js";
 import type { DiscoverSessionsOptions, HistoryAdapter, SessionData, SessionInbox, SessionInboxItem } from "../types.js";
 import { parseAntigravityFile } from "./parser.js";
 import { applyExactUsageToSession, readAntigravityUsageDb } from "./usage-db.js";
@@ -106,18 +105,16 @@ export class AntigravityAdapter implements HistoryAdapter {
     return maxArtifactMtime;
   }
 
-  async discoverSessions(options?: DiscoverSessionsOptions | ProgressReporter): Promise<SessionData[]> {
+  async discoverSessions(options?: DiscoverSessionsOptions): Promise<SessionData[]> {
     const brainDir = this.brainDir;
 
     if (!fs.existsSync(brainDir)) {
       return [];
     }
 
-    const opts: DiscoverSessionsOptions =
-      options && typeof (options as any).update === "function"
-        ? { reporter: options as ProgressReporter }
-        : (options as DiscoverSessionsOptions) || {};
-    const reporter = opts.reporter;
+    const opts: DiscoverSessionsOptions = options ?? {};
+    const onProgress = opts.onProgress;
+    const signal = opts.signal;
 
     let entries: fs.Dirent[] = [];
     try {
@@ -137,9 +134,12 @@ export class AntigravityAdapter implements HistoryAdapter {
     const startTime = Date.now();
     let skippedCount = 0;
 
-    (reporter as any)?.start?.(total, "Scanning Antigravity sessions...");
+    onProgress?.({ current: 0, total, detail: "Scanning Antigravity sessions..." });
 
     for (let i = 0; i < sessionDirs.length; i++) {
+      if (signal?.aborted) {
+        break;
+      }
       const sid = sessionDirs[i];
       const sessionBrainDir = path.join(brainDir, sid);
       const logDir = path.join(sessionBrainDir, ".system_generated", "logs");
@@ -149,7 +149,7 @@ export class AntigravityAdapter implements HistoryAdapter {
       }
 
       if (!fs.existsSync(logPath)) {
-        reporter?.update(i + 1, total, sid);
+        onProgress?.({ current: i + 1, total, detail: sid });
         continue;
       }
 
@@ -158,7 +158,7 @@ export class AntigravityAdapter implements HistoryAdapter {
         stat = fs.statSync(logPath);
       } catch (e: any) {
         console.error(`[Chronicle MCP] Failed to stat session transcript "${sid}" at ${logPath}:`, e?.message || e);
-        reporter?.update(i + 1, total, sid);
+        onProgress?.({ current: i + 1, total, detail: sid });
         continue;
       }
 
@@ -170,7 +170,7 @@ export class AntigravityAdapter implements HistoryAdapter {
         const cached = opts.cachedStats.get(sid)!;
         if (effectiveMtime === cached.logMtime && stat.size === cached.logSize) {
           skippedCount++;
-          reporter?.update(i + 1, total, sid);
+          onProgress?.({ current: i + 1, total, detail: sid });
           continue;
         }
       }
@@ -201,7 +201,7 @@ export class AntigravityAdapter implements HistoryAdapter {
         console.error(`[Chronicle MCP] Failed to parse session transcript "${sid}" at ${logPath}:`, e?.message || e);
       }
 
-      reporter?.update(i + 1, total, session?.title || sid);
+      onProgress?.({ current: i + 1, total, detail: session?.title || sid });
     }
 
     // Resolve titles globally

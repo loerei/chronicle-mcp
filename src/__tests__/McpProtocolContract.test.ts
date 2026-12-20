@@ -30,6 +30,7 @@ describe("MCP Protocol Wire Contract (InMemoryTransport)", () => {
   let clientTransport: InMemoryTransport;
   let serverTransport: InMemoryTransport;
   let stubDiscoverCalls: number;
+  let lastDiscoverOptions: DiscoverSessionsOptions | undefined;
 
   function seedGoldenFixtures() {
     const rootSession: SessionData = {
@@ -171,14 +172,15 @@ describe("MCP Protocol Wire Contract (InMemoryTransport)", () => {
     resetKillswitchState();
 
     stubDiscoverCalls = 0;
+    lastDiscoverOptions = undefined;
     originalAdapters = [...ADAPTERS];
     const stubAdapter: HistoryAdapter = {
       name: "stub-contract-adapter",
       async discoverSessions(options?: unknown) {
         stubDiscoverCalls++;
         const opts = options as DiscoverSessionsOptions | undefined;
-        opts?.reporter?.start(2, "Scanning stub sessions");
-        opts?.reporter?.update(1, 2, "Scanned 1/2 stub sessions");
+        lastDiscoverOptions = opts;
+        opts?.onProgress?.({ current: 1, total: 2, detail: "Scanned 1/2 stub sessions" });
         return [
           {
             id: "contract-synced-1",
@@ -292,7 +294,16 @@ describe("MCP Protocol Wire Contract (InMemoryTransport)", () => {
     assert.ok(!syncRes.isError);
     assert.ok(extractFirstText(syncRes).includes("History synchronization completed successfully."));
     assert.strictEqual(stubDiscoverCalls, 1);
+    assert.strictEqual(lastDiscoverOptions?.force, true);
     assert.ok(store.getSession("contract-synced-1"), "Stub session should be persisted into in-memory SQLite store");
+
+    const incrementalSyncRes = await client.callTool({
+      name: "sync_history",
+      arguments: { force: false },
+    });
+    assert.ok(!incrementalSyncRes.isError);
+    assert.strictEqual(stubDiscoverCalls, 2);
+    assert.strictEqual(lastDiscoverOptions?.force, false);
   });
 
   it("executes list_sessions with compact markdown and JSON parity", async () => {

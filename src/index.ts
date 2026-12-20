@@ -7,9 +7,9 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js"; // NOSONAR
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { ADAPTERS, formatSessionLink, getInboxForSession, getSessionArtifactDir } from "./adapters/index.js";
-import type { SessionRelationshipNode, SessionRelationshipResult, TurnData } from "./adapters/types.js";
+import type { SessionData, SessionRelationshipNode, SessionRelationshipResult } from "./adapters/types.js";
 import { closeStore, getStore, type StepCategory } from "./db.js";
-import { getEmbeddingClient } from "./embeddings.js";
+import { type EmbeddingClient, getEmbeddingClient } from "./embeddings.js";
 import { handleChronicleGuide } from "./guide.js";
 import { formatListSessionsMarkdown, formatToolUsageStatsMarkdown, projectFields } from "./presentation.js";
 import { type ProgressNotify, ProgressReporter } from "./progress.js";
@@ -21,10 +21,13 @@ import {
   queryTranscript,
   searchHistory,
 } from "./search.js";
+import {
+  syncHistory as runSyncHistory,
+  type SyncResult,
+  syncSingleSession as syncSingleSessionWithClient,
+} from "./sync.js";
 
 export { handleChronicleGuide } from "./guide.js";
-
-let activeSync: Promise<void> | null = null;
 
 type ScopeType = "workspace" | "all";
 
@@ -59,168 +62,44 @@ export function isProgressiveDisclosureEnabled(): boolean {
   return true;
 }
 
-export async function syncSingleSession(s: any, store: any): Promise<boolean> {
-  const turns = s.turns || [];
-  const steps = s.steps || [];
-
-  async function ensureVectorized(turnList: TurnData[]): Promise<void> {
-    const unvectorized = turnList.filter((t) => !t.turnVector || t.turnVector.length === 0);
-    if (unvectorized.length > 0) {
-      const turnTexts = unvectorized.map((t) => t.turnText || t.userPrompt || "");
-      try {
-        const vectors = await getEmbeddingClient().embed(turnTexts);
-        unvectorized.forEach((t, idx) => {
-          t.turnVector = Float32Array.from(vectors[idx]);
-        });
-      } catch (e: any) {
-        console.error(`[Chronicle MCP] Embedding error for session ${s.id}:`, e?.message || e);
-      }
-    }
-  }
-
-  // 1. Top-Level Stat Fast-Path
-  if (s.logMtime !== undefined) {
-    await ensureVectorized(turns);
-    try {
-      store.saveSession(s, turns, steps);
-      return true;
-    } catch (e: any) {
-      console.error(`[Chronicle MCP] Failed to persist session "${s.title}" (${s.id}) to store:`, e?.message || e);
-      return false;
-    }
-  }
-
-  // 2. Legacy / Non-Stat Fallback Path (e.g. CursorAdapter, synthetic test sessions)
-  if (turns.length > 0) {
-    const existingSession = store.getSession(s.id);
-    if (existingSession) {
-      const existingTurns = store.getTurns(s.id, { includeUndone: true });
-      const existingSteps = store.getSteps(s.id, { includeUndone: true, includePayloads: false });
-
-      const turnsCountChanged = turns.length !== existingTurns.length;
-      const stepsCountChanged = steps.length !== existingSteps.length;
-      const promptChanged = existingSession.firstPrompt !== s.firstPrompt;
-      const titleChanged = existingSession.title !== s.title;
-      const lifecycleChanged =
-        (existingSession.lifecycle?.status ?? "completed") !== (s.lifecycle?.status ?? "completed");
-
-      if (!turnsCountChanged && !stepsCountChanged && !promptChanged && !titleChanged && !lifecycleChanged) {
-        return false;
-      }
-    }
-
-    await ensureVectorized(turns);
-    try {
-      store.saveSession(s, turns, steps);
-      return true;
-    } catch (e: any) {
-      console.error(
-        `[Chronicle MCP] Failed to persist legacy session "${s.title}" (${s.id}) to store:`,
-        e?.message || e,
-      );
-      return false;
-    }
-  }
-
-  // Fallback for zero-turn non-stat sessions
-  const existingSession = store.getSession(s.id);
-  if (existingSession) {
-    const existingChunkIndices = new Set((existingSession.chunks || []).map((c: any) => c.stepIndex));
-
-    const existingSteps = store.getSteps(s.id, { includeUndone: true, includePayloads: false });
-    const existingStepIndices = new Set(existingSteps.map((step: any) => step.stepIndex));
-
-    const newChunks = (s.chunks || []).filter((c: any) => !existingChunkIndices.has(c.stepIndex));
-    const newSteps = (s.steps || []).filter((step: any) => !existingStepIndices.has(step.stepIndex));
-
-    const stepsCountChanged = (s.steps || []).length !== existingSteps.length;
-    const promptChanged = existingSession.firstPrompt !== s.firstPrompt;
-    const titleChanged = existingSession.title !== s.title;
-
-    if (newChunks.length === 0 && newSteps.length === 0 && !titleChanged && !stepsCountChanged && !promptChanged) {
-      return false;
-    }
-
-    try {
-      store.saveSession(s, [], s.steps ?? []);
-      return true;
-    } catch (e: any) {
-      console.error(
-        `[Chronicle MCP] Failed to persist legacy chunk session "${s.title}" (${s.id}) to store:`,
-        e?.message || e,
-      );
-      return false;
-    }
-  }
-
-  try {
-    store.saveSession(s, [], s.steps ?? []);
-    return true;
-  } catch (e: any) {
-    console.error(`[Chronicle MCP] Failed to persist session "${s.title}" (${s.id}) to store:`, e?.message || e);
-    return false;
-  }
+export async function syncSingleSession(
+  s: SessionData,
+  store: Parameters<typeof syncSingleSessionWithClient>[1],
+  embeddingClient?: EmbeddingClient,
+): Promise<boolean> {
+  return syncSingleSessionWithClient(s, store, embeddingClient ?? getEmbeddingClient());
 }
 
 // Incremental Indexing function
-export async function syncHistory(force: boolean = false, reporter?: ProgressReporter): Promise<void> {
-  if (activeSync) {
-    return activeSync;
-  }
-
-  activeSync = (async () => {
-    const startTime = Date.now();
-    const store = getStore();
-    const isForceFull =
-      force || process.env.CHRONICLE_FORCE_FULL_SYNC === "true" || process.env.CHRONICLE_DISABLE_STAT_CACHE === "true";
-    console.error(
-      `[Chronicle MCP] Syncing history from registered adapters...${isForceFull ? " (force full sync)" : ""}`,
-    );
-
-    let cachedStats: Map<string, { logMtime: number; logSize: number }> | undefined;
-    if (!isForceFull) {
-      try {
-        cachedStats = store.getSessionLogStats();
-      } catch (e: any) {
-        console.error("[Chronicle MCP] Failed to retrieve cached session log stats:", e?.message || e);
-      }
-    }
-
-    let scannedCount = 0;
-    let indexedCount = 0;
-
-    for (const adapter of ADAPTERS) {
-      try {
-        const sessions = await adapter.discoverSessions({ reporter, cachedStats, force: isForceFull });
-        scannedCount += sessions.length;
-        let newCount = 0;
-
-        for (const s of sessions) {
-          const didSync = await syncSingleSession(s, store);
-          if (didSync) {
-            newCount++;
-            indexedCount++;
-          }
-        }
-
-        if (newCount > 0) {
-          console.error(`[Chronicle MCP] Indexed ${newCount} new/updated sessions from adapter "${adapter.name}".`);
-        }
-      } catch (e: any) {
-        console.error(`[Chronicle MCP] Adapter "${adapter.name}" failed:`, e?.message || e);
-      }
-    }
-    reporter?.finish("Sync completed!");
-    const durationMs = Date.now() - startTime;
-    console.error(
-      `[Chronicle MCP] Sync completed in ${durationMs}ms (scanned: ${scannedCount}, indexed: ${indexedCount})`,
-    );
-  })();
-
+export async function syncHistory(
+  force: boolean = false,
+  reporter?: ProgressReporter,
+  options?: { isAutoSync?: boolean; signal?: AbortSignal },
+): Promise<SyncResult> {
+  const onProgress = reporter
+    ? (e: { current: number; total: number; detail?: string }) => reporter.update(e.current, e.total, e.detail ?? "")
+    : undefined;
   try {
-    await activeSync;
+    reporter?.start(0, "Scanning...");
+    const res = await runSyncHistory(
+      {
+        store: getStore(),
+        adapters: ADAPTERS,
+        embeddingClient: getEmbeddingClient(),
+      },
+      {
+        force,
+        isAutoSync: options?.isAutoSync ?? false,
+        signal: options?.signal,
+        onProgress,
+      },
+    );
+    if (!res.cancelled && !res.skippedDueToCooldown) {
+      reporter?.finish("Sync completed!");
+    }
+    return res;
   } finally {
-    activeSync = null;
+    reporter?.stop();
   }
 }
 
@@ -793,7 +672,12 @@ export function getMcpToolDefinitions(): any[] {
       description: "Index new session logs.",
       inputSchema: {
         type: "object",
-        properties: {},
+        properties: {
+          force: {
+            type: "boolean",
+            description: "Force full re-scan bypassing stat-cache (default: true)",
+          },
+        },
       },
     });
   }
@@ -1916,7 +1800,7 @@ export async function handleGetSessionBenchmarks(args: any): Promise<any> {
 
 export async function handleCallToolRequest(name: string, args: any, reporter?: ProgressReporter): Promise<any> {
   if (isAutoSyncEnabled() && name !== "sync_history" && name !== "chronicle_guide") {
-    await syncHistory(false, reporter);
+    await syncHistory(false, reporter, { isAutoSync: true });
   }
 
   switch (name) {
@@ -1943,7 +1827,7 @@ export async function handleCallToolRequest(name: string, args: any, reporter?: 
     case "get_session_benchmarks":
       return await handleGetSessionBenchmarks(args);
     case "sync_history":
-      await syncHistory(true, reporter);
+      await syncHistory(args?.force !== false, reporter, { isAutoSync: false });
       return {
         content: [
           {

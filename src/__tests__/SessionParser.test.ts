@@ -911,16 +911,15 @@ Always write clean code
         const sessionsForced = await adapter.discoverSessions({ cachedStats, force: true });
         assert.strictEqual(sessionsForced.length, 2);
 
-        // 3. Polymorphic argument support (passing ProgressReporter directly)
-        let reporterCalls = 0;
-        const reporter = {
-          update: () => {
-            reporterCalls++;
+        // 3. onProgress callback support
+        let progressCalls = 0;
+        const sessionsWithProgress = await adapter.discoverSessions({
+          onProgress: () => {
+            progressCalls++;
           },
-        };
-        const sessionsReporter = await adapter.discoverSessions(reporter as any);
-        assert.strictEqual(sessionsReporter.length, 2);
-        assert.ok(reporterCalls > 0);
+        });
+        assert.strictEqual(sessionsWithProgress.length, 2);
+        assert.ok(progressCalls > 0);
       } finally {
         fs.rmSync(tempBrain, { recursive: true, force: true });
       }
@@ -936,6 +935,7 @@ Always write clean code
           adapter: "antigravity",
           title: "In-Place Step Mutation Test",
           firstPrompt: "Do work",
+          createdAt: 1000,
           logMtime: 1000,
           logSize: 500,
           turns: [
@@ -991,6 +991,7 @@ Always write clean code
           adapter: "antigravity",
           title: "Zero Turn Session",
           firstPrompt: "Zero turn prompt",
+          createdAt: 2000,
           logMtime: 2000,
           logSize: 300,
           turns: [],
@@ -1031,7 +1032,7 @@ Always write clean code
               stepIndex: 1,
               turnIndex: 1,
               stepOrder: 1,
-              category: "system",
+              category: "system" as const,
               status: "DONE",
               content: "Bootstrap step",
               createdAt: 1700000001000,
@@ -1059,7 +1060,7 @@ Always write clean code
               stepIndex: 2,
               turnIndex: 1,
               stepOrder: 2,
-              category: "agent",
+              category: "agent" as const,
               status: "DONE",
               content: "Follow-up step",
               createdAt: 1700000002000,
@@ -1087,7 +1088,10 @@ Always write clean code
 
       const session = {
         id: "faulty-sess",
+        adapter: "antigravity",
         title: "Faulty Session",
+        createdAt: 3000,
+        firstPrompt: "fail",
         logMtime: 3000,
         turns: [{ turnIndex: 1, userPrompt: "fail", assistantResponse: "ok", turnText: "fail" }],
       };
@@ -1104,6 +1108,7 @@ Always write clean code
           adapter: "cursor",
           title: "Legacy Session",
           firstPrompt: "Legacy prompt",
+          createdAt: 1700000000000,
           turns: [
             {
               turnIndex: 1,

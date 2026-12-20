@@ -1,5 +1,3 @@
-import type { ProgressReporter } from "../progress.js";
-
 export interface SessionData {
   id: string;
   adapter: string;
@@ -43,6 +41,7 @@ export interface TurnData {
   turnSummary?: string;
   turnText?: string;
   turnVector?: Float32Array | number[];
+  embeddingModel?: string;
   inputTokens?: number;
   outputTokens?: number;
   thinkingTokens?: number;
@@ -256,14 +255,15 @@ export interface SessionRelationshipResult {
 }
 
 export interface DiscoverSessionsOptions {
-  reporter?: ProgressReporter;
+  onProgress?: (event: { current: number; total: number; detail?: string }) => void;
+  signal?: AbortSignal;
   cachedStats?: Map<string, { logMtime: number; logSize: number }>;
   force?: boolean;
 }
 
 export interface HistoryAdapter {
   name: string;
-  discoverSessions(options?: DiscoverSessionsOptions | ProgressReporter): Promise<SessionData[]>;
+  discoverSessions(options?: DiscoverSessionsOptions): Promise<SessionData[]>;
   getInbox?(sessionId: string): SessionInbox;
   checkMessageDelivery?(
     recipientId: string,

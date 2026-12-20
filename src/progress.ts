@@ -15,6 +15,12 @@ export interface ProgressReporterOptions {
   onStall?: (done: number, total: number, detail: string) => void;
 }
 
+type ProgressState =
+  | { status: "idle" }
+  | { status: "running"; detail: string }
+  | { status: "stalled"; detail: string }
+  | { status: "finished" };
+
 export class ProgressReporter {
   private readonly notify: ProgressNotify | null;
   private readonly label: string;
@@ -25,11 +31,10 @@ export class ProgressReporter {
   private readonly onStall?: (done: number, total: number, detail: string) => void;
 
   private lastSentProgress = 0;
-  private lastSendTs = 0;
+  private lastSendTs = -Infinity;
   private doneCount = 0;
   private totalCount = 0;
-  private finished = false;
-  private stalled = false;
+  private state: ProgressState = { status: "idle" };
   private stallTimer: NodeJS.Timeout | null = null;
 
   constructor(notify: ProgressNotify | null, options: ProgressReporterOptions = {}) {
@@ -42,8 +47,13 @@ export class ProgressReporter {
     this.onStall = options.onStall;
   }
 
+  public getState(): ProgressState["status"] {
+    return this.state.status;
+  }
+
   public start(total = 0, detail = "Starting..."): void {
-    if (this.finished) return;
+    if (this.state.status === "finished") return;
+    this.state = { status: "running", detail };
     this.totalCount = Math.max(total, 0);
     this.doneCount = 0;
     this.lastSentProgress = 0;
@@ -52,7 +62,7 @@ export class ProgressReporter {
   }
 
   public update(done: number, total?: number, detail = ""): void {
-    if (this.finished) return;
+    if (this.state.status === "finished") return;
     if (total !== undefined && total > 0) {
       this.totalCount = total;
     }
@@ -63,8 +73,8 @@ export class ProgressReporter {
     const isFinal = clampedDone >= currentTotal;
 
     // Reset stall watchdog if forward progress is made
-    if (clampedDone > this.doneCount) {
-      this.stalled = false;
+    if (clampedDone > this.doneCount || this.state.status === "idle") {
+      this.state = { status: "running", detail };
       this.resetStallWatchdog(detail);
     }
 
@@ -74,7 +84,7 @@ export class ProgressReporter {
       if (newProgress - this.lastSentProgress < this.minStep) {
         return;
       }
-      if (Date.now() - this.lastSendTs < this.minIntervalMs) {
+      if (performance.now() - this.lastSendTs < this.minIntervalMs) {
         return;
       }
     }
@@ -83,8 +93,8 @@ export class ProgressReporter {
   }
 
   public finish(detail = "Complete"): void {
-    if (this.finished) return;
-    this.finished = true;
+    if (this.state.status === "finished") return;
+    this.state = { status: "finished" };
     this.clearStallWatchdog();
     if (this.totalCount > 0) {
       this.doneCount = this.totalCount;
@@ -93,11 +103,11 @@ export class ProgressReporter {
   }
 
   public getIsStalled(): boolean {
-    return this.stalled;
+    return this.state.status === "stalled";
   }
 
   public stop(): void {
-    this.finished = true;
+    this.state = { status: "finished" };
     this.clearStallWatchdog();
   }
 
@@ -105,7 +115,7 @@ export class ProgressReporter {
     if (!this.notify) return;
     const clampedProgress = Math.max(0, Math.min(progress, 1.0));
     this.lastSentProgress = clampedProgress;
-    this.lastSendTs = Date.now();
+    this.lastSendTs = performance.now();
 
     const message = this.formatMessage(clampedProgress, detail);
     try {
@@ -134,18 +144,19 @@ export class ProgressReporter {
 
   private resetStallWatchdog(detail: string): void {
     this.clearStallWatchdog();
-    if (this.finished) return;
+    if (this.state.status === "finished") return;
 
     this.stallTimer = setTimeout(() => {
-      if (!this.finished) {
-        this.stalled = true;
+      if (this.state.status !== "finished") {
         const stallDetail = `[STALLED] Waiting for disk I/O... ${detail}`.trim();
+        this.state = { status: "stalled", detail: stallDetail };
         if (this.onStall) {
           this.onStall(this.doneCount, this.totalCount, stallDetail);
         }
         this.send(this.lastSentProgress, stallDetail);
       }
     }, this.stallTimeoutMs);
+    this.stallTimer?.unref?.();
   }
 
   private clearStallWatchdog(): void {

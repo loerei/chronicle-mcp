@@ -2,7 +2,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { ProgressReporter } from "../../progress.js";
 import type { DiscoverSessionsOptions, HistoryAdapter, SessionData } from "../types.js";
 import { normalizeFileUriOrPath } from "../utils.js";
 import { parseCursorComposer } from "./parser.js";
@@ -177,11 +176,11 @@ export class CursorAdapter implements HistoryAdapter {
     }
   }
 
-  async discoverSessions(options?: DiscoverSessionsOptions | ProgressReporter): Promise<SessionData[]> {
-    const opts: DiscoverSessionsOptions =
-      options && typeof options === "object" && "update" in options
-        ? { reporter: options as ProgressReporter }
-        : ((options as DiscoverSessionsOptions) ?? {});
+  async discoverSessions(options?: DiscoverSessionsOptions): Promise<SessionData[]> {
+    const opts: DiscoverSessionsOptions = options ?? {};
+    if (opts.signal?.aborted) {
+      return [];
+    }
 
     let db: DatabaseSync | null = null;
     let shouldClose = false;

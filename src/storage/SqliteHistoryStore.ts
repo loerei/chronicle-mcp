@@ -507,8 +507,8 @@ export class SqliteHistoryStore implements HistoryStore {
             THEN excluded.metadata
             ELSE metadata
           END,
-          log_mtime = COALESCE(excluded.log_mtime, log_mtime),
-          log_size = COALESCE(excluded.log_size, log_size),
+          log_mtime = excluded.log_mtime,
+          log_size = excluded.log_size,
           lifecycle_status = excluded.lifecycle_status,
           has_turn_completion = excluded.has_turn_completion,
           last_step_index = excluded.last_step_index,
@@ -553,7 +553,7 @@ export class SqliteHistoryStore implements HistoryStore {
       `);
       this.stmtInsertEmbedding = db.prepare(`
         INSERT INTO turn_embeddings (turn_id, model, dim, text_hash, vector)
-        VALUES (?, 'Xenova/all-MiniLM-L6-v2', ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?)
       `);
       this.stmtDeleteSteps = db.prepare("DELETE FROM transcript_steps WHERE session_id = ?");
       this.stmtInsertStep = db.prepare(`
@@ -798,6 +798,7 @@ export class SqliteHistoryStore implements HistoryStore {
             const textHash = computeTurnTextHash(userPrompt, assistantResponse);
             this.stmtInsertEmbedding.run(
               Number(info.lastInsertRowid),
+              turn.embeddingModel?.trim() || "Xenova/all-MiniLM-L6-v2",
               DEFAULT_EMBEDDING_DIMENSION,
               textHash,
               vectorBlob,
