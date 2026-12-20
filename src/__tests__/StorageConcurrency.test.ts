@@ -6,7 +6,7 @@ import { Worker } from "node:worker_threads";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AntigravityAdapter, getAntigravityAdapter, setAntigravityAdapter } from "../adapters/Antigravity.js";
+import { AntigravityAdapter, getAntigravityAdapter, setAntigravityAdapter } from "../adapters/antigravity/index.js";
 import type { SessionData, SessionInbox, StepData, TurnData } from "../adapters/types.js";
 import { computeTurnTextHash, SqliteHistoryStore, setStore, turnEmbeddingKey } from "../db.js";
 import { EMBEDDING_DIMENSION } from "../embeddings.js";
@@ -126,7 +126,7 @@ describe("Storage Metadata Hydration, Concurrency, and Adapter Decoupling", () =
         stepIndex: 1,
         turnIndex: 1,
         stepOrder: 1,
-        category: "execution",
+        category: undefined,
         kind: "mcp",
         status: "ERROR",
         toolName: "query_profiler",

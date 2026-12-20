@@ -155,12 +155,16 @@ function runTestSuite(name: string, storeFactory: () => HistoryStore) {
       // Verify steps
       const fetchedSteps = store.getSteps("session-1");
       assert.strictEqual(fetchedSteps.length, 3);
-      assert.strictEqual(fetchedSteps[1].toolName, "write_file");
-      assert.strictEqual(fetchedSteps[1].serverName, "patchitright");
-      assert.strictEqual(fetchedSteps[1].filePath, "src/index.ts");
-      assert.strictEqual(fetchedSteps[2].kind, "command");
-      assert.strictEqual(fetchedSteps[2].status, "ERROR");
-      assert.strictEqual(fetchedSteps[2].exitCode, 1);
+      const step1 = fetchedSteps[1];
+      assert.strictEqual(step1.category, "execution");
+      assert.strictEqual(step1.toolName, "write_file");
+      assert.strictEqual(step1.serverName, "patchitright");
+      assert.strictEqual(step1.filePath, "src/index.ts");
+      const step2 = fetchedSteps[2];
+      assert.strictEqual(step2.category, "execution");
+      assert.strictEqual(step2.kind, "command");
+      assert.strictEqual(step2.status, "ERROR");
+      assert.strictEqual(step2.exitCode, 1);
 
       store.close();
     });
@@ -1039,7 +1043,7 @@ describe("SqliteHistoryStore Regression Tests & EXPLAIN QUERY PLAN", () => {
 
     const lastActiveSteps = store.getSteps("neg-turn-sess", { turnIndex: -1 });
     expect(lastActiveSteps.map((s) => s.turnIndex)).toEqual([2]);
-    expect(lastActiveSteps[0]?.content).toBe("s2");
+    expect(lastActiveSteps[0]?.category !== "execution" ? lastActiveSteps[0]?.content : undefined).toBe("s2");
 
     const lastIncludingUndone = store.getTurns("neg-turn-sess", { turnIndex: -1, includeUndone: true });
     expect(lastIncludingUndone.map((t) => t.turnIndex)).toEqual([3]);
@@ -1905,7 +1909,9 @@ describe("SqliteHistoryStore Regression Tests & EXPLAIN QUERY PLAN", () => {
 
     // 3. getSteps({ filePath })
     const matchedSteps = store.getSteps("like-underscore-match", { filePath: "src\\my_file.ts" });
-    expect(matchedSteps.map((s) => s.filePath)).toEqual(["src/my_file.ts"]);
+    expect(
+      matchedSteps.map((s) => (s.category === "execution" || s.category === undefined ? s.filePath : undefined)),
+    ).toEqual(["src/my_file.ts"]);
 
     // 4 & 5. searchTurnsFTS({ role, projectPath })
     const ftsHits = store.searchTurnsFTS("wildcard_test_token", 10, {

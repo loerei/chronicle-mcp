@@ -1,5 +1,3 @@
-import type { ProgressReporter } from "../progress.js";
-
 export interface SessionData {
   id: string;
   adapter: string;
@@ -43,6 +41,7 @@ export interface TurnData {
   turnSummary?: string;
   turnText?: string;
   turnVector?: Float32Array | number[];
+  embeddingModel?: string;
   inputTokens?: number;
   outputTokens?: number;
   thinkingTokens?: number;
@@ -54,24 +53,11 @@ export interface TurnData {
   steps?: StepData[];
 }
 
-export interface StepData {
+export interface BaseStepFields {
   stepIndex: number;
   turnIndex?: number;
   stepOrder?: number;
-  category?: "user" | "agent" | "execution" | "system";
-  kind?: "mcp" | "command" | "native" | "subagent" | null;
   status: string;
-  content?: string;
-  thinking?: string;
-  toolName?: string;
-  serverName?: string;
-  filePath?: string;
-  exitCode?: number;
-  errorMessage?: string;
-  toolArgs?: string; // stringified JSON
-  toolResult?: string; // stringified JSON or text
-  toolDurationMs?: number;
-  subagentSessionId?: string;
   createdAt?: number;
   isUndone?: boolean;
   inputTokens?: number;
@@ -81,14 +67,44 @@ export interface StepData {
   thinkingTokens?: number;
   outputTokens?: number;
   tokenSource?: "exact" | "estimated";
-
-  /** Transitional property for legacy step compatibility during S1 */
-  type?: any;
-  /** Transitional property for legacy step compatibility during S1 */
-  source?: any;
-  /** Transitional property for legacy step compatibility during S1 */
-  toolCalls?: any;
+  // Transitional fields kept until Epic 04 removes legacy tools
+  type?: unknown;
+  source?: unknown;
+  toolCalls?: unknown;
 }
+
+export type StepData =
+  | (BaseStepFields & { category: "user"; content?: string })
+  | (BaseStepFields & { category: "agent"; content?: string; thinking?: string })
+  | (BaseStepFields & {
+      category: "execution";
+      kind?: "mcp" | "command" | "native" | "subagent" | null;
+      toolName?: string;
+      serverName?: string;
+      filePath?: string;
+      exitCode?: number;
+      errorMessage?: string;
+      toolArgs?: string; // stringified JSON
+      toolResult?: string; // stringified JSON or text
+      toolDurationMs?: number;
+      subagentSessionId?: string;
+    })
+  | (BaseStepFields & { category: "system"; content?: string })
+  | (BaseStepFields & {
+      category?: undefined;
+      kind?: "mcp" | "command" | "native" | "subagent" | null;
+      content?: string;
+      thinking?: string;
+      toolName?: string;
+      serverName?: string;
+      filePath?: string;
+      exitCode?: number;
+      errorMessage?: string;
+      toolArgs?: string; // stringified JSON
+      toolResult?: string; // stringified JSON or text
+      toolDurationMs?: number;
+      subagentSessionId?: string;
+    });
 
 /** Transitional interface for legacy chunk compatibility during S1 */
 export interface ChunkData {
@@ -188,12 +204,14 @@ export interface GetSessionArtifactsOptions {
   output?: string;
 }
 
-export interface SessionLifecycle {
-  status: "completed" | "interrupted_mid_turn" | "in_flight" | "orphaned";
-  hasTurnCompletion: boolean;
-  lastStepIndex?: number;
-  lastToolExecuted?: string;
-}
+export type SessionLifecycle =
+  | { status: "completed"; hasTurnCompletion: true; lastStepIndex?: number; lastToolExecuted?: string }
+  | {
+      status: "interrupted_mid_turn" | "in_flight" | "orphaned";
+      hasTurnCompletion: false;
+      lastStepIndex?: number;
+      lastToolExecuted?: string;
+    };
 
 export interface SessionInboxItem {
   id: string;
@@ -237,14 +255,25 @@ export interface SessionRelationshipResult {
 }
 
 export interface DiscoverSessionsOptions {
-  reporter?: ProgressReporter;
+  onProgress?: (event: { current: number; total: number; detail?: string }) => void;
+  signal?: AbortSignal;
   cachedStats?: Map<string, { logMtime: number; logSize: number }>;
   force?: boolean;
 }
 
 export interface HistoryAdapter {
   name: string;
-  discoverSessions(options?: DiscoverSessionsOptions | ProgressReporter): Promise<SessionData[]>;
+  discoverSessions(options?: DiscoverSessionsOptions): Promise<SessionData[]>;
+  getInbox?(sessionId: string): SessionInbox;
+  checkMessageDelivery?(
+    recipientId: string,
+    messageId?: string,
+    senderId?: string,
+  ): { isDelivered: boolean; pendingCount: number };
+  discoverArtifacts?(sessionId: string): string[];
+  formatSessionUri?(sessionId: string): string;
+  getSessionArtifactDir?(sessionId: string): string | null;
+  getArtifactBaseDir?(): string;
 }
 
 export interface SessionBenchmarkMetrics {

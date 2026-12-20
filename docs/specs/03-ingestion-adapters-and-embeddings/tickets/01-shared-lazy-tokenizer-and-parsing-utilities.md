@@ -14,7 +14,7 @@ planned
 
 Remove `js-tiktoken` BPE tokenization overhead completely (eliminating both runtime `cl100k_base` initializations in `SessionParser.ts` and `search.ts`) and consolidate fallback token estimation, linear-time prompt sanitization, ANSI stripping, and cross-platform URI/path parsing into shared utilities.
 
-- [ ] 1. **Remove `js-tiktoken` dependency and add shared `src/adapters/utils.ts` utility module**:
+- [x] 1. **Remove `js-tiktoken` dependency and add shared `src/adapters/utils.ts` utility module**:
   - **Files:**
     - **[MODIFY]** [package.json](file:///d:/Projects/chronicle-mcp/package.json)
     - **[MODIFY]** [pnpm-lock.yaml](file:///d:/Projects/chronicle-mcp/pnpm-lock.yaml)
@@ -55,7 +55,7 @@ Remove `js-tiktoken` BPE tokenization overhead completely (eliminating both runt
   - Update `SessionParser.ts` to delegate `countTokens` (retained as thin alias for `estimateTokensFromText` until Ticket `02` splits `SessionParser.ts`), `cleanUserRequest`, `normalizePayload`, `extractFilePathsFromCall`, `extractDirectoryPathsFromCall`, and `parseProjectFromPath` to `./utils.js`.
   - Update `src/search.ts` to remove `import { getEncoding } from "js-tiktoken"` and module-level `encoder = getEncoding("cl100k_base")`, replacing `encoder.encode(...).length` in `analyzeSteps` and chunk fallback with `estimateTokensFromText(...)` and replacing the custom ANSI regex (`/\\x1b\\[[0-9;]*m/g` + `biome-ignore`) with `stripAnsi(data)` (`node:util` `stripVTControlCharacters`).
 
-- [ ] 2. **Add unit tests for token estimation, linear ReDoS safety, ANSI stripping, and cross-platform URIs/paths**:
+- [x] 2. **Add unit tests for token estimation, linear ReDoS safety, ANSI stripping, and cross-platform URIs/paths**:
   - **Files:**
     - **[NEW]** [AdapterUtils.test.ts](file:///d:/Projects/chronicle-mcp/src/__tests__/AdapterUtils.test.ts)
     - **[MODIFY]** [SessionParser.test.ts](file:///d:/Projects/chronicle-mcp/src/__tests__/SessionParser.test.ts)
@@ -67,13 +67,13 @@ Remove `js-tiktoken` BPE tokenization overhead completely (eliminating both runt
   - Verify `pnpm run check` passes (`Benchmarking.test.ts` and `SessionParser.test.ts` green without `js-tiktoken`).
 
 ## Acceptance Criteria
-- [ ] `js-tiktoken` is removed from `package.json`, `pnpm-lock.yaml`, `src/search.ts`, and `src/adapters/SessionParser.ts`, with zero BPE vocab tables loaded at boot or parse time.
-- [ ] `estimateTokensFromText` computes `Math.ceil(utf8Bytes / 4)` and never throws on `<|endoftext|>`, special tokens, nullish values, or lone UTF-16 surrogates.
-- [ ] `cleanUserRequest` completes in linear time (`< 250 ms` on 10,000+ unclosed tags) and preserves `<USER_REQUEST>` extraction parity.
-- [ ] `normalizeFileUriOrPath` and `inferProjectPath` work consistently across Windows drive paths (with spaces), UNC shares, macOS `/Users/...`, and Linux `/home/...` without hardcoded `d:\Projects\` patterns or `URIError` crashes.
-- [ ] `stripAnsi` uses `node:util` `stripVTControlCharacters` with no custom ANSI escape regex.
-- [ ] `inferToolKind(toolName, serverName?)` and `parseToolCallMeta(call)` in `src/adapters/utils.ts` preserve full `serverName`, `kind`, `filePath`, and `toolArgs` parity with `SessionParser.ts:211-301`.
-- [ ] Execute automated verification command: `pnpm run check && pnpm install --frozen-lockfile`.
+- [x] `js-tiktoken` is removed from `package.json`, `pnpm-lock.yaml`, `src/search.ts`, and `src/adapters/SessionParser.ts`, with zero BPE vocab tables loaded at boot or parse time.
+- [x] `estimateTokensFromText` computes `Math.ceil(utf8Bytes / 4)` and never throws on `<|endoftext|>`, special tokens, nullish values, or lone UTF-16 surrogates.
+- [x] `cleanUserRequest` completes in linear time (`< 250 ms` on 10,000+ unclosed tags) and preserves `<USER_REQUEST>` extraction parity.
+- [x] `normalizeFileUriOrPath` and `inferProjectPath` work consistently across Windows drive paths (with spaces), UNC shares, macOS `/Users/...`, and Linux `/home/...` without hardcoded `d:\Projects\` patterns or `URIError` crashes.
+- [x] `stripAnsi` uses `node:util` `stripVTControlCharacters` with no custom ANSI escape regex.
+- [x] `inferToolKind(toolName, serverName?)` and `parseToolCallMeta(call)` in `src/adapters/utils.ts` preserve full `serverName`, `kind`, `filePath`, and `toolArgs` parity with `SessionParser.ts:211-301`.
+- [x] Execute automated verification command: `pnpm run check && pnpm install --frozen-lockfile`.
 
 ## Verification Command
 ```bash

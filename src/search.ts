@@ -16,11 +16,9 @@ import { getEmbeddingClient } from "./embeddings.js";
 
 export type { GranularDetailLevel, TranscriptComponentDetailLevel, TranscriptDetailLevel };
 
-import { getEncoding } from "js-tiktoken";
-import { getAntigravityAdapter } from "./adapters/Antigravity.js";
+import { checkMessageDeliveryForSession } from "./adapters/index.js";
+import { estimateTokensFromText, stripAnsi } from "./adapters/utils.js";
 import { formatSearchHistoryMarkdown, projectFields } from "./presentation.js";
-
-const encoder = getEncoding("cl100k_base");
 
 export type SearchResult = DbSearchResult;
 
@@ -105,9 +103,7 @@ function tryFormatPayload(data: any, maxChars: number): string {
       const parsed = JSON.parse(data);
       text = JSON.stringify(parsed, null, 2);
     } catch {
-      // Strip ANSI escape codes
-      // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional ANSI escape code stripping
-      text = data.replace(/\x1b\[[0-9;]*m/g, "");
+      text = stripAnsi(data);
     }
   } else {
     try {
@@ -366,7 +362,11 @@ function formatAssistantResponse(response: string, detailLevel: TranscriptCompon
   return `**Assistant**:\n${response}`;
 }
 
-function formatFullExecutionStep(step: StepData, maxResultChars: number, store: any): string[] {
+function formatFullExecutionStep(
+  step: Extract<StepData, { category: "execution" } | { category?: undefined }>,
+  maxResultChars: number,
+  store: any,
+): string[] {
   const sections: string[] = [];
   const sName = step.serverName ? `${step.serverName}/` : "";
   const tName = step.toolName || "tool";
@@ -391,13 +391,16 @@ function formatFullExecutionStep(step: StepData, maxResultChars: number, store: 
     } catch {}
 
     if (recipientId) {
-      const delivery = getAntigravityAdapter().checkMessageDelivery(recipientId);
+      const recipientSession = store.getSession(recipientId);
+      const delivery = checkMessageDeliveryForSession(recipientId, undefined, undefined, recipientSession?.adapter) ?? {
+        isDelivered: true,
+        pendingCount: 0,
+      };
       const deliveryBadge = delivery.isDelivered
         ? "DELIVERED (consumed by recipient)"
         : `UNDELIVERED (${delivery.pendingCount} message(s) pending in inbox)`;
 
       let recipientDetails = "";
-      const recipientSession = store.getSession(recipientId);
       if (recipientSession?.lifecycle) {
         const lc = recipientSession.lifecycle;
         recipientDetails = `\n- **Recipient State**: \`${lc.status.toUpperCase()}\` (turns: ${recipientSession.totalTurns ?? 0}${lc.lastToolExecuted ? `, last tool: ${lc.lastToolExecuted}` : ""}${!lc.hasTurnCompletion ? ", incomplete turn" : ""})`;
@@ -641,12 +644,14 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
       if (step.category === "system" && !hasSystem) return false;
 
       if (normalizedFilePath) {
+        if (step.category !== "execution" && step.category !== undefined) return false;
         if (!step.filePath) return false;
         const stepFp = step.filePath.replaceAll("\\", "/").toLowerCase();
         if (!stepFp.includes(normalizedFilePath)) return false;
       }
 
       if (toolFilter) {
+        if (step.category !== "execution" && step.category !== undefined) return false;
         if (toolFilter.name) {
           if (!step.toolName) return false;
           const targetNames = Array.isArray(toolFilter.name)
@@ -676,24 +681,26 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
     // Render Executions / Thinking
     if (resolvedDetail.executions === "full") {
       for (const step of turnSteps) {
+        const thinkingText = step.category === "agent" || step.category === undefined ? step.thinking : undefined;
         if (
-          step.thinking &&
+          thinkingText &&
           hasThinking &&
           resolvedDetail.thinking !== "summary" &&
           resolvedDetail.thinking !== "compact"
         ) {
-          outputSections.push(`> [!NOTE] Thinking\n> ${step.thinking.replaceAll("\n", "\n> ")}`);
+          outputSections.push(`> [!NOTE] Thinking\n> ${thinkingText.replaceAll("\n", "\n> ")}`);
         }
 
-        if (step.category === "execution") {
+        if (step.category === "execution" || (step.category === undefined && step.toolName)) {
           outputSections.push(...formatFullExecutionStep(step, maxResultChars, store));
         }
       }
     } else if (resolvedDetail.executions === "compact") {
       if (hasThinking && resolvedDetail.thinking === "full") {
         for (const step of turnSteps) {
-          if (step.thinking) {
-            outputSections.push(`> [!NOTE] Thinking\n> ${step.thinking.replaceAll("\n", "\n> ")}`);
+          const thinkingText = step.category === "agent" || step.category === undefined ? step.thinking : undefined;
+          if (thinkingText) {
+            outputSections.push(`> [!NOTE] Thinking\n> ${thinkingText.replaceAll("\n", "\n> ")}`);
           }
         }
       }
@@ -701,11 +708,12 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
       if (turnSteps.length > 0) {
         outputSections.push("**Executions**:");
         for (const step of turnSteps) {
-          const sName = step.serverName ? `${step.serverName}/` : "";
-          const tName = step.toolName || step.category;
-          const target = step.filePath ? ` \`${step.filePath}\`` : "";
-          const dur = step.toolDurationMs !== undefined ? ` (${step.toolDurationMs}ms)` : "";
-          const err = step.errorMessage ? ` - ERROR: ${step.errorMessage.slice(0, 100)}` : "";
+          const isExecLike = step.category === "execution" || step.category === undefined;
+          const sName = isExecLike && step.serverName ? `${step.serverName}/` : "";
+          const tName = (isExecLike ? step.toolName : undefined) || step.category;
+          const target = isExecLike && step.filePath ? ` \`${step.filePath}\`` : "";
+          const dur = isExecLike && step.toolDurationMs !== undefined ? ` (${step.toolDurationMs}ms)` : "";
+          const err = isExecLike && step.errorMessage ? ` - ERROR: ${step.errorMessage.slice(0, 100)}` : "";
           outputSections.push(`- [${sName}${tName}]${target} - ${step.status}${dur}${err}`);
         }
       }
@@ -713,8 +721,9 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
       // resolvedDetail.executions === "summary"
       if (hasThinking && resolvedDetail.thinking === "full") {
         for (const step of turnSteps) {
-          if (step.thinking) {
-            outputSections.push(`> [!NOTE] Thinking\n> ${step.thinking.replaceAll("\n", "\n> ")}`);
+          const thinkingText = step.category === "agent" || step.category === undefined ? step.thinking : undefined;
+          if (thinkingText) {
+            outputSections.push(`> [!NOTE] Thinking\n> ${thinkingText.replaceAll("\n", "\n> ")}`);
           }
         }
       }
@@ -857,8 +866,8 @@ export async function getSessionDetailsFromDb(
     type: s.type,
     source: s.source,
     status: s.status,
-    content: s.content,
-    thinking: s.thinking,
+    content: s.category !== "execution" ? s.content : undefined,
+    thinking: s.category === "agent" || s.category === undefined ? s.thinking : undefined,
     tool_calls: s.toolCalls,
     created_at: s.createdAt,
     is_undone: Boolean(s.isUndone || (s as any).is_undone),
@@ -888,8 +897,8 @@ interface StepAnalysis {
   stepThinkingTokens: number[];
 }
 
-function countToolCalls(toolCalls: string | undefined): number {
-  if (!toolCalls) return 0;
+function countToolCalls(toolCalls: unknown): number {
+  if (typeof toolCalls !== "string" || !toolCalls) return 0;
   try {
     const parsed = JSON.parse(toolCalls);
     return Array.isArray(parsed) ? parsed.length : 0;
@@ -916,7 +925,7 @@ function analyzeSteps(steps: StepData[]): StepAnalysis {
       errorStepsCount++;
     }
 
-    if (step.toolName !== undefined || step.category === "execution") {
+    if (step.category === "execution" || (step.category === undefined && step.toolName !== undefined)) {
       toolCallsCount++;
     } else {
       toolCallsCount += countToolCalls(step.type === "PLANNER_RESPONSE" ? step.toolCalls : undefined);
@@ -943,13 +952,13 @@ function analyzeSteps(steps: StepData[]): StepAnalysis {
     } else {
       // Legacy structure
       const contentStr = step.content || "";
-      const toolCallsStr = step.toolCalls || "";
+      const toolCallsStr = typeof step.toolCalls === "string" ? step.toolCalls : "";
       contextText = contentStr + toolCallsStr;
     }
 
-    const thinkingStr = step.thinking || "";
-    stepContextTokens.push(contextText ? encoder.encode(contextText).length : 0);
-    stepThinkingTokens.push(thinkingStr ? encoder.encode(thinkingStr).length : 0);
+    const thinkingStr = step.category === "agent" || step.category === undefined ? step.thinking || "" : "";
+    stepContextTokens.push(contextText ? estimateTokensFromText(contextText) : 0);
+    stepThinkingTokens.push(thinkingStr ? estimateTokensFromText(thinkingStr) : 0);
   }
 
   return { minCreatedAt, maxCreatedAt, errorStepsCount, toolCallsCount, stepContextTokens, stepThinkingTokens };
@@ -1140,7 +1149,7 @@ function computeSingleSessionMetrics(sessionId: string, session: any, steps: Ste
     }
 
     if (fullChunksText) {
-      const total = encoder.encode(fullChunksText).length;
+      const total = estimateTokensFromText(fullChunksText);
       cacheMissTokens = Math.ceil(total * 0.6);
       estimatedOutputTokens = Math.ceil(total * 0.4);
       cumulativeInputTokens = cacheMissTokens;
@@ -1296,14 +1305,21 @@ export function generateInteractiveContextChartHtml(
       peakContextSize = currentContextSize;
     }
 
-    const contentRaw = step.content || step.thinking || step.toolResult || step.toolArgs || "";
+    const contentRaw =
+      step.category === "user" || step.category === "system"
+        ? step.content || ""
+        : step.category === "agent"
+          ? step.content || step.thinking || ""
+          : step.category === "execution"
+            ? step.toolResult || step.toolArgs || ""
+            : step.content || step.thinking || step.toolResult || step.toolArgs || "";
     const previewStr = contentRaw
       .slice(0, 150)
       .replaceAll("<", "&lt;")
       .replaceAll(">", "&gt;")
       .replaceAll('"', "&quot;");
 
-    let tag = step.category ? step.category.toUpperCase() : step.type || "STEP";
+    let tag = step.category ? step.category.toUpperCase() : typeof step.type === "string" ? step.type : "STEP";
     if (isCheckpoint) tag = "CHECKPOINT";
     if (isConversational) tag = "USER";
     if (step.category === "execution" && step.toolName) tag = `TOOL (${step.toolName})`;
@@ -1311,7 +1327,7 @@ export function generateInteractiveContextChartHtml(
     points.push({
       stepIndex: step.stepIndex ?? i,
       type: tag,
-      source: step.source || step.category || "N/A",
+      source: typeof step.source === "string" ? step.source : step.category || "N/A",
       tokens,
       cumulativeContextSize: currentContextSize,
       cumulativeOutputTokens: runningOutputTokens,
@@ -1464,35 +1480,39 @@ export function generateInteractiveContextChartHtml(
     if (!step) return "";
     const parts: string[] = [];
 
-    if (step.toolName) {
-      parts.push(`Tool: ${step.toolName}${step.serverName ? ` (${step.serverName})` : ""}`);
+    if (step.category === "execution" || step.category === undefined) {
+      if (step.toolName) {
+        parts.push(`Tool: ${step.toolName}${step.serverName ? ` (${step.serverName})` : ""}`);
+      }
+      if (step.filePath) {
+        parts.push(`File: ${step.filePath}`);
+      }
+      if (step.status) {
+        parts.push(
+          `Status: ${step.status}${step.exitCode !== undefined && step.exitCode !== null ? ` (exit: ${step.exitCode})` : ""}`,
+        );
+      }
+      if (step.toolDurationMs) {
+        parts.push(`Duration: ${step.toolDurationMs}ms`);
+      }
+      if (step.errorMessage) {
+        parts.push(`Error: ${step.errorMessage}`);
+      }
+      if (step.toolArgs) {
+        const argsStr = typeof step.toolArgs === "string" ? step.toolArgs : JSON.stringify(step.toolArgs, null, 2);
+        parts.push(`\n--- Tool Arguments ---\n${argsStr}`);
+      }
+      if (step.toolResult) {
+        const resStr = typeof step.toolResult === "string" ? step.toolResult : JSON.stringify(step.toolResult, null, 2);
+        parts.push(`\n--- Tool Result ---\n${resStr}`);
+      }
+    } else if (step.status) {
+      parts.push(`Status: ${step.status}`);
     }
-    if (step.filePath) {
-      parts.push(`File: ${step.filePath}`);
-    }
-    if (step.status) {
-      parts.push(
-        `Status: ${step.status}${step.exitCode !== undefined && step.exitCode !== null ? ` (exit: ${step.exitCode})` : ""}`,
-      );
-    }
-    if (step.toolDurationMs) {
-      parts.push(`Duration: ${step.toolDurationMs}ms`);
-    }
-    if (step.errorMessage) {
-      parts.push(`Error: ${step.errorMessage}`);
-    }
-    if (step.toolArgs) {
-      const argsStr = typeof step.toolArgs === "string" ? step.toolArgs : JSON.stringify(step.toolArgs, null, 2);
-      parts.push(`\n--- Tool Arguments ---\n${argsStr}`);
-    }
-    if (step.toolResult) {
-      const resStr = typeof step.toolResult === "string" ? step.toolResult : JSON.stringify(step.toolResult, null, 2);
-      parts.push(`\n--- Tool Result ---\n${resStr}`);
-    }
-    if (step.thinking) {
+    if ((step.category === "agent" || step.category === undefined) && step.thinking) {
       parts.push(`\n--- Thinking ---\n${step.thinking}`);
     }
-    if (step.content) {
+    if (step.category !== "execution" && step.content) {
       parts.push(`\n--- Content ---\n${step.content}`);
     }
 

@@ -78,10 +78,63 @@ describe("ProgressReporter", () => {
 
       // Finishing clears the watchdog so further ticks do not re-trigger stall
       reporter.finish("Complete");
+      assert.strictEqual(reporter.getState(), "finished");
       vi.advanceTimersByTime(100);
       assert.strictEqual(reporter.getIsStalled(), false);
       assert.strictEqual(onStallCalls, 1);
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("should track discriminated state transitions, call unref() on stall timer, and clean up on stop()", () => {
+    vi.useFakeTimers();
+    const fakeSetTimeout = globalThis.setTimeout;
+    const unrefSpy = vi.fn();
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+      fn: (...args: unknown[]) => void,
+      ms?: number,
+      ...args: unknown[]
+    ) => {
+      const handle = fakeSetTimeout(fn, ms, ...args);
+      if (handle && typeof handle === "object") {
+        (handle as { unref?: () => unknown }).unref = () => {
+          unrefSpy();
+          return handle;
+        };
+      }
+      return handle;
+    }) as typeof setTimeout);
+    try {
+      let onStallCalls = 0;
+      const reporter = new ProgressReporter(() => {}, {
+        label: "LifecycleTest",
+        stallTimeoutMs: 25,
+        minStep: 0,
+        minIntervalMs: 0,
+        onStall: () => {
+          onStallCalls++;
+        },
+      });
+
+      assert.strictEqual(reporter.getState(), "idle");
+      reporter.start(4, "Scanning...");
+      assert.strictEqual(reporter.getState(), "running");
+      assert.ok(unrefSpy.mock.calls.length >= 1, "Expected stall watchdog timer to call unref()");
+
+      vi.advanceTimersByTime(25);
+      assert.strictEqual(reporter.getState(), "stalled");
+      assert.strictEqual(onStallCalls, 1);
+
+      reporter.update(1, 4, "Recovered");
+      assert.strictEqual(reporter.getState(), "running");
+
+      reporter.stop();
+      assert.strictEqual(reporter.getState(), "finished");
+      vi.advanceTimersByTime(100);
+      assert.strictEqual(onStallCalls, 1);
+    } finally {
+      setTimeoutSpy.mockRestore();
       vi.useRealTimers();
     }
   });

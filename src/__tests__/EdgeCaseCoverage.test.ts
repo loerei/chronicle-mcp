@@ -152,7 +152,6 @@ describe("Edge-Case Coverage Contracts", () => {
             toolName: "list_sessions",
             serverName: "chronicle",
             status: "DONE",
-            content: "Executed list_sessions",
             createdAt: 1700000002000,
           },
         ],
@@ -203,7 +202,7 @@ describe("Edge-Case Coverage Contracts", () => {
           {
             stepIndex: 0,
             turnIndex: 1,
-            category: "execution",
+            category: undefined,
             type: "MCP_TOOL",
             kind: "mcp",
             toolName: "list_issues",

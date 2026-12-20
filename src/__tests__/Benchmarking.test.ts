@@ -66,7 +66,7 @@ describe("Benchmarking Logic", () => {
       {
         stepIndex: 1,
         turnIndex: 1,
-        category: "execution",
+        category: undefined,
         type: "PLANNER_RESPONSE",
         toolName: "test_tool",
         toolArgs: JSON.stringify({}),

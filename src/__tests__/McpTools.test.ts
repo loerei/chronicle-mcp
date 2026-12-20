@@ -3,7 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "vitest";
-import { AntigravityAdapter, setAntigravityAdapter } from "../adapters/Antigravity.js";
+import { AntigravityAdapter, getAntigravityAdapter, setAntigravityAdapter } from "../adapters/antigravity/index.js";
+import { ADAPTERS, formatSessionLink, getSessionArtifactDir } from "../adapters/index.js";
 import type { SessionData, StepData, TurnData } from "../adapters/types.js";
 import { SqliteHistoryStore, setStore } from "../db.js";
 import { type EmbeddingClient, getEmbeddingClient, setEmbeddingClient } from "../embeddings.js";
@@ -1022,5 +1023,59 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
     assert.ok(text.includes("UNDELIVERED (1 message(s) pending in inbox)"));
     assert.ok(text.includes("**Recipient State**: `INTERRUPTED_MID_TURN`"));
     assert.ok(text.includes("last tool: find_by_name"));
+  });
+
+  it("should resolve session links and artifacts through adapter capabilities without brainBaseDir override", async () => {
+    populateSampleData();
+
+    const expectedBrainPrefix = `file:///${brainDir.replaceAll("\\", "/")}`;
+    const detailsRes = await handleCallToolRequest("get_session_details", {
+      sessionId: "child-sess-1",
+    });
+    const detailsText = detailsRes.content[0].text;
+    assert.ok(detailsText.includes(`[Root Architecture Session](${expectedBrainPrefix}/root-sess-1)`));
+
+    const rootDetailsRes = await handleCallToolRequest("get_session_details", {
+      sessionId: "root-sess-1",
+    });
+    assert.ok(rootDetailsRes.content[0].text.includes(`[Subagent Test Runner](${expectedBrainPrefix}/child-sess-1)`));
+
+    const artifactsRes = await handleGetSessionArtifacts({
+      sessionId: "root-sess-1",
+      includeSubtree: true,
+    });
+    const artifactsText = artifactsRes.content[0].text;
+    assert.ok(artifactsText.includes("File: [implementation_plan.md]"));
+    assert.ok(artifactsText.includes("File: [walkthrough.md]"));
+    assert.ok(artifactsText.includes(`${expectedBrainPrefix}/root-sess-1/implementation_plan.md`));
+    assert.ok(artifactsText.includes(`${expectedBrainPrefix}/child-sess-1/walkthrough.md`));
+
+    // Unindexed / null session fallback via adapter scan + Antigravity fallback
+    assert.strictEqual(store.getSession("orphan-unindexed-id"), null);
+    assert.strictEqual(
+      getSessionArtifactDir("orphan-unindexed-id", undefined),
+      path.resolve(brainDir, "orphan-unindexed-id"),
+    );
+
+    // Path traversal blocked on adapter seam
+    assert.strictEqual(getSessionArtifactDir("../escape", "antigravity"), null);
+
+    // Cursor adapter fallback for formatSessionLink
+    assert.strictEqual(
+      formatSessionLink("cursor-123", "cursor", "Cursor Title"),
+      "[Cursor Title](conversation://cursor-123)",
+    );
+
+    // ADAPTERS stays synced with setAntigravityAdapter and null restores default
+    const customAdapter = new AntigravityAdapter(brainDir);
+    setAntigravityAdapter(customAdapter);
+    assert.strictEqual(
+      ADAPTERS.find((a) => a.name === "antigravity"),
+      customAdapter,
+    );
+    setAntigravityAdapter(null);
+    const restored = ADAPTERS.find((a) => a.name === "antigravity");
+    assert.ok(restored);
+    assert.strictEqual(restored, getAntigravityAdapter());
   });
 });
