@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { getAntigravityAdapter, onAntigravityAdapterChange } from "./antigravity/index.js";
-import { CursorAdapter } from "./Cursor.js";
+import { CursorAdapter } from "./cursor/index.js";
 import type { HistoryAdapter, SessionInbox } from "./types.js";
 
 // Keep ADAPTERS as a mutable array (McpProtocolContract.test.ts mutates it via ADAPTERS.splice(...)).
