@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { getAntigravityAdapter, onAntigravityAdapterChange } from "./Antigravity.js";
+import { getAntigravityAdapter, onAntigravityAdapterChange } from "./antigravity/index.js";
 import { CursorAdapter } from "./Cursor.js";
 import type { HistoryAdapter, SessionInbox } from "./types.js";
 
