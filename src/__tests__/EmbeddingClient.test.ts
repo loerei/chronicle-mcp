@@ -1,131 +1,149 @@
 import assert from "node:assert";
-import { describe, it } from "vitest";
-import {
-  blobToVector,
-  cosineSimilarityFloat32,
-  EMBEDDING_BLOB_SIZE,
-  EMBEDDING_DIMENSION,
-  vectorToBlob,
-} from "../embeddings.js";
-import { MockEmbeddingClient } from "./doubles/MockEmbeddingClient.js";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { DEFAULT_EMBEDDING_DIMENSION } from "../storage/vector-index.js";
 
-describe("EmbeddingClient & Binary Vector Tests", () => {
-  it("MockEmbeddingClient returns vectors corresponding directly to the length of the input texts", async () => {
+const mockEnv: { cacheDir?: string } = {};
+const mockPipeline = vi.fn();
+let transformersImportCount = 0;
+
+vi.mock("@huggingface/transformers", () => {
+  transformersImportCount += 1;
+  return {
+    env: mockEnv,
+    pipeline: mockPipeline,
+  };
+});
+
+describe("EmbeddingClient Lazy Initialization & Contract Tests", () => {
+  afterEach(() => {
+    vi.resetModules();
+    vi.restoreAllMocks();
+    mockPipeline.mockReset();
+    delete mockEnv.cacheDir;
+    transformersImportCount = 0;
+  });
+
+  it("importing src/embeddings.ts triggers zero eager @huggingface/transformers imports or env.cacheDir mutations", async () => {
+    const mod = await import("../embeddings.js");
+
+    assert.strictEqual(transformersImportCount, 0);
+    assert.strictEqual(mockEnv.cacheDir, undefined);
+    assert.strictEqual(mockPipeline.mock.calls.length, 0);
+
+    // Contract exports present
+    assert.strictEqual(mod.DEFAULT_EMBEDDING_MODEL, "Xenova/all-MiniLM-L6-v2");
+    assert.strictEqual(mod.EMBEDDING_DIMENSION, DEFAULT_EMBEDDING_DIMENSION);
+
+    // Legacy duplicate exports removed
+    const modRecord = mod as Record<string, unknown>;
+    assert.strictEqual(modRecord.MockEmbeddingClient, undefined);
+    assert.strictEqual(modRecord.getEmbedding, undefined);
+    assert.strictEqual(modRecord.vectorToBlob, undefined);
+    assert.strictEqual(modRecord.blobToVector, undefined);
+    assert.strictEqual(modRecord.cosineSimilarityFloat32, undefined);
+    assert.strictEqual(modRecord.EMBEDDING_BLOB_SIZE, undefined);
+  });
+
+  it("MockEmbeddingClient defaults modelName and returns Float32Array[]", async () => {
+    const { DEFAULT_EMBEDDING_MODEL, EMBEDDING_DIMENSION } = await import("../embeddings.js");
+    const { MockEmbeddingClient } = await import("./doubles/MockEmbeddingClient.js");
+
     const client = new MockEmbeddingClient();
+    assert.strictEqual(client.modelName, DEFAULT_EMBEDDING_MODEL);
+
     const result = await client.embed(["hello", "world"]);
     assert.strictEqual(result.length, 2);
-    assert.strictEqual(result[0].length, EMBEDDING_DIMENSION);
-    assert.strictEqual(result[1].length, EMBEDDING_DIMENSION);
+    for (const vec of result) {
+      assert.ok(vec instanceof Float32Array);
+      assert.strictEqual(vec.length, EMBEDDING_DIMENSION);
+    }
   });
 
-  describe("Binary BLOB Vector Serialization & Deserialization", () => {
-    it("vectorToBlob serializes Float32Array to 1,536-byte buffer", () => {
-      const vector = new Float32Array(EMBEDDING_DIMENSION);
-      for (let i = 0; i < EMBEDDING_DIMENSION; i++) {
-        vector[i] = i * 0.01;
-      }
-      const blob = vectorToBlob(vector);
-      assert.strictEqual(blob.byteLength, EMBEDDING_BLOB_SIZE);
-      assert.ok(Buffer.isBuffer(blob));
-    });
+  it("getExtractor clears cached promise on rejection and recovers on retry", async () => {
+    const fakePipe = vi.fn();
+    mockPipeline.mockRejectedValueOnce(new Error("transient download failure")).mockResolvedValueOnce(fakePipe);
 
-    it("vectorToBlob serializes number[] to 1,536-byte buffer", () => {
-      const vector = Array.from({ length: EMBEDDING_DIMENSION }, (_, i) => i * 0.05);
-      const blob = vectorToBlob(vector);
-      assert.strictEqual(blob.byteLength, EMBEDDING_BLOB_SIZE);
-    });
+    const { getExtractor } = await import("../embeddings.js");
 
-    it("vectorToBlob throws error on dimension mismatch", () => {
-      assert.throws(() => {
-        vectorToBlob(new Float32Array(10));
-      }, /Invalid vector dimension/);
+    await expect(getExtractor()).rejects.toThrow("transient download failure");
+    assert.strictEqual(mockPipeline.mock.calls.length, 1);
 
-      assert.throws(() => {
-        vectorToBlob([1, 2, 3]);
-      }, /Invalid vector dimension/);
-    });
-
-    it("blobToVector restores exact float coordinates with zero-copy view", () => {
-      const original = new Float32Array(EMBEDDING_DIMENSION);
-      for (let i = 0; i < EMBEDDING_DIMENSION; i++) {
-        original[i] = (i - 192) * 0.12345;
-      }
-      const blob = vectorToBlob(original);
-      const restored = blobToVector(blob);
-
-      assert.strictEqual(restored.length, EMBEDDING_DIMENSION);
-      assert.ok(restored instanceof Float32Array);
-      for (let i = 0; i < EMBEDDING_DIMENSION; i++) {
-        assert.ok(
-          Math.abs(restored[i] - original[i]) < 1e-6,
-          `Mismatch at index ${i}: expected ${original[i]}, got ${restored[i]}`,
-        );
-      }
-    });
-
-    it("blobToVector safely handles unaligned byte offsets in memory buffers", () => {
-      const rawBuffer = Buffer.alloc(EMBEDDING_BLOB_SIZE + 7);
-      const unalignedSlice = rawBuffer.subarray(3, 3 + EMBEDDING_BLOB_SIZE);
-
-      // Write test floats into unaligned slice
-      for (let i = 0; i < EMBEDDING_DIMENSION; i++) {
-        unalignedSlice.writeFloatLE(i * 1.5, i * 4);
-      }
-
-      const restored = blobToVector(unalignedSlice);
-      assert.strictEqual(restored.length, EMBEDDING_DIMENSION);
-      for (let i = 0; i < EMBEDDING_DIMENSION; i++) {
-        assert.ok(
-          Math.abs(restored[i] - i * 1.5) < 1e-5,
-          `Unaligned mismatch at ${i}: expected ${i * 1.5}, got ${restored[i]}`,
-        );
-      }
-    });
-
-    it("blobToVector throws error on invalid blob byte length", () => {
-      assert.throws(() => {
-        blobToVector(Buffer.alloc(100));
-      }, /Invalid embedding blob byte length/);
-
-      assert.throws(() => {
-        blobToVector(Buffer.alloc(EMBEDDING_BLOB_SIZE + 1));
-      }, /Invalid embedding blob byte length/);
-    });
+    const recovered = await getExtractor();
+    assert.strictEqual(recovered, fakePipe);
+    assert.strictEqual(mockPipeline.mock.calls.length, 2);
   });
 
-  describe("cosineSimilarityFloat32 Math & Tolerance Tests", () => {
-    it("returns 1.0 for identical vectors within epsilon tolerance", () => {
-      const vec = new Float32Array([0.5, 0.5, 0.5, 0.5]);
-      const sim = cosineSimilarityFloat32(vec, vec);
-      assert.ok(Math.abs(sim - 1.0) < 1e-5, `Expected ~1.0, got ${sim}`);
+  it("TransformersEmbeddingClient.embed batches 9 texts as [4, 4, 1] and returns exact Float32Array instances", async () => {
+    const { DEFAULT_EMBEDDING_MODEL, EMBEDDING_DIMENSION, TransformersEmbeddingClient } = await import(
+      "../embeddings.js"
+    );
+
+    const batchLengths: number[] = [];
+    const expectedVectors: Float32Array[] = Array.from({ length: 9 }, (_, idx) => {
+      const vec = new Float32Array(EMBEDDING_DIMENSION);
+      vec[0] = idx + 1;
+      vec[1] = (idx + 1) * 0.5;
+      vec[EMBEDDING_DIMENSION - 1] = -(idx + 1);
+      return vec;
     });
 
-    it("returns 0.0 for orthogonal vectors within epsilon tolerance", () => {
-      const vecA = new Float32Array([1.0, 0.0, 0.0, 0.0]);
-      const vecB = new Float32Array([0.0, 1.0, 0.0, 0.0]);
-      const sim = cosineSimilarityFloat32(vecA, vecB);
-      assert.ok(Math.abs(sim - 0.0) < 1e-5, `Expected ~0.0, got ${sim}`);
+    let cursor = 0;
+    const pipeCallable = vi.fn(async (batch: string[]) => {
+      batchLengths.push(batch.length);
+      const data = new Float32Array(batch.length * EMBEDDING_DIMENSION);
+      for (let b = 0; b < batch.length; b++) {
+        data.set(expectedVectors[cursor + b], b * EMBEDDING_DIMENSION);
+      }
+      cursor += batch.length;
+      return { data };
     });
 
-    it("returns -1.0 for opposite vectors within epsilon tolerance", () => {
-      const vecA = new Float32Array([1.0, 2.0, 3.0]);
-      const vecB = new Float32Array([-1.0, -2.0, -3.0]);
-      const sim = cosineSimilarityFloat32(vecA, vecB);
-      assert.ok(Math.abs(sim - -1.0) < 1e-5, `Expected ~-1.0, got ${sim}`);
-    });
+    mockPipeline.mockResolvedValueOnce(pipeCallable);
 
-    it("returns 0.0 when comparing against all-zero vectors without NaN", () => {
-      const vecA = new Float32Array([0, 0, 0, 0]);
-      const vecB = new Float32Array([1, 2, 3, 4]);
-      const sim = cosineSimilarityFloat32(vecA, vecB);
-      assert.strictEqual(sim, 0);
-      assert.ok(!Number.isNaN(sim));
-    });
+    const client = new TransformersEmbeddingClient();
+    assert.strictEqual(client.modelName, DEFAULT_EMBEDDING_MODEL);
 
-    it("throws error on vector length mismatch", () => {
-      assert.throws(() => {
-        cosineSimilarityFloat32(new Float32Array([1, 2]), new Float32Array([1, 2, 3]));
-      }, /Vector length mismatch/);
-    });
+    const texts = Array.from({ length: 9 }, (_, i) => `text-${i}`);
+    const results = await client.embed(texts);
+
+    assert.deepStrictEqual(batchLengths, [4, 4, 1]);
+    assert.strictEqual(pipeCallable.mock.calls.length, 3);
+    assert.strictEqual(results.length, 9);
+
+    for (let i = 0; i < 9; i++) {
+      assert.ok(results[i] instanceof Float32Array, `vector ${i} must be Float32Array`);
+      assert.strictEqual(results[i].length, EMBEDDING_DIMENSION);
+      assert.deepStrictEqual(results[i], expectedVectors[i]);
+    }
+  });
+
+  it("getExtractor caches hits on identical (modelName, cacheDir) and recreates when either changes", async () => {
+    const pipeA1 = vi.fn();
+    const pipeB1 = vi.fn();
+    const pipeA2 = vi.fn();
+
+    mockPipeline.mockResolvedValueOnce(pipeA1).mockResolvedValueOnce(pipeB1).mockResolvedValueOnce(pipeA2);
+
+    const { getExtractor } = await import("../embeddings.js");
+
+    const first = await getExtractor("model-a", "/cache-a");
+    const hit = await getExtractor("model-a", "/cache-a");
+    assert.strictEqual(first, pipeA1);
+    assert.strictEqual(hit, pipeA1);
+    assert.strictEqual(mockPipeline.mock.calls.length, 1);
+    assert.strictEqual(mockEnv.cacheDir, path.resolve("/cache-a"));
+
+    const modelChanged = await getExtractor("model-b", "/cache-a");
+    assert.strictEqual(modelChanged, pipeB1);
+    assert.strictEqual(mockPipeline.mock.calls.length, 2);
+    assert.strictEqual(mockPipeline.mock.calls[1][1], "model-b");
+    assert.strictEqual(mockEnv.cacheDir, path.resolve("/cache-a"));
+
+    const cacheChanged = await getExtractor("model-a", "/cache-b");
+    assert.strictEqual(cacheChanged, pipeA2);
+    assert.strictEqual(mockPipeline.mock.calls.length, 3);
+    assert.strictEqual(mockPipeline.mock.calls[2][1], "model-a");
+    assert.strictEqual(mockEnv.cacheDir, path.resolve("/cache-b"));
   });
 });

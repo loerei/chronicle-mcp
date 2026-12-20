@@ -5,7 +5,6 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SessionData, StepData, TurnData } from "../adapters/types.js";
 import { computeTurnTextHash, initDatabaseSchema, SqliteHistoryStore } from "../db.js";
-import { EMBEDDING_DIMENSION, vectorToBlob } from "../embeddings.js";
 import { LATEST_SCHEMA_VERSION, runMigrations } from "../storage/migrations.js";
 import {
   DEFAULT_MAX_DECOMPRESSED_BYTES,
@@ -16,6 +15,7 @@ import {
   ZSTD_PAYLOAD_PREFIX,
 } from "../storage/payload-codec.js";
 import { buildListSessionsSql, buildToolUsageStatsSql, normalizeTurnVector } from "../storage/SqliteHistoryStore.js";
+import { DEFAULT_EMBEDDING_DIMENSION as EMBEDDING_DIMENSION, encodeVectorBlob } from "../storage/vector-index.js";
 
 const tempDirs: string[] = [];
 
@@ -420,9 +420,9 @@ describe("Schema V2 Initialization, V1->V2 Migration & FTS5 Integrity", () => {
       `);
 
       const vec1 = makeVector(1);
-      const vec1Blob = vectorToBlob(vec1);
+      const vec1Blob = encodeVectorBlob(vec1, EMBEDDING_DIMENSION);
       const vec2 = makeVector(2);
-      const vec2Blob = vectorToBlob(vec2);
+      const vec2Blob = encodeVectorBlob(vec2, EMBEDDING_DIMENSION);
       const malformedBlob = Buffer.from([1, 2, 3, 4]);
 
       const insertV1Turn = db.prepare(`
@@ -657,9 +657,9 @@ describe("Schema V2 Initialization, V1->V2 Migration & FTS5 Integrity", () => {
         VALUES ('gap-sess', 'antigravity', 'Gap Test', 1000, 2000);
       `);
 
-      const vecA = vectorToBlob(makeVector(11));
-      const vecB = vectorToBlob(makeVector(22));
-      const vecC = vectorToBlob(makeVector(33));
+      const vecA = encodeVectorBlob(makeVector(11), EMBEDDING_DIMENSION);
+      const vecB = encodeVectorBlob(makeVector(22), EMBEDDING_DIMENSION);
+      const vecC = encodeVectorBlob(makeVector(33), EMBEDDING_DIMENSION);
 
       const insertTurn = db.prepare(`
         INSERT INTO transcript_turns (

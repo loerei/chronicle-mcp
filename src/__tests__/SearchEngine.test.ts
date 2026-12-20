@@ -103,7 +103,7 @@ describe("SearchEngine & Progressive Disclosure Test Suite", () => {
     const vec2 = new Float32Array(EMBEDDING_DIMENSION);
     vec2[1] = 1.0;
 
-    mockEmbeddings.setMockVector("semantic search test", Array.from(vec1));
+    mockEmbeddings.setMockVector("semantic search test", vec1);
 
     const session: SessionData = {
       id: "sess-vec-1",
@@ -169,7 +169,7 @@ describe("SearchEngine & Progressive Disclosure Test Suite", () => {
     vecB[0] = 0.1;
     vecB[1] = 0.9;
 
-    mockEmbeddings.setMockVector("authentication token", Array.from(vecA));
+    mockEmbeddings.setMockVector("authentication token", vecA);
 
     const session: SessionData = {
       id: "sess-hybrid-1",
@@ -809,16 +809,20 @@ describe("SearchEngine & Progressive Disclosure Test Suite", () => {
     client.reset();
 
     const [vec1] = await client.embed(["test unmocked text"]);
+    assert.ok(vec1 instanceof Float32Array);
     assert.strictEqual(vec1.length, EMBEDDING_DIMENSION);
 
-    const customVec = Array.from({ length: EMBEDDING_DIMENSION }, (_, i) => (i === 0 ? 1 : 0));
+    const customVec = new Float32Array(EMBEDDING_DIMENSION);
+    customVec[0] = 1;
     client.setMockVector("custom text", customVec);
 
     const [retrieved] = await client.embed(["custom text"]);
+    assert.ok(retrieved instanceof Float32Array);
     assert.deepStrictEqual(retrieved, customVec);
 
     client.reset();
     const [afterReset] = await client.embed(["custom text"]);
+    assert.ok(afterReset instanceof Float32Array);
     assert.strictEqual(afterReset.length, EMBEDDING_DIMENSION);
   });
 });
