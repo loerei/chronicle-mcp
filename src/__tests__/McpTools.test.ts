@@ -1019,7 +1019,7 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
   it("should resolve session links and artifacts through adapter capabilities without brainBaseDir override", async () => {
     populateSampleData();
 
-    const expectedBrainPrefix = `file:///${brainDir.replaceAll("\\", "/")}`;
+    const expectedBrainPrefix = `file:///${fs.realpathSync(brainDir).replaceAll("\\", "/")}`;
     const artifactsRes = await handleGetSessionArtifacts({
       sessionId: "root-sess-1",
       includeSubtree: true,

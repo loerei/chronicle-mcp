@@ -138,6 +138,40 @@ export function getBlockedDbDirectories(config?: AppConfig): string[] {
  * nearest existing ancestor) is contained within authorized roots and outside
  * Chronicle's database directory.
  */
+function checkOutputTargetAllowed(
+  targetPath: string,
+  displayName: string,
+  blockedDbDirs: string[],
+  authorizedRoots: string[],
+  outputPath: string,
+  tool: string | undefined,
+  outsideReason: string,
+): WriteConfinedResult | null {
+  if (blockedDbDirs.some((dbDir) => isPathContained(targetPath, dbDir))) {
+    logger.warn(
+      "security.path_blocked",
+      `Blocked export attempt targeting Chronicle database directory for "${displayName}".`,
+      { tool },
+    );
+    return {
+      ok: false,
+      code: "PATH_BLOCKED",
+      error: `Error: Access denied. Output path "${outputPath}" targets Chronicle's protected database directory.`,
+    };
+  }
+
+  if (!authorizedRoots.some((root) => isPathContained(targetPath, root))) {
+    logger.warn("security.path_blocked", `${outsideReason} for "${displayName}".`, { tool });
+    return {
+      ok: false,
+      code: "PATH_BLOCKED",
+      error: `Error: Access denied. Output path "${outputPath}" is outside authorized workspace and temporary directories.`,
+    };
+  }
+
+  return null;
+}
+
 export function writeConfinedOutput(
   content: string | object,
   outputPath: string,
@@ -161,33 +195,16 @@ export function writeConfinedOutput(
     const authorizedRoots = getAuthorizedExportRoots(options.config, options.extraAuthorizedRoots);
     const blockedDbDirs = getBlockedDbDirectories(options.config);
 
-    const isInsideDbDir = blockedDbDirs.some((dbDir) => isPathContained(realTarget, dbDir));
-    if (isInsideDbDir) {
-      logger.warn(
-        "security.path_blocked",
-        `Blocked export attempt targeting Chronicle database directory for "${path.basename(realTarget)}".`,
-        { tool },
-      );
-      return {
-        ok: false,
-        code: "PATH_BLOCKED",
-        error: `Error: Access denied. Output path "${outputPath}" targets Chronicle's protected database directory.`,
-      };
-    }
-
-    const isAuthorized = authorizedRoots.some((root) => isPathContained(realTarget, root));
-    if (!isAuthorized) {
-      logger.warn(
-        "security.path_blocked",
-        `Blocked path traversal attempt in output parameter for "${path.basename(realTarget)}" outside authorized roots.`,
-        { tool },
-      );
-      return {
-        ok: false,
-        code: "PATH_BLOCKED",
-        error: `Error: Access denied. Output path "${outputPath}" is outside authorized workspace and temporary directories.`,
-      };
-    }
+    const initialBlocked = checkOutputTargetAllowed(
+      realTarget,
+      path.basename(realTarget),
+      blockedDbDirs,
+      authorizedRoots,
+      outputPath,
+      tool,
+      "Blocked path traversal attempt in output parameter outside authorized roots",
+    );
+    if (initialBlocked) return initialBlocked;
 
     // Explicit directory intent detection (outside catch):
     // 1. trailing path separator
@@ -213,29 +230,16 @@ export function writeConfinedOutput(
       const joined = path.join(realTarget, safeFilename);
       finalTarget = resolveNearestRealPath(joined);
 
-      if (blockedDbDirs.some((dbDir) => isPathContained(finalTarget, dbDir))) {
-        logger.warn(
-          "security.path_blocked",
-          `Blocked export attempt targeting Chronicle database directory for "${safeFilename}".`,
-          { tool },
-        );
-        return {
-          ok: false,
-          code: "PATH_BLOCKED",
-          error: `Error: Access denied. Output path "${outputPath}" targets Chronicle's protected database directory.`,
-        };
-      }
-
-      if (!authorizedRoots.some((root) => isPathContained(finalTarget, root))) {
-        logger.warn("security.path_blocked", `Blocked symlink escape in output directory for "${safeFilename}".`, {
-          tool,
-        });
-        return {
-          ok: false,
-          code: "PATH_BLOCKED",
-          error: `Error: Access denied. Output path "${outputPath}" resolves outside authorized directories.`,
-        };
-      }
+      const dirBlocked = checkOutputTargetAllowed(
+        finalTarget,
+        safeFilename,
+        blockedDbDirs,
+        authorizedRoots,
+        outputPath,
+        tool,
+        "Blocked symlink escape in output directory",
+      );
+      if (dirBlocked) return dirBlocked;
 
       fs.mkdirSync(realTarget, { recursive: true });
     } else {

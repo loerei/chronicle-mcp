@@ -243,6 +243,79 @@ describe("Security Hardening", () => {
       // 4 backticks appear inside body, so outer fence must be 5 backticks
       expect(text).toContain("`````markdown\n" + body + "\n`````");
     });
+
+    it("rejects missing sessionId and symlinked session directories in get_session_artifacts", async () => {
+      const brainDir = path.join(tempDir, "brain-symdir");
+      const outsideDir = path.join(tempDir, "outside-symdir");
+      fs.mkdirSync(brainDir, { recursive: true });
+      fs.mkdirSync(outsideDir, { recursive: true });
+      fs.writeFileSync(path.join(outsideDir, "secret.md"), "# Secret", "utf-8");
+
+      const emptyRes = await handleGetSessionArtifacts({ sessionId: "   " }, brainDir);
+      expect(emptyRes.isError).toBe(true);
+      expect(emptyRes.content[0].text).toContain("Missing required parameter 'sessionId'");
+
+      const sessionLink = path.join(brainDir, "sec-session-1");
+      try {
+        fs.symlinkSync(outsideDir, sessionLink, process.platform === "win32" ? "junction" : "dir");
+      } catch {
+        return;
+      }
+
+      const res = await handleGetSessionArtifacts({ sessionId: "sec-session-1" }, brainDir);
+      const text = res.content[0].text as string;
+      expect(text).not.toContain("# Secret");
+      expect(text).toContain("No markdown artifacts found");
+    });
+
+    it("handles missing artifact files and non-markdown descriptors safely", async () => {
+      const brainDir = path.join(tempDir, "brain-descriptors");
+      const sessionDir = path.join(brainDir, "sec-desc-1");
+      fs.mkdirSync(sessionDir, { recursive: true });
+      fs.writeFileSync(path.join(sessionDir, "notes.txt"), "plain text", "utf-8");
+
+      store.saveSession(
+        {
+          id: "sec-desc-1",
+          adapter: "antigravity",
+          title: "Descriptor Session",
+          projectPath: "/tmp/project",
+          createdAt: 1000,
+          lastActiveAt: 2000,
+          firstPrompt: "test prompt",
+          artifacts: ["missing.md", "notes.txt"],
+        },
+        [
+          {
+            turnIndex: 1,
+            userPrompt: "hi",
+            assistantResponse: "hello",
+            turnText: "hi hello",
+            isUndone: false,
+            createdAt: 1000,
+          },
+        ],
+        [],
+      );
+
+      const res = await handleGetSessionArtifacts({ sessionId: "sec-desc-1" }, brainDir);
+      const text = res.content[0].text as string;
+      expect(text).toContain("Artifact file not found on disk");
+      expect(text).toContain("only .md files are allowed");
+    });
+
+    it("writes output using defaultFilename when target path ends with a separator", () => {
+      const exportDir = path.join(tempDir, "trailing-sep-dir");
+      const res = writeConfinedOutput("hello", `${exportDir}${path.sep}`, "report.md", {
+        config: makeConfig(),
+        extraAuthorizedRoots: [tempDir],
+      });
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(path.basename(res.targetPath)).toBe("report.md");
+        expect(fs.readFileSync(res.targetPath, "utf-8")).toBe("hello");
+      }
+    });
   });
 
   describe("markdown fencing & guide scrubbing", () => {
