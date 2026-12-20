@@ -13,12 +13,7 @@ import {
   getInboxForSession,
   getSessionArtifactDir,
 } from "./adapters/index.js";
-import type {
-  HistoryAdapter,
-  SessionData,
-  SessionRelationshipNode,
-  SessionRelationshipResult,
-} from "./adapters/types.js";
+import type { HistoryAdapter, SessionData, SessionRelationshipNode } from "./adapters/types.js";
 import { type AppConfig, loadConfig } from "./config.js";
 import { closeStore, getStore } from "./db.js";
 import { type EmbeddingClient, getEmbeddingClient } from "./embeddings.js";
@@ -27,8 +22,11 @@ import { getErrorMessage, isEnoentError, logger } from "./logger.js";
 import { handleOutputWrite, isPathContained } from "./output.js";
 import {
   formatListSessionsMarkdown,
+  formatRelationshipTreeMarkdown,
+  formatSessionBenchmarksMarkdown,
   formatToolUsageStatsMarkdown,
   projectFields,
+  shortId,
   wrapMarkdownFence,
 } from "./presentation.js";
 import { type ProgressNotify, ProgressReporter } from "./progress.js";
@@ -48,6 +46,7 @@ import {
 
 export { handleChronicleGuide } from "./guide.js";
 export { handleOutputWrite } from "./output.js";
+export { formatRelationshipTreeMarkdown } from "./presentation.js";
 
 type ScopeType = "workspace" | "all";
 
@@ -886,125 +885,6 @@ export async function handleListSessions(args: any, config: AppConfig = getConfi
   }
 }
 
-export function formatRelationshipTreeMarkdown(rel: SessionRelationshipResult): string {
-  const shortId = (id: string) => (id && id.length > 8 ? id.slice(0, 8) : id || "");
-  const cleanTitle = (title?: string, maxLen = 70) => {
-    if (!title) return "";
-    const clean = title.replace(/\s+/g, " ").trim();
-    return clean.length > maxLen ? clean.slice(0, maxLen - 3) + "..." : clean;
-  };
-  const nodeLabel = (n: SessionRelationshipNode, tag?: string) => {
-    const sId = shortId(n.id);
-    const link = `[${sId}](conversation://${n.id})`;
-    const tagStr = tag ? ` **${tag}**` : "";
-    const roleStr = n.role ? ` [role: ${n.role}]` : "";
-    const titleStr = n.title ? ` - "${cleanTitle(n.title)}"` : "";
-    const statusStr = n.lifecycle?.status ? ` (${n.lifecycle.status})` : "";
-    return `${link}${tagStr}${roleStr}${titleStr}${statusStr}`;
-  };
-
-  const lines: string[] = [];
-  lines.push(`# Session Hierarchy for \`${rel.sessionId}\``);
-  lines.push("");
-
-  const curr = rel.current;
-  lines.push(
-    `- **Target Session**: [${shortId(curr.id)}](conversation://${curr.id}) (${curr.adapter || "unknown"}, status: ${curr.lifecycle?.status || "completed"}, turns: ${curr.totalTurns ?? 0})`,
-  );
-  lines.push(`- **Root Session**: [${shortId(rel.rootSessionId)}](conversation://${rel.rootSessionId})`);
-  if (rel.parent) {
-    lines.push(`- **Parent Session**: [${shortId(rel.parent.id)}](conversation://${rel.parent.id})`);
-  } else {
-    lines.push(`- **Parent Session**: *None (Root)*`);
-  }
-  lines.push(`- **Direct Children**: ${rel.children ? rel.children.length : 0}`);
-  lines.push(`- **Siblings**: ${rel.siblings ? rel.siblings.length : 0}`);
-  lines.push("");
-  lines.push("### Tree");
-  lines.push("");
-
-  if (rel.ancestors && rel.ancestors.length > 0) {
-    let indent = "";
-    rel.ancestors.forEach((anc, idx) => {
-      const isRoot = idx === 0;
-      const label = nodeLabel(anc, isRoot ? "[ROOT]" : "[ANCESTOR]");
-      if (idx === 0) {
-        lines.push(`${label}`);
-        indent = "";
-      } else {
-        lines.push(`${indent}└── ${label}`);
-        indent += "    ";
-      }
-    });
-
-    const hasSiblings = rel.siblings && rel.siblings.length > 0;
-    const currentBranch = hasSiblings ? "├── " : "└── ";
-    const childPrefix = indent + (hasSiblings ? "│   " : "    ");
-
-    lines.push(`${indent}${currentBranch}${nodeLabel(curr, "[CURRENT]")}`);
-
-    if (rel.children && rel.children.length > 0) {
-      lines.push(...renderChildrenNodes(rel.children, childPrefix));
-    }
-
-    if (hasSiblings) {
-      rel.siblings.forEach((sib, sIdx) => {
-        const isLastSib = sIdx === rel.siblings.length - 1;
-        const sBranch = isLastSib ? "└── " : "├── ";
-        lines.push(`${indent}${sBranch}${nodeLabel(sib, "[SIBLING]")}`);
-      });
-    }
-  } else if (rel.parent) {
-    lines.push(`${nodeLabel(rel.parent, "[PARENT]")}`);
-    const hasSiblings = rel.siblings && rel.siblings.length > 0;
-    const currentBranch = hasSiblings ? "├── " : "└── ";
-    const childPrefix = hasSiblings ? "│   " : "    ";
-
-    lines.push(`${currentBranch}${nodeLabel(curr, "[CURRENT]")}`);
-    if (rel.children && rel.children.length > 0) {
-      lines.push(...renderChildrenNodes(rel.children, childPrefix));
-    }
-    if (hasSiblings) {
-      rel.siblings.forEach((sib, sIdx) => {
-        const isLastSib = sIdx === rel.siblings.length - 1;
-        lines.push(`${isLastSib ? "└── " : "├── "}${nodeLabel(sib, "[SIBLING]")}`);
-      });
-    }
-  } else {
-    lines.push(`${nodeLabel(curr, "[CURRENT / ROOT]")}`);
-    if (rel.children && rel.children.length > 0) {
-      lines.push(...renderChildrenNodes(rel.children, ""));
-    }
-  }
-
-  return lines.join("\n");
-}
-
-function renderChildrenNodes(nodes: SessionRelationshipNode[], prefix: string): string[] {
-  const shortId = (id: string) => (id && id.length > 8 ? id.slice(0, 8) : id || "");
-  const cleanTitle = (title?: string, maxLen = 60) => {
-    if (!title) return "";
-    const clean = title.replace(/\s+/g, " ").trim();
-    return clean.length > maxLen ? clean.slice(0, maxLen - 3) + "..." : clean;
-  };
-  const lines: string[] = [];
-  nodes.forEach((node, idx) => {
-    const isLast = idx === nodes.length - 1;
-    const branch = isLast ? "└── " : "├── ";
-    const nextPrefix = prefix + (isLast ? "    " : "│   ");
-    const sId = shortId(node.id);
-    const link = `[${sId}](conversation://${node.id})`;
-    const roleStr = node.role ? ` [${node.role}]` : "";
-    const titleStr = node.title ? ` - "${cleanTitle(node.title)}"` : "";
-    const statusStr = node.lifecycle?.status ? ` (${node.lifecycle.status})` : "";
-    lines.push(`${prefix}${branch}${link}${roleStr}${titleStr}${statusStr}`);
-    if (node.children && node.children.length > 0) {
-      lines.push(...renderChildrenNodes(node.children, nextPrefix));
-    }
-  });
-  return lines;
-}
-
 export async function handleGetSessionRelationship(args: any, config: AppConfig = getConfig()): Promise<any> {
   try {
     const sessionId = args?.sessionId as string | undefined;
@@ -1637,109 +1517,45 @@ export async function handleGetToolUsageStats(args: any, config: AppConfig = get
 
 export async function handleGetSessionBenchmarks(args: any, config: AppConfig = getConfig()): Promise<any> {
   try {
-    const sessionIds = args?.sessionIds as string[];
-    const groups = args?.groups as Array<{ name: string; sessionIds: string[] }> | undefined;
+    const store = getStore();
+    const rawSessionIds = (args?.sessionIds as string[]) || [];
+    const resolveCanonicalId = (sid: string): string => store.getSession(sid)?.id ?? sid;
 
-    const metrics = await computeSessionBenchmarks(sessionIds);
-    const metricsMap = new Map<string, (typeof metrics)[0]>();
-    for (const m of metrics) {
-      metricsMap.set(m.sessionId, m);
-    }
+    const canonicalSessionIds = rawSessionIds.map(resolveCanonicalId);
+    const rawGroups = args?.groups as Array<{ name: string; sessionIds: string[] }> | undefined;
+    const resolvedGroups = rawGroups?.map((g) => ({
+      name: g.name,
+      sessionIds: g.sessionIds.map(resolveCanonicalId),
+    }));
 
-    let md = `# Session Benchmarking Report\n\n`;
-
-    if (groups && groups.length > 0) {
-      md += `## Group Comparison\n\n`;
-      md += `| Group | Avg Steps | Avg Tool Calls | Avg Duration (s) | Avg Cum. Input | Avg Cache Hit % | Avg Cost Saved % | Avg Peak Context | Avg Curr. Context | Total Ckpts | Total Errors |\n`;
-      md += `| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n`;
-
-      for (const g of groups) {
-        let sumSteps = 0;
-        let sumToolCalls = 0;
-        let sumDurationMs = 0;
-        let durationCount = 0;
-        let sumCumulativeInput = 0;
-        let sumCacheHitTokens = 0;
-        let sumCacheMissTokens = 0;
-        let sumPeakContext = 0;
-        let sumCurrentContext = 0;
-        let sumCheckpoints = 0;
-        let sumErrors = 0;
-        let count = 0;
-
-        for (const sid of g.sessionIds) {
-          const m = metricsMap.get(sid);
-          if (m) {
-            sumSteps += m.totalSteps;
-            sumToolCalls += m.toolCallsCount;
-            if (m.durationMs !== null) {
-              sumDurationMs += m.durationMs;
-              durationCount++;
-            }
-            sumCumulativeInput += m.cumulativeInputTokens;
-            sumCacheHitTokens += m.cacheHitTokens;
-            sumCacheMissTokens += m.cacheMissTokens;
-            sumPeakContext += m.peakContextSize;
-            sumCurrentContext += m.currentContextSize;
-            sumCheckpoints += m.checkpointsCount ?? 0;
-            sumErrors += m.errorStepsCount;
-            count++;
-          }
-        }
-
-        if (count > 0) {
-          const avgSteps = (sumSteps / count).toFixed(1);
-          const avgToolCalls = (sumToolCalls / count).toFixed(1);
-          const avgDuration = durationCount > 0 ? (sumDurationMs / durationCount / 1000).toFixed(1) : "N/A";
-          const avgCumInput = Math.round(sumCumulativeInput / count).toLocaleString();
-          const avgCacheHitRate =
-            sumCumulativeInput > 0 ? ((sumCacheHitTokens / sumCumulativeInput) * 100).toFixed(1) : "0.0";
-          const avgCostSavings =
-            sumCumulativeInput > 0
-              ? ((1 - (sumCacheMissTokens + 0.1 * sumCacheHitTokens) / sumCumulativeInput) * 100).toFixed(1)
-              : "0.0";
-          const avgPeakContext = Math.round(sumPeakContext / count).toLocaleString();
-          const avgCurrContext = Math.round(sumCurrentContext / count).toLocaleString();
-          md += `| **${g.name}** (${count} sessions) | ${avgSteps} | ${avgToolCalls} | ${avgDuration}s | ${avgCumInput} | ${avgCacheHitRate}% | ${avgCostSavings}% | ${avgPeakContext} | ${avgCurrContext} | ${sumCheckpoints} | ${sumErrors} |\n`;
-        } else {
-          md += `| **${g.name}** | - | - | - | - | - | - | - | - | - | - |\n`;
-        }
-      }
-      md += `\n`;
-    }
-
-    md += `## Individual Session Breakdown\n\n`;
-    md += `| Session / ID | Group | Steps | Tool Calls | Duration | Cum. Input | Cache Hit % | Cost Saved % | Peak Context | Curr. Context | Output Tokens | Checkpoint Count | Errors |\n`;
-    md += `| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n`;
-
-    for (const m of metrics) {
-      let groupName = "N/A";
-      if (groups) {
-        const g = groups.find((x) => x.sessionIds.includes(m.sessionId));
-        if (g) groupName = g.name;
-      }
-
-      const durationText = m.durationMs === null ? "N/A" : `${(m.durationMs / 1000).toFixed(1)}s`;
-      const titleText = m.title.length > 40 ? m.title.slice(0, 37) + "..." : m.title;
-      const adapterName = getStore().getSession(m.sessionId)?.adapter;
-      const sessionLink = formatSessionLink(m.sessionId, adapterName, titleText);
-
-      md += `| ${sessionLink}<br>\`${m.sessionId.slice(0, 8)}\` | ${groupName} | ${m.totalSteps} | ${m.toolCallsCount} | ${durationText} | ${m.cumulativeInputTokens.toLocaleString()} | ${m.cacheHitRate.toFixed(1)}% | ${m.estimatedCostSavings.toFixed(1)}% | ${m.peakContextSize.toLocaleString()} | ${m.currentContextSize.toLocaleString()} | ${m.estimatedOutputTokens.toLocaleString()} | ${m.checkpointsCount ?? 0} | ${m.errorStepsCount} |\n`;
-    }
-    md += `\n`;
+    const metrics = await computeSessionBenchmarks(canonicalSessionIds);
+    let md = formatSessionBenchmarksMarkdown(metrics, {
+      groups: resolvedGroups,
+      sessionLinkFormatter: (sid, title) => formatSessionLink(sid, store.getSession(sid)?.adapter, title),
+    });
 
     const linechartPath = (args?.linechart_output || args?.linechartOutput) as string | undefined;
-    if (linechartPath && sessionIds && sessionIds.length > 0) {
-      const store = getStore();
-      for (const sid of sessionIds) {
+    if (linechartPath && canonicalSessionIds.length > 0) {
+      const isMulti = canonicalSessionIds.length > 1;
+      for (const sid of canonicalSessionIds) {
         const sess = store.getSession(sid);
         if (sess) {
           const steps = store.getSteps(sess.id, { includeUndone: false });
           const chartHtml = generateInteractiveContextChartHtml(sess.id, sess.title || sess.id, steps);
+          const sidShort = shortId(sess.id);
+
+          let targetChartPath = linechartPath;
+          if (isMulti) {
+            const ext = path.extname(linechartPath);
+            if (ext.toLowerCase() === ".html" || ext.toLowerCase() === ".htm") {
+              targetChartPath = `${linechartPath.slice(0, -ext.length)}_${sidShort}${ext}`;
+            }
+          }
+
           const chartResult = await handleOutputWrite(
             chartHtml,
-            linechartPath,
-            `context_chart_${sess.id.slice(0, 8)}.html`,
+            targetChartPath,
+            `context_chart_${sidShort}.html`,
             config,
             { tool: "get_session_benchmarks" },
           );
