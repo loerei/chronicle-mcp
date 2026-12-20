@@ -844,4 +844,113 @@ describe("Benchmarking Logic", () => {
     assert.strictEqual(benchmarks.length, 1);
     assert.strictEqual(benchmarks[0].checkpointsCount, 1, "Should count exactly 1 checkpoint");
   });
+
+  it("uses exact server-side usage tokens when steps have tokenSource='exact'", async () => {
+    setStore(sqliteStore);
+    const sessionId = "bench-exact-usage-1";
+
+    const steps: StepData[] = [
+      {
+        stepIndex: 0,
+        turnIndex: 1,
+        category: "user",
+        type: "USER_INPUT",
+        source: "USER_EXPLICIT",
+        status: "DONE",
+        content: "Hi",
+        createdAt: 1000,
+      },
+      {
+        stepIndex: 1,
+        turnIndex: 1,
+        category: "agent",
+        type: "PLANNER_RESPONSE",
+        source: "MODEL",
+        status: "DONE",
+        content: "Reply 1",
+        createdAt: 2000,
+        inputTokens: 21481,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        contextTokens: 21481,
+        thinkingTokens: 238,
+        outputTokens: 249,
+        tokenSource: "exact",
+      },
+      {
+        stepIndex: 2,
+        turnIndex: 2,
+        category: "system",
+        type: "CHECKPOINT",
+        status: "DONE",
+        content: "{{ CHECKPOINT 1 }}",
+        createdAt: 2500,
+      },
+      {
+        stepIndex: 3,
+        turnIndex: 2,
+        category: "agent",
+        type: "PLANNER_RESPONSE",
+        source: "MODEL",
+        status: "DONE",
+        content: "Reply 2",
+        createdAt: 3000,
+        inputTokens: 3409,
+        cacheReadTokens: 237215,
+        cacheWriteTokens: 0,
+        contextTokens: 240624,
+        thinkingTokens: 18,
+        outputTokens: 154,
+        tokenSource: "exact",
+      },
+    ];
+
+    const turns: TurnData[] = [
+      {
+        turnIndex: 1,
+        userPrompt: "Hi",
+        assistantResponse: "Reply 1",
+        turnText: "Hi Reply 1",
+        inputTokens: 21481,
+        outputTokens: 249,
+        thinkingTokens: 238,
+        toolCount: 0,
+        errorCount: 0,
+      },
+      {
+        turnIndex: 2,
+        userPrompt: "",
+        assistantResponse: "Reply 2",
+        turnText: "Reply 2",
+        inputTokens: 3409,
+        outputTokens: 154,
+        thinkingTokens: 18,
+        toolCount: 0,
+        errorCount: 0,
+      },
+    ];
+
+    const session: SessionData = {
+      id: sessionId,
+      adapter: "antigravity",
+      title: "Exact Usage Bench",
+      createdAt: 1000,
+      firstPrompt: "Hi",
+    };
+
+    sqliteStore.saveSession(session, turns, steps);
+
+    const benchmarks = await computeSessionBenchmarks([sessionId]);
+    assert.strictEqual(benchmarks.length, 1);
+    const m = benchmarks[0];
+
+    assert.strictEqual(m.cumulativeInputTokens, 21481 + 240624);
+    assert.strictEqual(m.cacheHitTokens, 237215);
+    assert.strictEqual(m.cacheMissTokens, 21481 + 3409);
+    assert.strictEqual(m.estimatedOutputTokens, 249 + 238 + 154 + 18);
+    assert.strictEqual(m.currentContextSize, 240624 + 154 + 18);
+    assert.strictEqual(m.peakContextSize, 240624 + 154 + 18);
+    assert.strictEqual(m.checkpointsCount, 1);
+    assert.ok(m.cacheHitRate > 90 && m.cacheHitRate < 91, `Expected ~90.5% cache hit rate, got ${m.cacheHitRate}`);
+  });
 });

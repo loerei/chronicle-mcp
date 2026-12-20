@@ -1090,6 +1090,51 @@ function simulateCaching(steps: StepData[], stepContextTokens: number[], stepThi
   };
 }
 
+function computeExactUsageMetrics(steps: StepData[], exactSteps: StepData[]): CachingMetrics {
+  let cumulativeInputTokens = 0;
+  let cacheHitTokens = 0;
+  let cacheMissTokens = 0;
+  let estimatedOutputTokens = 0;
+  let peakContextSize = 0;
+  let currentContextSize = 0;
+
+  for (const step of exactSteps) {
+    const input = step.inputTokens ?? 0;
+    const cacheRead = step.cacheReadTokens ?? 0;
+    const cacheWrite = step.cacheWriteTokens ?? 0;
+    const context = step.contextTokens ?? input + cacheRead + cacheWrite;
+    const output = step.outputTokens ?? 0;
+    const thinking = step.thinkingTokens ?? 0;
+
+    cumulativeInputTokens += context;
+    cacheHitTokens += cacheRead;
+    cacheMissTokens += input + cacheWrite;
+    estimatedOutputTokens += output + thinking;
+
+    if (context > peakContextSize) {
+      peakContextSize = context;
+    }
+    currentContextSize = context + output + thinking;
+  }
+
+  if (currentContextSize > peakContextSize) {
+    peakContextSize = currentContextSize;
+  }
+
+  const checkpointsCount = steps.filter(isCheckpointStep).length;
+
+  return {
+    cumulativeInputTokens,
+    cacheHitTokens,
+    cacheMissTokens,
+    estimatedOutputTokens,
+    lastModelCallIndex: exactSteps.length - 1,
+    peakContextSize,
+    currentContextSize,
+    checkpointsCount,
+  };
+}
+
 function computeSingleSessionMetrics(sessionId: string, session: any, steps: StepData[]): SessionBenchmarkMetrics {
   const hasDetailedSteps = steps.length > 0;
 
@@ -1113,7 +1158,18 @@ function computeSingleSessionMetrics(sessionId: string, session: any, steps: Ste
     toolCallsCount = analysis.toolCallsCount;
     const { stepContextTokens, stepThinkingTokens } = analysis;
 
-    const cache = simulateCaching(steps, stepContextTokens, stepThinkingTokens);
+    const exactSteps = steps.filter(
+      (s) =>
+        s.tokenSource === "exact" &&
+        (s.contextTokens !== undefined ||
+          s.inputTokens !== undefined ||
+          s.cacheReadTokens !== undefined ||
+          s.cacheWriteTokens !== undefined),
+    );
+    const cache =
+      exactSteps.length > 0
+        ? computeExactUsageMetrics(steps, exactSteps)
+        : simulateCaching(steps, stepContextTokens, stepThinkingTokens);
     cumulativeInputTokens = cache.cumulativeInputTokens;
     cacheHitTokens = cache.cacheHitTokens;
     cacheMissTokens = cache.cacheMissTokens;
