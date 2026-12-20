@@ -1,13 +1,18 @@
 #!/usr/bin/env node
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { CallToolResult, ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { ADAPTERS, formatSessionLink, getInboxForSession, getSessionArtifactDir } from "./adapters/index.js";
+import {
+  ADAPTERS,
+  formatSessionLink,
+  getAdapter,
+  getInboxForSession,
+  getSessionArtifactDir,
+} from "./adapters/index.js";
 import type {
   HistoryAdapter,
   SessionData,
@@ -19,7 +24,13 @@ import { closeStore, getStore } from "./db.js";
 import { type EmbeddingClient, getEmbeddingClient } from "./embeddings.js";
 import { handleChronicleGuide } from "./guide.js";
 import { getErrorMessage, isEnoentError, logger } from "./logger.js";
-import { formatListSessionsMarkdown, formatToolUsageStatsMarkdown, projectFields } from "./presentation.js";
+import { handleOutputWrite, isPathContained } from "./output.js";
+import {
+  formatListSessionsMarkdown,
+  formatToolUsageStatsMarkdown,
+  projectFields,
+  wrapMarkdownFence,
+} from "./presentation.js";
 import { type ProgressNotify, ProgressReporter } from "./progress.js";
 import {
   computeSessionBenchmarks,
@@ -36,6 +47,7 @@ import {
 } from "./sync.js";
 
 export { handleChronicleGuide } from "./guide.js";
+export { handleOutputWrite } from "./output.js";
 
 type ScopeType = "workspace" | "all";
 
@@ -669,7 +681,7 @@ export function createChronicleServer(config: AppConfig, deps: ChronicleServerDe
       inputSchema: queryTranscriptInputSchema,
       annotations: READ_ONLY_ANNOTATIONS,
     },
-    wrapTool("query_transcript", async (args) => handleQueryTranscript(args)),
+    wrapTool("query_transcript", async (args) => handleQueryTranscript(args, config)),
   );
 
   mcpServer.registerTool(
@@ -754,124 +766,6 @@ export function createChronicleServer(config: AppConfig, deps: ChronicleServerDe
   return mcpServer;
 }
 
-export function handleOutputWrite(
-  content: string | object,
-  outputPath?: string,
-  defaultFilename?: string,
-  config: AppConfig = getConfig(),
-): any {
-  if (!outputPath) {
-    const text = typeof content === "string" ? content : JSON.stringify(content, null, 2);
-    return {
-      content: [
-        {
-          type: "text",
-          text,
-        },
-      ],
-    };
-  }
-
-  if (typeof outputPath !== "string" || !outputPath.trim() || outputPath.includes("\0")) {
-    logger.warn("security.path_blocked", "Blocked invalid output path parameter outside authorized roots.");
-    return {
-      isError: true,
-      content: [
-        {
-          type: "text",
-          text: `Error: Invalid or dangerous output path provided: "${outputPath}"`,
-        },
-      ],
-    };
-  }
-
-  try {
-    const resolvedPath = path.resolve(outputPath);
-    const normalizedTargetPath = resolvedPath.replaceAll("\\", "/").toLowerCase();
-
-    const authorizedRoots = [process.cwd(), os.tmpdir(), os.homedir(), config.exportDir ?? ""]
-      .filter(Boolean)
-      .map((r) => path.resolve(r).replaceAll("\\", "/").toLowerCase());
-
-    const isAuthorized = authorizedRoots.some(
-      (root) =>
-        normalizedTargetPath === root || normalizedTargetPath.startsWith(root.endsWith("/") ? root : `${root}/`),
-    );
-
-    if (!isAuthorized) {
-      logger.warn(
-        "security.path_blocked",
-        `Blocked path traversal attempt in output parameter for "${path.basename(resolvedPath)}" outside authorized roots.`,
-      );
-      return {
-        isError: true,
-        content: [
-          {
-            type: "text",
-            text: `Error: Access denied. Output path "${outputPath}" is outside authorized workspace and temporary directories.`,
-          },
-        ],
-      };
-    }
-
-    let targetPath = resolvedPath;
-    let isDir = false;
-    try {
-      if (fs.existsSync(resolvedPath) && fs.statSync(resolvedPath).isDirectory()) {
-        isDir = true;
-      }
-    } catch (e: unknown) {
-      if (!isEnoentError(e)) {
-        logger.warn(
-          "io.stat_error",
-          `Failed to stat output path "${path.basename(resolvedPath)}": ${getErrorMessage(e)}`,
-          {
-            error: e,
-          },
-        );
-      }
-      const ext = path.extname(resolvedPath).toLowerCase();
-      if (![".md", ".json", ".txt", ".html"].includes(ext)) {
-        isDir = true;
-      }
-    }
-
-    if (isDir) {
-      fs.mkdirSync(resolvedPath, { recursive: true });
-      const filename = defaultFilename || `output_${Date.now()}.md`;
-      targetPath = path.join(resolvedPath, filename);
-    } else {
-      fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
-    }
-
-    const payload = typeof content === "string" ? content : JSON.stringify(content, null, 2);
-    fs.writeFileSync(targetPath, payload, "utf-8");
-    const filename = path.basename(targetPath);
-    return {
-      content: [
-        {
-          type: "text",
-          text: `Output successfully saved to: [${filename}](file:///${targetPath.replaceAll("\\", "/")})`,
-        },
-      ],
-    };
-  } catch (e: unknown) {
-    const msg = getErrorMessage(e);
-    logger.error("io.write_error", `Failed to save output file "${path.basename(outputPath)}": ${msg}`, {
-      error: e,
-    });
-    return {
-      content: [
-        {
-          type: "text",
-          text: `Error saving output to ${outputPath}: ${msg}`,
-        },
-      ],
-      isError: true,
-    };
-  }
-}
-
 export async function handleListSessions(args: any, config: AppConfig = getConfig()): Promise<any> {
   try {
     const adapter = args?.adapter as string | undefined;
@@ -944,7 +838,9 @@ export async function handleListSessions(args: any, config: AppConfig = getConfi
 
       const jsonText = JSON.stringify(result, null, 2);
       if (outputPath) {
-        return handleOutputWrite(jsonText, outputPath, `sessions_${Date.now()}.json`);
+        return handleOutputWrite(jsonText, outputPath, `sessions_${Date.now()}.json`, config, {
+          tool: "list_sessions",
+        });
       }
       return {
         content: [
@@ -959,7 +855,9 @@ export async function handleListSessions(args: any, config: AppConfig = getConfi
     // format === "markdown"
     const md = formatListSessionsMarkdown(sessions, scope || "all", maxSnippetChars);
     if (outputPath) {
-      return handleOutputWrite(md, outputPath, `sessions_${Date.now()}.md`);
+      return handleOutputWrite(md, outputPath, `sessions_${Date.now()}.md`, config, {
+        tool: "list_sessions",
+      });
     }
     return {
       content: [
@@ -1175,12 +1073,22 @@ export async function handleGetSessionRelationship(args: any, config: AppConfig 
       } else {
         payload = rel;
       }
-      return handleOutputWrite(payload, outputPath, `relationship_${rel.sessionId.slice(0, 8)}_${Date.now()}.json`);
+      return handleOutputWrite(
+        payload,
+        outputPath,
+        `relationship_${rel.sessionId.slice(0, 8)}_${Date.now()}.json`,
+        config,
+        {
+          tool: "get_session_relationship",
+        },
+      );
     }
 
     // format === "compact"
     const md = formatRelationshipTreeMarkdown(rel);
-    return handleOutputWrite(md, outputPath, `relationship_${rel.sessionId.slice(0, 8)}_${Date.now()}.md`);
+    return handleOutputWrite(md, outputPath, `relationship_${rel.sessionId.slice(0, 8)}_${Date.now()}.md`, config, {
+      tool: "get_session_relationship",
+    });
   } catch (e: unknown) {
     const msg = getErrorMessage(e);
     logger.error("tool.error", `Tool "get_session_relationship" failed: ${msg}`, {
@@ -1200,14 +1108,17 @@ export async function handleGetSessionRelationship(args: any, config: AppConfig 
   }
 }
 
+const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9_-]+$/;
+const MAX_ARTIFACT_BYTES = 512 * 1024; // 512 KB
+
 export async function handleGetSessionArtifacts(
   args: any,
   brainBaseDir?: string,
-  _config: AppConfig = getConfig(),
+  config: AppConfig = getConfig(),
 ): Promise<any> {
   try {
-    const sessionId = args?.sessionId as string;
-    if (!sessionId) {
+    const rawSessionId = args?.sessionId;
+    if (typeof rawSessionId !== "string" || !rawSessionId.trim()) {
       return {
         content: [
           {
@@ -1219,41 +1130,94 @@ export async function handleGetSessionArtifacts(
       };
     }
 
+    const sessionId = rawSessionId.trim();
+    if (!SAFE_SESSION_ID_RE.test(sessionId)) {
+      logger.warn("security.path_blocked", `Blocked invalid sessionId "${sessionId}" in get_session_artifacts.`, {
+        tool: "get_session_artifacts",
+      });
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error: Invalid sessionId "${sessionId}". Only alphanumeric characters, hyphens, and underscores are allowed.`,
+          },
+        ],
+        isError: true,
+      };
+    }
+
     const includeSubtree = args?.includeSubtree === true;
     const artifactNameFilter = args?.artifactName as string | undefined;
 
     const store = getStore();
-    const resolveArtifactDir = (sid: string): string | null => {
+    const resolvedSession = store.getSession(sessionId);
+    const canonicalSessionId = resolvedSession?.id ?? sessionId;
+
+    if (!SAFE_SESSION_ID_RE.test(canonicalSessionId)) {
+      logger.warn(
+        "security.path_blocked",
+        `Blocked invalid canonical sessionId "${canonicalSessionId}" in get_session_artifacts.`,
+        { tool: "get_session_artifacts" },
+      );
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error: Invalid sessionId "${canonicalSessionId}".`,
+          },
+        ],
+        isError: true,
+      };
+    }
+
+    const resolveArtifactPaths = (sid: string): { brainDir: string; sessionDir: string } | null => {
+      if (!SAFE_SESSION_ID_RE.test(sid)) {
+        return null;
+      }
       if (brainBaseDir) {
         const base = path.resolve(brainBaseDir);
-        const clean = sid.replace(/^["']|["']$/g, "").trim();
-        if (!clean) return null;
-        const resolved = path.resolve(base, clean);
-        const rel = path.relative(base, resolved);
-        return rel && !rel.startsWith("..") && !path.isAbsolute(rel) ? resolved : null;
+        const resolved = path.resolve(base, sid);
+        return isPathContained(resolved, base) && resolved !== base ? { brainDir: base, sessionDir: resolved } : null;
       }
-      return getSessionArtifactDir(sid, store.getSession(sid)?.adapter);
+      const adapterName = store.getSession(sid)?.adapter;
+      const sessionDir = getSessionArtifactDir(sid, adapterName);
+      if (!sessionDir) {
+        return null;
+      }
+      const adapterBrainDir = adapterName ? getAdapter(adapterName)?.getArtifactBaseDir?.() : undefined;
+      const brainDir = adapterBrainDir ? path.resolve(adapterBrainDir) : path.dirname(path.resolve(sessionDir));
+      const resolvedSessionDir = path.resolve(sessionDir);
+      return isPathContained(resolvedSessionDir, brainDir) && resolvedSessionDir !== brainDir
+        ? { brainDir, sessionDir: resolvedSessionDir }
+        : null;
     };
 
-    const descriptors = store.getArtifactDescriptors(sessionId, includeSubtree, artifactNameFilter);
+    const descriptors = store.getArtifactDescriptors(canonicalSessionId, includeSubtree, artifactNameFilter);
 
     // Fallback: If DB had no descriptors for current session, inspect disk
     if (descriptors.length === 0) {
-      const sessionDir = resolveArtifactDir(sessionId);
-      if (sessionDir && fs.existsSync(sessionDir)) {
+      const resolvedPaths = resolveArtifactPaths(canonicalSessionId);
+      if (resolvedPaths && fs.existsSync(resolvedPaths.brainDir) && fs.existsSync(resolvedPaths.sessionDir)) {
         try {
-          const diskFiles = fs.readdirSync(sessionDir).filter((f) => f.endsWith(".md"));
-          for (const df of diskFiles) {
-            if (!artifactNameFilter || df.toLowerCase().includes(artifactNameFilter.toLowerCase())) {
-              descriptors.push({ sessionId, filename: df });
+          const realBrainDir = fs.realpathSync(resolvedPaths.brainDir);
+          const sessionLstat = fs.lstatSync(resolvedPaths.sessionDir);
+          if (!sessionLstat.isSymbolicLink() && sessionLstat.isDirectory()) {
+            const realSessionDir = fs.realpathSync(resolvedPaths.sessionDir);
+            if (isPathContained(realSessionDir, realBrainDir) && realSessionDir !== realBrainDir) {
+              const diskFiles = fs.readdirSync(realSessionDir).filter((f) => path.extname(f).toLowerCase() === ".md");
+              for (const df of diskFiles) {
+                if (!artifactNameFilter || df.toLowerCase().includes(artifactNameFilter.toLowerCase())) {
+                  descriptors.push({ sessionId: canonicalSessionId, filename: df });
+                }
+              }
             }
           }
         } catch (e: unknown) {
           if (!isEnoentError(e)) {
             logger.warn(
               "io.readdir_error",
-              `Failed to read artifact directory for session ${sessionId}: ${getErrorMessage(e)}`,
-              { tool: "get_session_artifacts", entityId: sessionId, error: e },
+              `Failed to read artifact directory for session ${canonicalSessionId}: ${getErrorMessage(e)}`,
+              { tool: "get_session_artifacts", entityId: canonicalSessionId, error: e },
             );
           }
         }
@@ -1267,54 +1231,161 @@ export async function handleGetSessionArtifacts(
         content: [
           {
             type: "text",
-            text: `No markdown artifacts found for session "${sessionId}"${subtreeSuffix}${filterSuffix}.`,
+            text: `No markdown artifacts found for session "${canonicalSessionId}"${subtreeSuffix}${filterSuffix}.`,
           },
         ],
       };
     }
 
-    let md = `# Artifacts for Session: ${sessionId}\n\n`;
-    const MAX_ARTIFACT_BYTES = 512 * 1024; // 512 KB
+    let md = `# Artifacts for Session: ${canonicalSessionId}\n\n`;
 
     for (const desc of descriptors) {
-      const targetSessionDir = resolveArtifactDir(desc.sessionId);
-      if (!targetSessionDir) {
+      const resolvedPaths = resolveArtifactPaths(desc.sessionId);
+      if (!resolvedPaths) {
         md += `## File: ${desc.filename} (Session: ${desc.sessionId})\n\n`;
         md += `> [!WARNING]\n> Path traversal blocked or artifact directory unavailable for session "${desc.sessionId}".\n\n---\n\n`;
         continue;
       }
-      const targetPath = path.resolve(targetSessionDir, desc.filename);
 
-      // Sibling directory escape & containment check
-      const rel = path.relative(targetSessionDir, targetPath);
-      const isContained =
-        !rel.startsWith("..") && !path.isAbsolute(rel) && targetPath.startsWith(targetSessionDir + path.sep);
+      if (!fs.existsSync(resolvedPaths.brainDir)) {
+        md += `## File: ${desc.filename} (Session: ${desc.sessionId})\n\n`;
+        md += `> [!NOTE]\n> Artifact base directory not found on disk.\n\n---\n\n`;
+        continue;
+      }
 
-      if (!isContained) {
+      let realBrainDir: string;
+      let realSessionDir: string;
+      try {
+        realBrainDir = fs.realpathSync(resolvedPaths.brainDir);
+        const sessionLstat = fs.lstatSync(resolvedPaths.sessionDir);
+        if (sessionLstat.isSymbolicLink()) {
+          logger.warn(
+            "security.symlink_blocked",
+            `Blocked symlinked artifact directory for session "${desc.sessionId}".`,
+            {
+              tool: "get_session_artifacts",
+              entityId: desc.sessionId,
+            },
+          );
+          md += `## File: ${desc.filename} (Session: ${desc.sessionId})\n\n`;
+          md += `> [!WARNING]\n> Symlink blocked for artifact directory of session "${desc.sessionId}".\n\n---\n\n`;
+          continue;
+        }
+        realSessionDir = fs.realpathSync(resolvedPaths.sessionDir);
+      } catch (e: unknown) {
+        if (isEnoentError(e)) {
+          md += `## File: ${desc.filename} (Session: ${desc.sessionId})\n\n`;
+          md += `> [!NOTE]\n> Artifact directory not found on disk for session "${desc.sessionId}".\n\n---\n\n`;
+          continue;
+        }
+        throw e;
+      }
+
+      if (!isPathContained(realSessionDir, realBrainDir) || realSessionDir === realBrainDir) {
+        logger.warn("security.path_blocked", `Blocked artifact directory escape for session "${desc.sessionId}".`, {
+          tool: "get_session_artifacts",
+          entityId: desc.sessionId,
+        });
+        md += `## File: ${desc.filename} (Session: ${desc.sessionId})\n\n`;
+        md += `> [!WARNING]\n> Path traversal blocked for session "${desc.sessionId}".\n\n---\n\n`;
+        continue;
+      }
+
+      const candidatePath = path.resolve(realSessionDir, desc.filename);
+      const isLexicallyContained =
+        isPathContained(candidatePath, realSessionDir) && candidatePath.toLowerCase() !== realSessionDir.toLowerCase();
+
+      if (!isLexicallyContained) {
+        logger.warn("security.path_blocked", `Blocked path traversal attempt for artifact "${desc.filename}".`, {
+          tool: "get_session_artifacts",
+          entityId: desc.sessionId,
+        });
         md += `## File: ${desc.filename} (Session: ${desc.sessionId})\n\n`;
         md += `> [!WARNING]\n> Path traversal blocked for artifact "${desc.filename}".\n\n---\n\n`;
         continue;
       }
 
-      if (!fs.existsSync(targetPath)) {
+      let lstats: fs.Stats;
+      try {
+        lstats = fs.lstatSync(candidatePath);
+      } catch (e: unknown) {
+        if (isEnoentError(e)) {
+          md += `## File: ${desc.filename} (Session: ${desc.sessionId})\n\n`;
+          md += `> [!NOTE]\n> Artifact file not found on disk at \`${candidatePath}\`.\n\n---\n\n`;
+          continue;
+        }
+        const msg = getErrorMessage(e);
+        logger.warn("io.read_error", `Failed to stat artifact "${path.basename(desc.filename)}": ${msg}`, {
+          tool: "get_session_artifacts",
+          entityId: desc.sessionId,
+          error: e,
+        });
         md += `## File: ${desc.filename} (Session: ${desc.sessionId})\n\n`;
-        md += `> [!NOTE]\n> Artifact file not found on disk at \`${targetPath}\`.\n\n---\n\n`;
+        md += `> [!WARNING]\n> Error reading artifact: ${msg}\n\n---\n\n`;
         continue;
       }
 
-      try {
-        const stats = fs.statSync(targetPath);
-        if (!stats.isFile()) continue;
+      if (lstats.isSymbolicLink()) {
+        logger.warn("security.symlink_blocked", `Blocked symlink artifact "${path.basename(desc.filename)}".`, {
+          tool: "get_session_artifacts",
+          entityId: desc.sessionId,
+        });
+        md += `## File: ${desc.filename} (Session: ${desc.sessionId})\n\n`;
+        md += `> [!WARNING]\n> Symlink blocked for artifact "${desc.filename}".\n\n---\n\n`;
+        continue;
+      }
 
-        let content = fs.readFileSync(targetPath, "utf-8");
-        if (stats.size > MAX_ARTIFACT_BYTES) {
-          content =
-            content.slice(0, MAX_ARTIFACT_BYTES) +
-            `\n\n... [Truncated: artifact exceeded ${MAX_ARTIFACT_BYTES / 1024} KB limit]`;
+      if (!lstats.isFile()) continue;
+
+      try {
+        const realTargetPath = fs.realpathSync(candidatePath);
+        if (
+          !isPathContained(realTargetPath, realBrainDir) ||
+          !isPathContained(realTargetPath, realSessionDir) ||
+          realTargetPath.toLowerCase() === realSessionDir.toLowerCase()
+        ) {
+          logger.warn(
+            "security.path_blocked",
+            `Blocked resolved path escape for artifact "${path.basename(desc.filename)}".`,
+            {
+              tool: "get_session_artifacts",
+              entityId: desc.sessionId,
+            },
+          );
+          md += `## File: ${desc.filename} (Session: ${desc.sessionId})\n\n`;
+          md += `> [!WARNING]\n> Path traversal blocked for artifact "${desc.filename}".\n\n---\n\n`;
+          continue;
         }
 
-        md += `## File: [${desc.filename}](file:///${targetPath.replaceAll("\\", "/")}) (Session: ${desc.sessionId})\n\n`;
-        md += `${content}\n\n`;
+        if (path.extname(realTargetPath).toLowerCase() !== ".md") {
+          logger.warn(
+            "security.extension_blocked",
+            `Blocked non-markdown artifact "${path.basename(realTargetPath)}".`,
+            { tool: "get_session_artifacts", entityId: desc.sessionId },
+          );
+          md += `## File: ${desc.filename} (Session: ${desc.sessionId})\n\n`;
+          md += `> [!WARNING]\n> Blocked artifact "${desc.filename}": only .md files are allowed.\n\n---\n\n`;
+          continue;
+        }
+
+        const stats = fs.statSync(realTargetPath);
+        if (!stats.isFile()) continue;
+
+        if (stats.size > MAX_ARTIFACT_BYTES) {
+          logger.warn(
+            "security.artifact_oversized",
+            `Rejected oversized artifact "${path.basename(desc.filename)}" (${stats.size} bytes > ${MAX_ARTIFACT_BYTES} bytes).`,
+            { tool: "get_session_artifacts", entityId: desc.sessionId },
+          );
+          md += `## File: ${desc.filename} (Session: ${desc.sessionId})\n\n`;
+          md += `> [!WARNING]\n> Artifact exceeds ${MAX_ARTIFACT_BYTES / 1024} KB limit (${stats.size} bytes) and was not loaded.\n\n---\n\n`;
+          continue;
+        }
+
+        const content = fs.readFileSync(realTargetPath, "utf-8");
+
+        md += `## File: [${desc.filename}](file:///${realTargetPath.replaceAll("\\", "/")}) (Session: ${desc.sessionId})\n\n`;
+        md += `${wrapMarkdownFence(content, "markdown")}\n\n`;
         md += `--- \n\n`;
       } catch (e: unknown) {
         const msg = getErrorMessage(e);
@@ -1329,7 +1400,9 @@ export async function handleGetSessionArtifacts(
     }
 
     const outputPath = args?.output as string | undefined;
-    return handleOutputWrite(md, outputPath, `artifacts_${sessionId}.md`);
+    return handleOutputWrite(md, outputPath, `artifacts_${canonicalSessionId}.md`, config, {
+      tool: "get_session_artifacts",
+    });
   } catch (e: unknown) {
     const msg = getErrorMessage(e);
     logger.error("tool.error", `Tool "get_session_artifacts" failed: ${msg}`, {
@@ -1349,7 +1422,7 @@ export async function handleGetSessionArtifacts(
   }
 }
 
-export async function handleQueryTranscript(args: any): Promise<any> {
+export async function handleQueryTranscript(args: any, config: AppConfig = getConfig()): Promise<any> {
   try {
     const result = await queryTranscript({
       sessionId: args?.sessionId,
@@ -1378,9 +1451,11 @@ export async function handleQueryTranscript(args: any): Promise<any> {
       includeUndone: args?.includeUndone,
       maxResultChars: args?.maxResultChars,
       output: args?.output,
+      config,
     });
 
     return {
+      ...(result.isError ? { isError: true } : {}),
       content: [
         {
           type: "text",
@@ -1487,7 +1562,7 @@ export async function handleSearchHistory(args: any, config: AppConfig = getConf
   }
 }
 
-export async function handleGetToolUsageStats(args: any, _config: AppConfig = getConfig()): Promise<any> {
+export async function handleGetToolUsageStats(args: any, config: AppConfig = getConfig()): Promise<any> {
   try {
     const rawLimit = args?.limit;
     const limit =
@@ -1512,7 +1587,9 @@ export async function handleGetToolUsageStats(args: any, _config: AppConfig = ge
     if (format === "markdown") {
       const md = formatToolUsageStatsMarkdown(normalizedStats);
       if (outputPath) {
-        return handleOutputWrite(md, outputPath, `tool_stats_${Date.now()}.md`);
+        return handleOutputWrite(md, outputPath, `tool_stats_${Date.now()}.md`, config, {
+          tool: "get_tool_usage_stats",
+        });
       }
       return {
         content: [
@@ -1527,7 +1604,9 @@ export async function handleGetToolUsageStats(args: any, _config: AppConfig = ge
     // Default or format === "json"
     const jsonText = JSON.stringify(normalizedStats, null, 2);
     if (outputPath) {
-      return handleOutputWrite(jsonText, outputPath, `tool_stats_${Date.now()}.json`);
+      return handleOutputWrite(jsonText, outputPath, `tool_stats_${Date.now()}.json`, config, {
+        tool: "get_tool_usage_stats",
+      });
     }
     return {
       content: [
@@ -1556,7 +1635,7 @@ export async function handleGetToolUsageStats(args: any, _config: AppConfig = ge
   }
 }
 
-export async function handleGetSessionBenchmarks(args: any, _config: AppConfig = getConfig()): Promise<any> {
+export async function handleGetSessionBenchmarks(args: any, config: AppConfig = getConfig()): Promise<any> {
   try {
     const sessionIds = args?.sessionIds as string[];
     const groups = args?.groups as Array<{ name: string; sessionIds: string[] }> | undefined;
@@ -1661,6 +1740,8 @@ export async function handleGetSessionBenchmarks(args: any, _config: AppConfig =
             chartHtml,
             linechartPath,
             `context_chart_${sess.id.slice(0, 8)}.html`,
+            config,
+            { tool: "get_session_benchmarks" },
           );
           const writtenText = chartResult.content?.[0]?.text || "";
           md += `> **Interactive Context Window Chart**: ${writtenText}\n\n`;
@@ -1669,7 +1750,9 @@ export async function handleGetSessionBenchmarks(args: any, _config: AppConfig =
     }
 
     const outputPath = args?.output as string | undefined;
-    return handleOutputWrite(md, outputPath, `benchmarks_${Date.now()}.md`);
+    return handleOutputWrite(md, outputPath, `benchmarks_${Date.now()}.md`, config, {
+      tool: "get_session_benchmarks",
+    });
   } catch (e: unknown) {
     const msg = getErrorMessage(e);
     logger.error("tool.error", `Tool "get_session_benchmarks" failed: ${msg}`, {
@@ -1708,7 +1791,7 @@ export async function handleCallToolRequest(
     case "get_session_relationship":
       return await handleGetSessionRelationship(args, config);
     case "query_transcript":
-      return await handleQueryTranscript(args);
+      return await handleQueryTranscript(args, config);
     case "get_session_artifacts":
       return await handleGetSessionArtifacts(args, undefined, config);
     case "search_history":

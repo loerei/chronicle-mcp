@@ -1,5 +1,3 @@
-import fs from "node:fs";
-import path from "node:path";
 import { checkMessageDeliveryForSession } from "../adapters/index.js";
 import type {
   SessionData,
@@ -8,7 +6,10 @@ import type {
   TranscriptDetailLevel,
   TurnData,
 } from "../adapters/types.js";
+import type { AppConfig } from "../config.js";
 import { getStore } from "../db.js";
+import { writeConfinedOutput } from "../output.js";
+import { wrapMarkdownFence } from "../presentation.js";
 import { tryFormatPayload } from "./hybrid.js";
 
 export interface ToolFilterOptions {
@@ -36,6 +37,7 @@ export interface TranscriptQueryOptions {
   includeUndone?: boolean;
   maxResultChars?: number;
   output?: string;
+  config?: AppConfig;
 }
 
 export interface QueryTranscriptResult {
@@ -43,6 +45,7 @@ export interface QueryTranscriptResult {
   raw?: any;
   truncated: boolean;
   charCount: number;
+  isError?: boolean;
 }
 
 export interface ResolvedDetailLevels {
@@ -124,10 +127,10 @@ function formatFullExecutionStep(
     sections.push(`**File**: \`${step.filePath}\``);
   }
   if (step.toolArgs) {
-    sections.push(`**Arguments**:\n\`\`\`json\n${tryFormatPayload(step.toolArgs, maxResultChars)}\n\`\`\``);
+    sections.push(`**Arguments**:\n${wrapMarkdownFence(tryFormatPayload(step.toolArgs, maxResultChars), "json")}`);
   }
   if (step.toolResult) {
-    sections.push(`**Result**:\n\`\`\`\n${tryFormatPayload(step.toolResult, maxResultChars)}\n\`\`\``);
+    sections.push(`**Result**:\n${wrapMarkdownFence(tryFormatPayload(step.toolResult, maxResultChars))}`);
   }
   if (step.toolName === "send_message" && step.toolArgs) {
     let recipientId = "";
@@ -486,25 +489,14 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
 
   const formattedText = outputSections.join("\n").trim();
 
-  // Export to disk if output option specified
+  // Export to disk if output option specified (routed through confined output writer)
   if (options.output) {
-    try {
-      const rawPath = options.output;
-      let targetPath = path.resolve(rawPath);
+    const sanitizedId = (targetSessionId || "query").replace(/[^a-zA-Z0-9_-]/g, "_");
+    const isJson = options.output.trim().toLowerCase().endsWith(".json");
+    const defaultFilename = `transcript_${sanitizedId}_${Date.now()}${isJson ? ".json" : ".md"}`;
 
-      const isDir = (fs.existsSync(targetPath) && fs.statSync(targetPath).isDirectory()) || !path.extname(targetPath);
-
-      if (isDir) {
-        const sanitizedId = (targetSessionId || "query").replace(/[^a-zA-Z0-9_-]/g, "_");
-        const ext = rawPath.endsWith(".json") ? ".json" : ".md";
-        fs.mkdirSync(targetPath, { recursive: true });
-        targetPath = path.join(targetPath, `transcript_${sanitizedId}_${Date.now()}${ext}`);
-      } else {
-        fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-      }
-
-      if (targetPath.endsWith(".json")) {
-        const exportData = {
+    const exportPayload = isJson
+      ? {
           sessionId: targetSessionId,
           includeSubtree: options.includeSubtree,
           detailLevel: options.detailLevel || "compact",
@@ -519,24 +511,28 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
             assistantResponse: t.assistantResponse,
             steps: loadedStepsMap.get(t.sessionId)?.get(t.localTurnIndex) || [],
           })),
-        };
-        fs.writeFileSync(targetPath, JSON.stringify(exportData, null, 2), "utf8");
-      } else {
-        fs.writeFileSync(targetPath, formattedText, "utf8");
-      }
+        }
+      : formattedText;
 
+    const writeResult = writeConfinedOutput(exportPayload, options.output, defaultFilename, {
+      config: options.config,
+      tool: "query_transcript",
+    });
+
+    if (!writeResult.ok) {
       return {
-        text: `Transcript successfully exported to: ${targetPath} (${formattedText.length} characters)`,
-        truncated: false,
-        charCount: formattedText.length,
-      };
-    } catch (err: any) {
-      return {
-        text: `Error exporting transcript: ${err?.message || String(err)}`,
+        text: writeResult.error,
         truncated: false,
         charCount: 0,
+        isError: true,
       };
     }
+
+    return {
+      text: `Transcript successfully exported to: ${writeResult.targetPath} (${formattedText.length} characters)`,
+      truncated: false,
+      charCount: formattedText.length,
+    };
   }
 
   return {
