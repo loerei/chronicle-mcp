@@ -215,7 +215,7 @@ describe("Chronicle Search Engine Tests", () => {
         stepIndex: 1,
         turnIndex: 1,
         stepOrder: 1,
-        category: "execution",
+        category: undefined,
         kind: "mcp",
         status: "DONE",
         thinking: "Thinking...",
@@ -227,7 +227,7 @@ describe("Chronicle Search Engine Tests", () => {
         stepIndex: 2,
         turnIndex: 1,
         stepOrder: 2,
-        category: "execution",
+        category: undefined,
         kind: "mcp",
         status: "DONE",
         content: "Tool result",
@@ -239,8 +239,15 @@ describe("Chronicle Search Engine Tests", () => {
 
     const stepMap = store.getStepsForTurns("session-steps-test", [1]);
     assert.strictEqual(stepMap.get(1)?.length, 2);
-    assert.strictEqual(stepMap.get(1)![0].thinking, "Thinking...");
-    assert.strictEqual(stepMap.get(1)![0].toolName, "test_tool");
+    const firstStep = stepMap.get(1)![0];
+    assert.strictEqual(
+      firstStep.category === "agent" || firstStep.category === undefined ? firstStep.thinking : undefined,
+      "Thinking...",
+    );
+    assert.strictEqual(
+      firstStep.category === "execution" || firstStep.category === undefined ? firstStep.toolName : undefined,
+      "test_tool",
+    );
   });
 
   it("should return valid chronicle_guide documentation structure", () => {

@@ -126,7 +126,7 @@ describe("Storage Metadata Hydration, Concurrency, and Adapter Decoupling", () =
         stepIndex: 1,
         turnIndex: 1,
         stepOrder: 1,
-        category: "execution",
+        category: undefined,
         kind: "mcp",
         status: "ERROR",
         toolName: "query_profiler",

@@ -126,6 +126,7 @@ describe("search_steps paired execution trace and filter parity", () => {
 
       const patchStep = steps.find((s) => s.stepIndex === 1);
       assert.ok(patchStep);
+      assert.strictEqual(patchStep.category, "execution");
       assert.strictEqual(patchStep.toolName, "patch_file");
       assert.strictEqual(patchStep.serverName, "patchitright");
       assert.strictEqual(patchStep.status, "DONE");
@@ -135,6 +136,7 @@ describe("search_steps paired execution trace and filter parity", () => {
 
       const errStep = steps.find((s) => s.stepIndex === 3);
       assert.ok(errStep);
+      assert.strictEqual(errStep.category, "execution");
       assert.strictEqual(errStep.status, "ERROR");
       assert.strictEqual(errStep.errorMessage, "Target content not found");
     });
@@ -143,7 +145,11 @@ describe("search_steps paired execution trace and filter parity", () => {
       // Filter by toolName string
       const patchSteps = store.getSteps("trace-session-1", { toolName: "patch_file" });
       assert.strictEqual(patchSteps.length, 2);
-      assert.ok(patchSteps.every((s) => s.toolName === "patch_file"));
+      assert.ok(
+        patchSteps.every(
+          (s) => (s.category === "execution" || s.category === undefined) && s.toolName === "patch_file",
+        ),
+      );
 
       // Filter by toolName array
       const multiToolSteps = store.getSteps("trace-session-1", {
@@ -154,7 +160,11 @@ describe("search_steps paired execution trace and filter parity", () => {
       // Filter by serverName
       const mcpSteps = store.getSteps("trace-session-1", { serverName: "patchitright" });
       assert.strictEqual(mcpSteps.length, 2);
-      assert.ok(mcpSteps.every((s) => s.serverName === "patchitright"));
+      assert.ok(
+        mcpSteps.every(
+          (s) => (s.category === "execution" || s.category === undefined) && s.serverName === "patchitright",
+        ),
+      );
 
       // Filter by status=ERROR
       const errorSteps = store.getSteps("trace-session-1", { status: "ERROR" });
@@ -206,7 +216,9 @@ describe("search_steps paired execution trace and filter parity", () => {
       });
 
       assert.strictEqual(steps.length, 2);
-      assert.ok(steps.every((s) => s.toolName === "patch_file"));
+      assert.ok(
+        steps.every((s) => (s.category === "execution" || s.category === undefined) && s.toolName === "patch_file"),
+      );
     });
   });
 });
