@@ -1,18 +1,20 @@
-import { EMBEDDING_DIMENSION, type EmbeddingClient } from "../../embeddings.js";
+import { DEFAULT_EMBEDDING_MODEL, EMBEDDING_DIMENSION, type EmbeddingClient } from "../../embeddings.js";
 
 export class MockEmbeddingClient implements EmbeddingClient {
-  private readonly mockVectors: Map<string, number[]> = new Map();
+  readonly modelName: string;
+  private readonly mockVectors: Map<string, Float32Array> = new Map();
   private dimension: number = EMBEDDING_DIMENSION;
 
-  constructor(dimension: number = EMBEDDING_DIMENSION) {
+  constructor(dimension: number = EMBEDDING_DIMENSION, modelName: string = DEFAULT_EMBEDDING_MODEL) {
     this.dimension = dimension;
+    this.modelName = modelName;
   }
 
-  setMockVector(text: string, vector: number[]): void {
+  setMockVector(text: string, vector: Float32Array | number[]): void {
     if (vector.length !== this.dimension) {
       throw new Error(`Invalid mock vector dimension: expected ${this.dimension}, received ${vector.length}`);
     }
-    this.mockVectors.set(text, vector);
+    this.mockVectors.set(text, vector instanceof Float32Array ? vector : Float32Array.from(vector));
   }
 
   setMockDimension(dim: number): void {
@@ -23,13 +25,13 @@ export class MockEmbeddingClient implements EmbeddingClient {
     this.mockVectors.clear();
   }
 
-  async embed(texts: string[]): Promise<number[][]> {
+  async embed(texts: string[]): Promise<Float32Array[]> {
     return texts.map((text) => {
       if (this.mockVectors.has(text)) {
         return this.mockVectors.get(text)!;
       }
       // Deterministic length-384 fallback vector based on string hash
-      const vec = new Array(this.dimension).fill(0);
+      const vec = new Float32Array(this.dimension);
       let hash = 0;
       for (let i = 0; i < text.length; i++) {
         hash = Math.trunc((hash << 5) - hash + (text.codePointAt(i) || 0));
