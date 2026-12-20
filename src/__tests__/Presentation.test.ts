@@ -385,5 +385,44 @@ describe("Presentation Layer Tests", () => {
       assert.ok(benchMd.includes("**Variant A** (1 sessions)"));
       assert.ok(benchMd.includes("54.0%"));
     });
+
+    it("renders multi-level ancestor/sibling and parent/sibling relationship trees", async () => {
+      const { formatRelationshipTreeMarkdown } = await import("../presentation.js");
+      const baseNode = (id: string, title: string) => ({
+        id,
+        adapter: "antigravity",
+        title,
+        createdAt: 1000,
+        totalTurns: 1,
+        lifecycle: { status: "completed" as const, hasTurnCompletion: true as const },
+      });
+
+      const withAncestors = formatRelationshipTreeMarkdown({
+        sessionId: "curr-11111111",
+        rootSessionId: "root-00000000",
+        current: baseNode("curr-11111111", "Current"),
+        parent: baseNode("par-22222222", "Parent"),
+        ancestors: [baseNode("root-00000000", "Root"), baseNode("par-22222222", "Parent")],
+        children: [{ ...baseNode("kid-33333333", "Child"), children: [] }],
+        siblings: [baseNode("sib-44444444", "Sibling")],
+      });
+      assert.ok(withAncestors.includes("[ROOT]"));
+      assert.ok(withAncestors.includes("[ANCESTOR]"));
+      assert.ok(withAncestors.includes("[CURRENT]"));
+      assert.ok(withAncestors.includes("[SIBLING]"));
+
+      const withParentOnly = formatRelationshipTreeMarkdown({
+        sessionId: "curr-11111111",
+        rootSessionId: "par-22222222",
+        current: baseNode("curr-11111111", "Current"),
+        parent: baseNode("par-22222222", "Parent"),
+        ancestors: [],
+        children: [{ ...baseNode("kid-33333333", "Child"), children: [] }],
+        siblings: [baseNode("sib-44444444", "Sibling")],
+      });
+      assert.ok(withParentOnly.includes("[PARENT]"));
+      assert.ok(withParentOnly.includes("[CURRENT]"));
+      assert.ok(withParentOnly.includes("[SIBLING]"));
+    });
   });
 });
