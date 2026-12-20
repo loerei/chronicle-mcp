@@ -1,6 +1,8 @@
 import type { HistoryAdapter, SessionData, TurnData } from "./adapters/types.js";
+import { DEFAULT_AUTO_SYNC_COOLDOWN_MS } from "./config.js";
 import { computeTurnTextHash } from "./db.js";
 import { DEFAULT_EMBEDDING_MODEL, type EmbeddingClient } from "./embeddings.js";
+import { getErrorMessage, logger } from "./logger.js";
 import {
   type HistoryStore,
   type SessionSaveBatchItem,
@@ -9,7 +11,7 @@ import {
 } from "./storage/types.js";
 
 export const PERSIST_BATCH_SIZE = 25;
-export const DEFAULT_AUTO_SYNC_COOLDOWN_MS = 5000;
+export { DEFAULT_AUTO_SYNC_COOLDOWN_MS };
 
 export interface SyncDependencies {
   store: HistoryStore;
@@ -20,6 +22,8 @@ export interface SyncDependencies {
 
 export interface SyncOptions {
   force?: boolean;
+  forceFullSync?: boolean;
+  disableStatCache?: boolean;
   isAutoSync?: boolean; // true only for --auto-sync / CHRONICLE_AUTO_SYNC tool pre-hooks
   cooldownMs?: number; // default: 5000 when isAutoSync is true; 0 for explicit sync_history
   signal?: AbortSignal;
@@ -131,8 +135,10 @@ async function ensureTurnVectors(
     }
     return { failed: false, cancelled: false };
   } catch (e: unknown) {
-    const message = e instanceof Error ? e.message : String(e);
-    console.error(`[Chronicle MCP] Embedding error for session ${session.id}:`, message);
+    logger.error("sync.embedding_error", `Embedding error for session ${session.id}: ${getErrorMessage(e)}`, {
+      entityId: session.id,
+      error: e,
+    });
     // Clear stat-cache metadata so the next incremental sync retries vectorization cleanly.
     session.logMtime = undefined;
     session.logSize = undefined;
@@ -234,18 +240,17 @@ export async function syncSingleSession(
     store.saveSession(prepared.item.session, prepared.item.turns, prepared.item.steps);
     return true;
   } catch (e: unknown) {
-    const message = e instanceof Error ? e.message : String(e);
-    console.error(`[Chronicle MCP] Failed to persist session "${session.title}" (${session.id}) to store:`, message);
+    logger.error("sync.persist_error", `Failed to persist session ${session.id}: ${getErrorMessage(e)}`, {
+      entityId: session.id,
+      error: e,
+    });
     return false;
   }
 }
 
 export async function syncHistory(deps: SyncDependencies, options?: SyncOptions): Promise<SyncResult> {
   const nowFn = deps.now ?? (() => performance.now());
-  const isForceFull =
-    Boolean(options?.force) ||
-    process.env.CHRONICLE_FORCE_FULL_SYNC === "true" ||
-    process.env.CHRONICLE_DISABLE_STAT_CACHE === "true";
+  const isForceFull = Boolean(options?.force) || Boolean(options?.forceFullSync) || Boolean(options?.disableStatCache);
 
   if (options?.signal?.aborted) {
     return makeCancelledResult();
@@ -280,17 +285,16 @@ export async function syncHistory(deps: SyncDependencies, options?: SyncOptions)
     }
 
     const startTime = nowFn();
-    console.error(
-      `[Chronicle MCP] Syncing history from registered adapters...${isForceFull ? " (force full sync)" : ""}`,
-    );
+    logger.info("sync.start", `Syncing history from registered adapters...${isForceFull ? " (force full sync)" : ""}`);
 
     let cachedStats: Map<string, { logMtime: number; logSize: number }> | undefined;
     if (!isForceFull) {
       try {
         cachedStats = deps.store.getSessionLogStats();
       } catch (e: unknown) {
-        const message = e instanceof Error ? e.message : String(e);
-        console.error("[Chronicle MCP] Failed to retrieve cached session log stats:", message);
+        logger.warn("sync.stat_cache_error", `Failed to retrieve cached session log stats: ${getErrorMessage(e)}`, {
+          error: e,
+        });
       }
     }
 
@@ -308,10 +312,10 @@ export async function syncHistory(deps: SyncDependencies, options?: SyncOptions)
         deps.store.saveSessions(batch);
         indexedCount += batch.length;
       } catch (batchErr: unknown) {
-        const message = batchErr instanceof Error ? batchErr.message : String(batchErr);
-        console.error(
-          `[Chronicle MCP] Batch save of ${batch.length} sessions failed; falling back to per-session writes:`,
-          message,
+        logger.warn(
+          "sync.batch_persist_fallback",
+          `Batch save of ${batch.length} sessions failed; falling back to per-session writes: ${getErrorMessage(batchErr)}`,
+          { error: batchErr },
         );
         for (const item of batch) {
           try {
@@ -319,10 +323,10 @@ export async function syncHistory(deps: SyncDependencies, options?: SyncOptions)
             indexedCount += 1;
           } catch (itemErr: unknown) {
             failedCount += 1;
-            const itemMsg = itemErr instanceof Error ? itemErr.message : String(itemErr);
-            console.error(
-              `[Chronicle MCP] Failed to persist session "${item.session.title}" (${item.session.id}) to store:`,
-              itemMsg,
+            logger.error(
+              "sync.persist_error",
+              `Failed to persist session ${item.session.id}: ${getErrorMessage(itemErr)}`,
+              { entityId: item.session.id, error: itemErr },
             );
           }
         }
@@ -393,14 +397,18 @@ export async function syncHistory(deps: SyncDependencies, options?: SyncOptions)
 
         const adapterIndexed = indexedCount - adapterIndexedStart + (pendingBatch.length - adapterPendingStart);
         if (adapterIndexed > 0) {
-          console.error(
-            `[Chronicle MCP] Indexed ${adapterIndexed} new/updated sessions from adapter "${adapter.name}".`,
+          logger.info(
+            "sync.adapter_indexed",
+            `Indexed ${adapterIndexed} new/updated sessions from adapter "${adapter.name}".`,
+            { entityId: adapter.name },
           );
         }
       } catch (e: unknown) {
         failedCount += 1;
-        const message = e instanceof Error ? e.message : String(e);
-        console.error(`[Chronicle MCP] Adapter "${adapter.name}" failed:`, message);
+        logger.error("sync.adapter_error", `Adapter "${adapter.name}" failed: ${getErrorMessage(e)}`, {
+          entityId: adapter.name,
+          error: e,
+        });
       }
     }
 
@@ -410,8 +418,9 @@ export async function syncHistory(deps: SyncDependencies, options?: SyncOptions)
 
     lastAutoSyncMs = nowFn();
     const durationMs = Math.round(nowFn() - startTime);
-    console.error(
-      `[Chronicle MCP] Sync completed in ${durationMs}ms (scanned: ${scannedCount}, indexed: ${indexedCount}, unchanged: ${unchangedCount}, failed: ${failedCount})`,
+    logger.info(
+      "sync.complete",
+      `Sync completed in ${durationMs}ms (scanned: ${scannedCount}, indexed: ${indexedCount}, unchanged: ${unchangedCount}, failed: ${failedCount})`,
     );
 
     return {

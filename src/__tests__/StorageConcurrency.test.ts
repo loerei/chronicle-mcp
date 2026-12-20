@@ -8,9 +8,10 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AntigravityAdapter, getAntigravityAdapter, setAntigravityAdapter } from "../adapters/antigravity/index.js";
 import type { SessionData, SessionInbox, StepData, TurnData } from "../adapters/types.js";
+import { loadConfig } from "../config.js";
 import { computeTurnTextHash, SqliteHistoryStore, setStore, turnEmbeddingKey } from "../db.js";
 import { EMBEDDING_DIMENSION } from "../embeddings.js";
-import { handleGetSessionRelationship, server } from "../index.js";
+import { createChronicleServer, handleGetSessionRelationship } from "../index.js";
 import { queryTranscript } from "../search.js";
 
 function makeSession(id: string, overrides: Partial<SessionData> = {}): SessionData {
@@ -573,9 +574,10 @@ describe("Storage Metadata Hydration, Concurrency, and Adapter Decoupling", () =
 
     // 5. MCP tools/list exposes inputSchema.properties.includeInbox with type: "boolean"
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const mcpServer = createChronicleServer(loadConfig([], {}), { closeStore: () => {} });
     const client = new Client({ name: "storage-concurrency-test-client", version: "1.0.0" });
     try {
-      await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+      await Promise.all([mcpServer.connect(serverTransport), client.connect(clientTransport)]);
       const listRes = await client.listTools();
       const relTool = listRes.tools.find((t) => t.name === "get_session_relationship");
       expect(relTool).toBeDefined();
@@ -584,7 +586,7 @@ describe("Storage Metadata Hydration, Concurrency, and Adapter Decoupling", () =
       expect(props?.includeInbox?.type).toBe("boolean");
     } finally {
       await client.close();
-      await server.close();
+      await mcpServer.close();
     }
   });
 

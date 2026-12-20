@@ -30,8 +30,6 @@ export interface SessionData {
   steps?: StepData[];
   /** Transitional property for legacy module compatibility during S1 */
   subagentIds?: string[];
-  /** Transitional property for legacy module compatibility during S1 */
-  childSessionIds?: string[];
 }
 
 export interface TurnData {
@@ -156,10 +154,6 @@ export interface TranscriptQueryOptions {
   startStep?: number;
   /** Transitional property for legacy query compatibility */
   endStep?: number;
-  /** Transitional property for legacy query compatibility */
-  startConversationStep?: number;
-  /** Transitional property for legacy query compatibility */
-  endConversationStep?: number;
   /** Transitional property for legacy query compatibility */
   categories?: string[];
   /** Transitional property for legacy query compatibility */

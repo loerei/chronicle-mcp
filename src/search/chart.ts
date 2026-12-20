@@ -20,13 +20,24 @@ export interface StepContextPoint {
   createdAt?: number;
 }
 
+function escapeHtml(text: string): string {
+  return String(text)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+const CHART_CSP_META = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;">`;
+
 export function generateInteractiveContextChartHtml(
   sessionId: string,
   sessionTitle: string,
   steps: StepData[],
 ): string {
   if (!steps || steps.length === 0) {
-    return `<!DOCTYPE html><html><body><h1>No steps recorded for session: ${sessionId}</h1></body></html>`;
+    return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">${CHART_CSP_META}<title>Context Window Timeline - ${escapeHtml(sessionId)}</title></head><body><h1>No steps recorded for session: ${escapeHtml(sessionId)}</h1></body></html>`;
   }
 
   const analysis = analyzeSteps(steps);
@@ -122,118 +133,6 @@ export function generateInteractiveContextChartHtml(
     return paddingTop + innerHeight - (val / maxVal) * innerHeight;
   }
 
-  let yGridHtml = "";
-  let stickyYGridLabelsHtml = "";
-
-  for (let val = 0; val <= maxVal; val += minorStep) {
-    const yPos = getY(val);
-    const is100k = val > 0 && val % 100000 === 0;
-    const is10k = val % 10000 === 0;
-
-    let strokeColor = "rgba(42, 48, 60, 0.25)";
-    let strokeWidth = "0.5";
-    let dashArray = "1 3";
-
-    if (is100k) {
-      strokeColor = "rgba(167, 139, 250, 0.5)";
-      strokeWidth = "1.5";
-      dashArray = "4 4";
-    } else if (is10k) {
-      strokeColor = "rgba(99, 102, 241, 0.35)";
-      strokeWidth = "1";
-      dashArray = "2 4";
-    }
-
-    yGridHtml += `<line x1="${paddingLeft}" y1="${yPos}" x2="${totalWidth - paddingRight}" y2="${yPos}" stroke="${strokeColor}" stroke-width="${strokeWidth}" stroke-dasharray="${dashArray}"/>\n`;
-
-    if (is100k || is10k || val === 0) {
-      const labelText = val === 0 ? "0 tok" : `${val / 1000}k tok`;
-      let textColor = "#6e7681";
-      if (is100k) {
-        textColor = "#c4b5fd";
-      } else if (is10k) {
-        textColor = "#8b949e";
-      }
-      const fontWeight = is100k ? "bold" : "normal";
-
-      stickyYGridLabelsHtml += `<text x="${paddingLeft - 12}" y="${yPos + 4}" fill="${textColor}" font-size="10" font-weight="${fontWeight}" text-anchor="end" font-family="sans-serif">${labelText}</text>\n`;
-    }
-  }
-
-  const polylineCoords = points
-    .map((p, idx) => `${getX(idx).toFixed(1)},${getY(p.cumulativeContextSize).toFixed(1)}`)
-    .join(" ");
-  const outputPolylineCoords = points
-    .map((p, idx) => `${getX(idx).toFixed(1)},${getY(p.cumulativeOutputTokens).toFixed(1)}`)
-    .join(" ");
-  const firstX = getX(0).toFixed(1);
-  const lastX = getX(points.length - 1).toFixed(1);
-  const baselineY = (chartHeight - paddingBottom).toFixed(1);
-  const areaPolygonCoords = `${firstX},${baselineY} ${polylineCoords} ${lastX},${baselineY}`;
-  const outputAreaPolygonCoords = `${firstX},${baselineY} ${outputPolylineCoords} ${lastX},${baselineY}`;
-
-  let checkpointsHtml = "";
-  let dataPointsHtml = "";
-  let interactiveNodesHtml = "";
-  let xAxisLabelsHtml = "";
-  let checkpointNum = 0;
-
-  points.forEach((p, idx) => {
-    const cx = getX(idx);
-    const cy = getY(p.cumulativeContextSize);
-
-    if (p.isCheckpoint) {
-      checkpointNum++;
-      checkpointsHtml += `
-        <g class="checkpoint-group" data-step="${p.stepIndex}">
-          <line x1="${cx}" y1="${paddingTop}" x2="${cx}" y2="${chartHeight - paddingBottom}" stroke="#ef4444" stroke-width="2" stroke-dasharray="4 4"/>
-          <rect x="${cx - 45}" y="${paddingTop - 25}" width="90" height="20" rx="4" fill="#ef4444" opacity="0.9"/>
-          <text x="${cx}" y="${paddingTop - 11}" fill="#ffffff" font-size="11" font-weight="bold" text-anchor="middle" font-family="sans-serif">CHECKPOINT ${checkpointNum}</text>
-        </g>`;
-    }
-
-    let fillColor = "#6366f1";
-    let radius = 3;
-    let pointClass = "point-normal";
-    let hitClass = "hit-target";
-
-    if (p.isConversational) {
-      fillColor = "#10b981";
-      radius = 5;
-      pointClass = "point-conversational";
-      hitClass += " hit-target-conversational";
-    } else if (p.isCheckpoint) {
-      fillColor = "#ef4444";
-      radius = 6;
-      pointClass = "point-checkpoint";
-    }
-
-    dataPointsHtml += `<circle class="${pointClass}" cx="${cx}" cy="${cy}" r="${radius}" fill="${fillColor}" stroke="#161b22" stroke-width="1.5"/>\n`;
-
-    interactiveNodesHtml += `
-      <circle class="${hitClass}" cx="${cx}" cy="${cy}" r="12" fill="transparent" 
-        data-idx="${idx}"
-      />\n`;
-
-    if (idx % 5 === 0 || p.isConversational || p.isCheckpoint || idx === points.length - 1) {
-      let labelColor = "#8b949e";
-      let guideColor = "rgba(42, 48, 60, 0.7)";
-
-      if (p.isCheckpoint) {
-        labelColor = "#ef4444";
-      } else if (p.isConversational) {
-        labelColor = "#10b981";
-        guideColor = "rgba(16, 185, 129, 0.4)";
-      }
-
-      if (!p.isCheckpoint) {
-        xAxisLabelsHtml += `<line x1="${cx}" y1="${cy + 4}" x2="${cx}" y2="${chartHeight - 24}" stroke="${guideColor}" stroke-dasharray="2 3" stroke-width="1"/>\n`;
-      }
-
-      xAxisLabelsHtml += `<text x="${cx}" y="${chartHeight - 12}" fill="${labelColor}" font-size="10" text-anchor="middle" font-family="sans-serif">#${p.stepIndex}</text>\n`;
-    }
-  });
-
   function formatStepFullContent(step: StepData): string {
     if (!step) return "";
     const parts: string[] = [];
@@ -305,7 +204,8 @@ export function generateInteractiveContextChartHtml(
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>Context Window Timeline - ${sessionId}</title>
+  ${CHART_CSP_META}
+  <title>Context Window Timeline - ${escapeHtml(sessionId)}</title>
   <style>
     :root {
       --bg-color: #0d1117;
@@ -512,7 +412,7 @@ export function generateInteractiveContextChartHtml(
   <div class="header">
     <div>
       <h1>Context Window Timeline</h1>
-      <div style="font-size: 12px; color: var(--text-muted); margin-top: 4px;">Session: <code>${sessionTitle || sessionId}</code></div>
+      <div style="font-size: 12px; color: var(--text-muted); margin-top: 4px;">Session: <code>${escapeHtml(sessionTitle || sessionId)}</code></div>
     </div>
     <div class="stats-row">
       <div class="stat-badge">Total Steps: <strong>${points.length}</strong></div>
@@ -544,9 +444,7 @@ export function generateInteractiveContextChartHtml(
 
   <div class="chart-viewport" id="viewport">
     <div class="sticky-y-axis">
-      <svg width="${paddingLeft}" height="${chartHeight}">
-        ${stickyYGridLabelsHtml}
-      </svg>
+      <svg width="${paddingLeft}" height="${chartHeight}"></svg>
     </div>
     <svg width="${totalWidth}" height="${chartHeight}" id="svg-chart">
       <defs>
@@ -559,21 +457,15 @@ export function generateInteractiveContextChartHtml(
           <stop offset="100%" stop-color="#ef4444" stop-opacity="0.03"/>
         </linearGradient>
       </defs>
-      <g id="layer-ygrid">${yGridHtml}</g>
-      <polygon id="output-area" fill="url(#output-area-gradient)" points="${outputAreaPolygonCoords}" />
-      <polyline id="output-line" fill="none" stroke="#ef4444" stroke-width="2" stroke-dasharray="3 3" points="${outputPolylineCoords}" />
-      <polygon id="context-area" fill="url(#area-gradient)" points="${areaPolygonCoords}" />
-      <polyline id="context-line" fill="none" stroke="#6366f1" stroke-width="2.5" points="${polylineCoords}" />
-      <g id="layer-checkpoints">${checkpointsHtml}</g>
-      <g id="layer-xaxis">${xAxisLabelsHtml}</g>
-      <g id="layer-points">
-        ${dataPointsHtml}
-        <circle id="pinned-pulse" cx="-100" cy="-100" r="10" fill="none" stroke="#10b981" stroke-width="2.5" style="display:none; pointer-events:none;">
-          <animate attributeName="r" values="8;16;8" dur="1.8s" repeatCount="indefinite"/>
-          <animate attributeName="stroke-opacity" values="1;0.2;1" dur="1.8s" repeatCount="indefinite"/>
-        </circle>
-      </g>
-      <g id="layer-targets">${interactiveNodesHtml}</g>
+      <g id="layer-ygrid"></g>
+      <polygon id="output-area" fill="url(#output-area-gradient)" points="" />
+      <polyline id="output-line" fill="none" stroke="#ef4444" stroke-width="2" stroke-dasharray="3 3" points="" />
+      <polygon id="context-area" fill="url(#area-gradient)" points="" />
+      <polyline id="context-line" fill="none" stroke="#6366f1" stroke-width="2.5" points="" />
+      <g id="layer-checkpoints"></g>
+      <g id="layer-xaxis"></g>
+      <g id="layer-points"></g>
+      <g id="layer-targets"></g>
     </svg>
   </div>
   <div id="tooltip"></div>
@@ -642,8 +534,27 @@ export function generateInteractiveContextChartHtml(
       stickyAxis.style.height = chartHeight + 'px';
       stickySvg.setAttribute('height', chartHeight);
 
-      let yGridHtml = '';
-      let stickyYGridLabelsHtml = '';
+      const SVG_NS = 'http://www.w3.org/2000/svg';
+      function createSvgEl(tag, attrs) {
+        const el = document.createElementNS(SVG_NS, tag);
+        if (attrs) {
+          Object.keys(attrs).forEach(k => el.setAttribute(k, String(attrs[k])));
+        }
+        return el;
+      }
+
+      const layerYGrid = document.getElementById('layer-ygrid');
+      const layerCheckpoints = document.getElementById('layer-checkpoints');
+      const layerXAxis = document.getElementById('layer-xaxis');
+      const layerPoints = document.getElementById('layer-points');
+      const layerTargets = document.getElementById('layer-targets');
+
+      stickySvg.replaceChildren();
+      layerYGrid.replaceChildren();
+      layerCheckpoints.replaceChildren();
+      layerXAxis.replaceChildren();
+      layerPoints.replaceChildren();
+      layerTargets.replaceChildren();
 
       for (let val = 0; val <= maxVal; val += minorStep) {
         const yPos = getY(val);
@@ -664,18 +575,34 @@ export function generateInteractiveContextChartHtml(
           dashArray = '2 4';
         }
 
-        yGridHtml += '<line x1="' + paddingLeft + '" y1="' + yPos + '" x2="' + (totalWidth - paddingRight) + '" y2="' + yPos + '" stroke="' + strokeColor + '" stroke-width="' + strokeWidth + '" stroke-dasharray="' + dashArray + '"/>';
+        layerYGrid.appendChild(createSvgEl('line', {
+          x1: paddingLeft,
+          y1: yPos,
+          x2: totalWidth - paddingRight,
+          y2: yPos,
+          stroke: strokeColor,
+          'stroke-width': strokeWidth,
+          'stroke-dasharray': dashArray,
+        }));
 
         if (is100k || is10k || val === 0) {
           const labelText = val === 0 ? '0 tok' : (val / 1000) + 'k tok';
           const textColor = is100k ? '#c4b5fd' : (is10k ? '#8b949e' : '#6e7681');
           const fontWeight = is100k ? 'bold' : 'normal';
 
-          stickyYGridLabelsHtml += '<text x="' + (paddingLeft - 12) + '" y="' + (yPos + 4) + '" fill="' + textColor + '" font-size="10" font-weight="' + fontWeight + '" text-anchor="end" font-family="sans-serif">' + labelText + '</text>';
+          const textEl = createSvgEl('text', {
+            x: paddingLeft - 12,
+            y: yPos + 4,
+            fill: textColor,
+            'font-size': '10',
+            'font-weight': fontWeight,
+            'text-anchor': 'end',
+            'font-family': 'sans-serif',
+          });
+          textEl.textContent = labelText;
+          stickySvg.appendChild(textEl);
         }
       }
-
-      stickySvg.innerHTML = stickyYGridLabelsHtml;
 
       currentPositions = pointsData.map((p, idx) => ({
         cx: getX(idx),
@@ -695,11 +622,7 @@ export function generateInteractiveContextChartHtml(
       document.getElementById('output-area').setAttribute('points', outputAreaPolygonCoords);
       document.getElementById('output-line').setAttribute('points', outputPolylineCoords);
 
-      let checkpointsHtml = '';
       let checkpointNum = 0;
-      let xAxisLabelsHtml = '';
-      let dataPointsHtml = '';
-      let interactiveNodesHtml = '';
 
       pointsData.forEach((p, idx) => {
         const cx = currentPositions[idx].cx;
@@ -707,11 +630,22 @@ export function generateInteractiveContextChartHtml(
 
         if (p.isCkpt) {
           checkpointNum++;
-          checkpointsHtml += '<g class="checkpoint-group" data-step="' + p.stepIndex + '">' +
-            '<line x1="' + cx + '" y1="' + paddingTop + '" x2="' + cx + '" y2="' + (chartHeight - paddingBottom) + '" stroke="#ef4444" stroke-width="2" stroke-dasharray="4 4"/>' +
-            '<rect x="' + (cx - 45) + '" y="' + (paddingTop - 25) + '" width="90" height="20" rx="4" fill="#ef4444" opacity="0.9"/>' +
-            '<text x="' + cx + '" y="' + (paddingTop - 11) + '" fill="#ffffff" font-size="11" font-weight="bold" text-anchor="middle" font-family="sans-serif">CHECKPOINT ' + checkpointNum + '</text>' +
-            '</g>';
+          const group = createSvgEl('g', { class: 'checkpoint-group', 'data-step': p.stepIndex });
+          group.appendChild(createSvgEl('line', {
+            x1: cx, y1: paddingTop, x2: cx, y2: chartHeight - paddingBottom,
+            stroke: '#ef4444', 'stroke-width': '2', 'stroke-dasharray': '4 4',
+          }));
+          group.appendChild(createSvgEl('rect', {
+            x: cx - 45, y: paddingTop - 25, width: 90, height: 20, rx: 4,
+            fill: '#ef4444', opacity: '0.9',
+          }));
+          const ckptLabel = createSvgEl('text', {
+            x: cx, y: paddingTop - 11, fill: '#ffffff', 'font-size': '11',
+            'font-weight': 'bold', 'text-anchor': 'middle', 'font-family': 'sans-serif',
+          });
+          ckptLabel.textContent = 'CHECKPOINT ' + checkpointNum;
+          group.appendChild(ckptLabel);
+          layerCheckpoints.appendChild(group);
         }
 
         let fillColor = '#6366f1';
@@ -730,9 +664,13 @@ export function generateInteractiveContextChartHtml(
           pointClass = 'point-checkpoint';
         }
 
-        dataPointsHtml += '<circle class="' + pointClass + '" cx="' + cx + '" cy="' + cy + '" r="' + radius + '" fill="' + fillColor + '" stroke="#161b22" stroke-width="1.5"/>';
+        layerPoints.appendChild(createSvgEl('circle', {
+          class: pointClass, cx, cy, r: radius, fill: fillColor, stroke: '#161b22', 'stroke-width': '1.5',
+        }));
 
-        interactiveNodesHtml += '<circle class="' + hitClass + '" cx="' + cx + '" cy="' + cy + '" r="12" fill="transparent" data-idx="' + idx + '"/>';
+        layerTargets.appendChild(createSvgEl('circle', {
+          class: hitClass, cx, cy, r: 12, fill: 'transparent', 'data-idx': idx,
+        }));
 
         if (idx % 5 === 0 || p.isConv || p.isCkpt || idx === pointsData.length - 1) {
           let labelColor = '#8b949e';
@@ -746,18 +684,29 @@ export function generateInteractiveContextChartHtml(
           }
 
           if (!p.isCkpt) {
-            xAxisLabelsHtml += '<line x1="' + cx + '" y1="' + (cy + 4) + '" x2="' + cx + '" y2="' + (chartHeight - 24) + '" stroke="' + guideColor + '" stroke-dasharray="2 3" stroke-width="1"/>';
+            layerXAxis.appendChild(createSvgEl('line', {
+              x1: cx, y1: cy + 4, x2: cx, y2: chartHeight - 24,
+              stroke: guideColor, 'stroke-dasharray': '2 3', 'stroke-width': '1',
+            }));
           }
 
-          xAxisLabelsHtml += '<text x="' + cx + '" y="' + (chartHeight - 12) + '" fill="' + labelColor + '" font-size="10" text-anchor="middle" font-family="sans-serif">#' + p.stepIndex + '</text>';
+          const xLabel = createSvgEl('text', {
+            x: cx, y: chartHeight - 12, fill: labelColor, 'font-size': '10',
+            'text-anchor': 'middle', 'font-family': 'sans-serif',
+          });
+          xLabel.textContent = '#' + p.stepIndex;
+          layerXAxis.appendChild(xLabel);
         }
       });
 
-      document.getElementById('layer-ygrid').innerHTML = yGridHtml;
-      document.getElementById('layer-checkpoints').innerHTML = checkpointsHtml;
-      document.getElementById('layer-xaxis').innerHTML = xAxisLabelsHtml;
-      document.getElementById('layer-points').innerHTML = dataPointsHtml + '<circle id="pinned-pulse" cx="-100" cy="-100" r="10" fill="none" stroke="#10b981" stroke-width="2.5" style="display:none; pointer-events:none;"><animate attributeName="r" values="8;16;8" dur="1.8s" repeatCount="indefinite"/><animate attributeName="stroke-opacity" values="1;0.2;1" dur="1.8s" repeatCount="indefinite"/></circle>';
-      document.getElementById('layer-targets').innerHTML = interactiveNodesHtml;
+      const pulse = createSvgEl('circle', {
+        id: 'pinned-pulse', cx: '-100', cy: '-100', r: '10',
+        fill: 'none', stroke: '#10b981', 'stroke-width': '2.5',
+        style: 'display:none; pointer-events:none;',
+      });
+      pulse.appendChild(createSvgEl('animate', { attributeName: 'r', values: '8;16;8', dur: '1.8s', repeatCount: 'indefinite' }));
+      pulse.appendChild(createSvgEl('animate', { attributeName: 'stroke-opacity', values: '1;0.2;1', dur: '1.8s', repeatCount: 'indefinite' }));
+      layerPoints.appendChild(pulse);
 
       const badge = document.getElementById('zoom-badge');
       if (badge) {
@@ -813,13 +762,32 @@ export function generateInteractiveContextChartHtml(
           if (p.isCkpt) tagStr += ' (CHECKPOINT)';
           if (p.isConv) tagStr += ' (USER)';
 
-          tooltip.innerHTML =
-            '<div class="title">Step #' + p.stepIndex + ' - ' + tagStr + '</div>' +
-            '<div class="row">Context Window: <span>' + p.context.toLocaleString() + ' tokens</span></div>' +
-            '<div class="row">Cumulative Output: <span>' + (p.outputContext || 0).toLocaleString() + ' tokens</span></div>' +
-            '<div class="row">Step Tokens: <span>' + p.tokens.toLocaleString() + ' tokens</span></div>' +
-            '<div class="row">Source: <span>' + (p.source || 'N/A') + '</span></div>' +
-            '<div class="hint">(Click point to pin & expand full content)</div>';
+          const titleEl = document.createElement('div');
+          titleEl.className = 'title';
+          titleEl.textContent = 'Step #' + p.stepIndex + ' - ' + tagStr;
+
+          const makeRow = (label, value) => {
+            const row = document.createElement('div');
+            row.className = 'row';
+            row.appendChild(document.createTextNode(label + ': '));
+            const span = document.createElement('span');
+            span.textContent = value;
+            row.appendChild(span);
+            return row;
+          };
+
+          const hintEl = document.createElement('div');
+          hintEl.className = 'hint';
+          hintEl.textContent = '(Click point to pin & expand full content)';
+
+          tooltip.replaceChildren(
+            titleEl,
+            makeRow('Context Window', p.context.toLocaleString() + ' tokens'),
+            makeRow('Cumulative Output', (p.outputContext || 0).toLocaleString() + ' tokens'),
+            makeRow('Step Tokens', p.tokens.toLocaleString() + ' tokens'),
+            makeRow('Source', p.source || 'N/A'),
+            hintEl
+          );
 
           tooltip.style.display = 'block';
         });

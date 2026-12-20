@@ -249,4 +249,79 @@ describe("QueryTranscript Unit & Integration Suite", () => {
     });
     assert.ok(res.text.includes("src/index.ts"));
   });
+
+  it("matches canonical turnIndex when Turn 1 is undone", async () => {
+    const undoneSessionId = "sess-query-undone-1";
+    store.saveSession(
+      {
+        id: undoneSessionId,
+        title: "Undone Turn Session",
+        adapter: "antigravity",
+        projectPath: "d:/Projects/chronicle-mcp",
+        firstPrompt: "First undone turn",
+        createdAt: 3000,
+        lastActiveAt: 4000,
+      },
+      [
+        {
+          turnIndex: 1,
+          userPrompt: "First undone turn",
+          assistantResponse: "Undone response",
+          turnText: "First undone turn Undone response",
+          isUndone: true,
+          createdAt: 3000,
+        },
+        {
+          turnIndex: 2,
+          userPrompt: "Second active turn",
+          assistantResponse: "Active response",
+          turnText: "Second active turn Active response",
+          isUndone: false,
+          createdAt: 3500,
+        },
+      ],
+      [
+        {
+          stepIndex: 1,
+          turnIndex: 2,
+          stepOrder: 1,
+          category: "system",
+          type: "CHECKPOINT",
+          status: "DONE",
+          content: "Compaction summary payload",
+          isUndone: false,
+          createdAt: 3600,
+        },
+      ],
+    );
+
+    const res = await queryTranscript({
+      sessionId: undoneSessionId,
+      turnIndex: 2,
+      detailLevel: "compact",
+    });
+    assert.ok(res.text.includes("### [Turn 2]"));
+    assert.ok(res.text.includes("Second active turn"));
+  });
+
+  it("omits Executions block in compact dialogue-only mode and renders system_events in full mode", async () => {
+    const dialogueOnly = await queryTranscript({
+      sessionId: "sess-query-test-1",
+      turnIndex: 1,
+      detailLevel: "compact",
+      include: ["dialogue"],
+    });
+    assert.ok(!dialogueOnly.text.includes("**Executions**:"));
+    assert.ok(!dialogueOnly.text.includes("[user]"));
+    assert.ok(!dialogueOnly.text.includes("[agent]"));
+
+    const sysRes = await queryTranscript({
+      sessionId: "sess-query-undone-1",
+      turnIndex: 2,
+      detailLevel: "full",
+      include: ["system_events"],
+    });
+    assert.ok(sysRes.text.includes("System Event: CHECKPOINT"));
+    assert.ok(sysRes.text.includes("Compaction summary payload"));
+  });
 });

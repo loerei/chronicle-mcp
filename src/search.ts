@@ -18,7 +18,6 @@ export {
   type TranscriptDetailLevel,
 } from "./search/hybrid.js";
 export {
-  getSessionDetailsFromDb,
   normalizeDetailLevel,
   type QueryTranscriptResult,
   queryTranscript,

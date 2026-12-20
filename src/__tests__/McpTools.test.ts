@@ -2,15 +2,18 @@ import assert from "node:assert";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, beforeEach, describe, it } from "vitest";
 import { AntigravityAdapter, getAntigravityAdapter, setAntigravityAdapter } from "../adapters/antigravity/index.js";
 import { ADAPTERS, formatSessionLink, getSessionArtifactDir } from "../adapters/index.js";
 import type { SessionData, StepData, TurnData } from "../adapters/types.js";
+import { loadConfig } from "../config.js";
 import { SqliteHistoryStore, setStore } from "../db.js";
 import { type EmbeddingClient, getEmbeddingClient, setEmbeddingClient } from "../embeddings.js";
 import { handleChronicleGuide } from "../guide.js";
 import {
-  getMcpToolDefinitions,
+  createChronicleServer,
   handleCallToolRequest,
   handleGetSessionArtifacts,
   handleGetSessionBenchmarks,
@@ -20,8 +23,6 @@ import {
   handleOutputWrite,
   handleQueryTranscript,
   handleSearchHistory,
-  isProgressiveDisclosureEnabled,
-  resetKillswitchState,
 } from "../index.js";
 import { MockEmbeddingClient } from "./doubles/MockEmbeddingClient.js";
 
@@ -268,20 +269,35 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
     );
   }
 
-  it("1. should validate all 9 MCP tool schemas in getMcpToolDefinitions", () => {
-    const tools = getMcpToolDefinitions();
-    const toolNames = tools.map((t) => t.name);
+  it("1. should validate all 9 MCP tool schemas from createChronicleServer", async () => {
+    const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
+    const mcpServer = createChronicleServer(loadConfig([], {}), {
+      store,
+      adapters: [],
+      embeddingClient: new MockEmbeddingClient(),
+      closeStore: () => {},
+    });
+    const client = new Client({ name: "tools-test-client", version: "1.0.0" });
+    await mcpServer.connect(sTrans);
+    await client.connect(cTrans);
+    try {
+      const { tools } = await client.listTools();
+      const toolNames = tools.map((t) => t.name);
 
-    assert.strictEqual(tools.length, 9);
-    assert.ok(toolNames.includes("chronicle_guide"));
-    assert.ok(toolNames.includes("list_sessions"));
-    assert.ok(toolNames.includes("get_session_relationship"));
-    assert.ok(toolNames.includes("query_transcript"));
-    assert.ok(toolNames.includes("get_session_artifacts"));
-    assert.ok(toolNames.includes("search_history"));
-    assert.ok(toolNames.includes("get_tool_usage_stats"));
-    assert.ok(toolNames.includes("get_session_benchmarks"));
-    assert.ok(toolNames.includes("sync_history"));
+      assert.strictEqual(tools.length, 9);
+      assert.ok(toolNames.includes("chronicle_guide"));
+      assert.ok(toolNames.includes("list_sessions"));
+      assert.ok(toolNames.includes("get_session_relationship"));
+      assert.ok(toolNames.includes("query_transcript"));
+      assert.ok(toolNames.includes("get_session_artifacts"));
+      assert.ok(toolNames.includes("search_history"));
+      assert.ok(toolNames.includes("get_tool_usage_stats"));
+      assert.ok(toolNames.includes("get_session_benchmarks"));
+      assert.ok(toolNames.includes("sync_history"));
+    } finally {
+      await client.close();
+      await mcpServer.close();
+    }
   });
 
   it("2. should list sessions with adapter, parentId, role, hasErrors, and pagination filters", async () => {
@@ -614,8 +630,8 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
   it("11. should return compact 1-line markdown by default in handleSearchHistory with zero-match text and token savings", async () => {
     populateSampleData();
 
-    // 1. Default format: markdown
-    const res = await handleSearchHistory({ query: "benchmark" });
+    // 1. Default format: markdown (scope: "all" because sample fixture lives at d:/projects/my-app)
+    const res = await handleSearchHistory({ query: "benchmark", scope: "all" });
     const text = res.content[0].text;
     assert.ok(text.startsWith('# Search Results for "benchmark"'));
     assert.ok(text.includes('1. [root-ses:T2] (role:Architect) - "Run benchmark tests"'));
@@ -644,6 +660,7 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
     // 1. format: json, detailLevel: compact
     const resCompact = await handleSearchHistory({
       query: "benchmark",
+      scope: "all",
       format: "json",
       detailLevel: "compact",
     });
@@ -662,6 +679,7 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
     // 2. Custom fields projection
     const resProjected = await handleSearchHistory({
       query: "benchmark",
+      scope: "all",
       format: "json",
       fields: ["id", "turnIndex", "snippet"],
       limit: 1,
@@ -685,6 +703,7 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
     const validOutputFile = path.join(tempDir, "search_results.md");
     const resValid = await handleSearchHistory({
       query: "benchmark",
+      scope: "all",
       output: validOutputFile,
     });
     assert.ok(!resValid.isError);
@@ -801,29 +820,43 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
   });
 
   it("17. should advertise progressive disclosure parameters across tool definitions and chronicle_guide", async () => {
-    // 1. Tool definitions schema validation
-    const defs = getMcpToolDefinitions();
-    const searchDef = defs.find((t) => t.name === "search_history");
-    assert.ok(searchDef);
-    assert.ok(searchDef.inputSchema.properties.format);
-    assert.ok(searchDef.inputSchema.properties.detailLevel);
-    assert.ok(searchDef.inputSchema.properties.fields);
-    assert.ok(searchDef.inputSchema.properties.maxSnippetChars);
-    assert.ok(searchDef.inputSchema.properties.output);
+    const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
+    const mcpServer = createChronicleServer(loadConfig([], {}), {
+      store,
+      adapters: [],
+      embeddingClient: new MockEmbeddingClient(),
+      closeStore: () => {},
+    });
+    const client = new Client({ name: "tools-pd-client", version: "1.0.0" });
+    await mcpServer.connect(sTrans);
+    await client.connect(cTrans);
+    try {
+      const { tools: defs } = await client.listTools();
+      const searchDef = defs.find((t) => t.name === "search_history");
+      assert.ok(searchDef);
+      assert.ok(searchDef.inputSchema.properties?.format);
+      assert.ok(searchDef.inputSchema.properties?.detailLevel);
+      assert.ok(searchDef.inputSchema.properties?.fields);
+      assert.ok(searchDef.inputSchema.properties?.maxSnippetChars);
+      assert.ok(searchDef.inputSchema.properties?.output);
 
-    const listDef = defs.find((t) => t.name === "list_sessions");
-    assert.ok(listDef);
-    assert.ok(listDef.inputSchema.properties.format);
-    assert.ok(listDef.inputSchema.properties.detailLevel);
-    assert.ok(listDef.inputSchema.properties.fields);
-    assert.ok(listDef.inputSchema.properties.limit);
-    assert.ok(listDef.inputSchema.properties.output);
+      const listDef = defs.find((t) => t.name === "list_sessions");
+      assert.ok(listDef);
+      assert.ok(listDef.inputSchema.properties?.format);
+      assert.ok(listDef.inputSchema.properties?.detailLevel);
+      assert.ok(listDef.inputSchema.properties?.fields);
+      assert.ok(listDef.inputSchema.properties?.limit);
+      assert.ok(listDef.inputSchema.properties?.output);
 
-    const statsDef = defs.find((t) => t.name === "get_tool_usage_stats");
-    assert.ok(statsDef);
-    assert.ok(statsDef.inputSchema.properties.format);
-    assert.ok(statsDef.inputSchema.properties.limit);
-    assert.ok(statsDef.inputSchema.properties.output);
+      const statsDef = defs.find((t) => t.name === "get_tool_usage_stats");
+      assert.ok(statsDef);
+      assert.ok(statsDef.inputSchema.properties?.format);
+      assert.ok(statsDef.inputSchema.properties?.limit);
+      assert.ok(statsDef.inputSchema.properties?.output);
+    } finally {
+      await client.close();
+      await mcpServer.close();
+    }
 
     // 2. Guide content validation
     const guideRes = handleChronicleGuide();
@@ -832,48 +865,6 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
     assert.ok(parsed.content.includes("Session ID Prefix Resolution"));
     assert.ok(parsed.content.includes("Parameter Bounds & Validation"));
     assert.ok(parsed.content.includes("Empty State Protocols"));
-  });
-
-  it("18. should support operational killswitch CHRONICLE_PROGRESSIVE_DISCLOSURE_ENABLED=false with stderr notice", async () => {
-    populateSampleData();
-
-    const origEnv = process.env.CHRONICLE_PROGRESSIVE_DISCLOSURE_ENABLED;
-    resetKillswitchState();
-
-    try {
-      // Test falsy variants
-      for (const falsyVal of ["false", "0", "off", "no"]) {
-        process.env.CHRONICLE_PROGRESSIVE_DISCLOSURE_ENABLED = falsyVal;
-        assert.strictEqual(isProgressiveDisclosureEnabled(), false);
-      }
-
-      // Reverting search_history default to full JSON
-      process.env.CHRONICLE_PROGRESSIVE_DISCLOSURE_ENABLED = "false";
-      const searchRes = await handleSearchHistory({ query: "benchmark" });
-      const searchData = JSON.parse(searchRes.content[0].text);
-      assert.ok(Array.isArray(searchData));
-      assert.ok(searchData.length > 0);
-      // Full detail has matchedUserPrompt and matchedAssistantSnippet
-      assert.ok(searchData[0].matchedUserPrompt !== undefined);
-
-      // Reverting list_sessions default to full JSON
-      const listRes = await handleListSessions({});
-      const listData = JSON.parse(listRes.content[0].text);
-      assert.ok(Array.isArray(listData));
-      assert.ok(listData.length > 0);
-      assert.ok(listData[0].created_at !== undefined);
-
-      // Explicit format: "markdown" is still respected
-      const explicitMd = await handleListSessions({ format: "markdown" });
-      assert.ok(explicitMd.content[0].text.startsWith("# Indexed Sessions"));
-    } finally {
-      if (origEnv !== undefined) {
-        process.env.CHRONICLE_PROGRESSIVE_DISCLOSURE_ENABLED = origEnv;
-      } else {
-        delete process.env.CHRONICLE_PROGRESSIVE_DISCLOSURE_ENABLED;
-      }
-      resetKillswitchState();
-    }
   });
 
   it("19. should validate >= 80% token reduction for 20+ realistic search results in compact markdown vs full JSON", async () => {
@@ -1028,18 +1019,7 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
   it("should resolve session links and artifacts through adapter capabilities without brainBaseDir override", async () => {
     populateSampleData();
 
-    const expectedBrainPrefix = `file:///${brainDir.replaceAll("\\", "/")}`;
-    const detailsRes = await handleCallToolRequest("get_session_details", {
-      sessionId: "child-sess-1",
-    });
-    const detailsText = detailsRes.content[0].text;
-    assert.ok(detailsText.includes(`[Root Architecture Session](${expectedBrainPrefix}/root-sess-1)`));
-
-    const rootDetailsRes = await handleCallToolRequest("get_session_details", {
-      sessionId: "root-sess-1",
-    });
-    assert.ok(rootDetailsRes.content[0].text.includes(`[Subagent Test Runner](${expectedBrainPrefix}/child-sess-1)`));
-
+    const expectedBrainPrefix = `file:///${fs.realpathSync(brainDir).replaceAll("\\", "/")}`;
     const artifactsRes = await handleGetSessionArtifacts({
       sessionId: "root-sess-1",
       includeSubtree: true,

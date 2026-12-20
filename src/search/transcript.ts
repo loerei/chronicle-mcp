@@ -1,5 +1,3 @@
-import fs from "node:fs";
-import path from "node:path";
 import { checkMessageDeliveryForSession } from "../adapters/index.js";
 import type {
   SessionData,
@@ -8,7 +6,10 @@ import type {
   TranscriptDetailLevel,
   TurnData,
 } from "../adapters/types.js";
+import type { AppConfig } from "../config.js";
 import { getStore } from "../db.js";
+import { writeConfinedOutput } from "../output.js";
+import { wrapMarkdownFence } from "../presentation.js";
 import { tryFormatPayload } from "./hybrid.js";
 
 export interface ToolFilterOptions {
@@ -36,6 +37,7 @@ export interface TranscriptQueryOptions {
   includeUndone?: boolean;
   maxResultChars?: number;
   output?: string;
+  config?: AppConfig;
 }
 
 export interface QueryTranscriptResult {
@@ -43,6 +45,7 @@ export interface QueryTranscriptResult {
   raw?: any;
   truncated: boolean;
   charCount: number;
+  isError?: boolean;
 }
 
 export interface ResolvedDetailLevels {
@@ -124,10 +127,10 @@ function formatFullExecutionStep(
     sections.push(`**File**: \`${step.filePath}\``);
   }
   if (step.toolArgs) {
-    sections.push(`**Arguments**:\n\`\`\`json\n${tryFormatPayload(step.toolArgs, maxResultChars)}\n\`\`\``);
+    sections.push(`**Arguments**:\n${wrapMarkdownFence(tryFormatPayload(step.toolArgs, maxResultChars), "json")}`);
   }
   if (step.toolResult) {
-    sections.push(`**Result**:\n\`\`\`\n${tryFormatPayload(step.toolResult, maxResultChars)}\n\`\`\``);
+    sections.push(`**Result**:\n${wrapMarkdownFence(tryFormatPayload(step.toolResult, maxResultChars))}`);
   }
   if (step.toolName === "send_message" && step.toolArgs) {
     let recipientId = "";
@@ -299,10 +302,10 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
       } else {
         slicedTurns = [];
       }
-    } else if (options.turnIndex <= T) {
-      slicedTurns = [allTurns[options.turnIndex - 1]];
+    } else if (options.includeSubtree === true) {
+      slicedTurns = options.turnIndex <= T ? [allTurns[options.turnIndex - 1]] : [];
     } else {
-      slicedTurns = [];
+      slicedTurns = allTurns.filter((t) => t.localTurnIndex === options.turnIndex);
     }
   } else if (options.lastTurns !== undefined) {
     if (options.lastTurns <= 0) {
@@ -311,19 +314,37 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
       slicedTurns = allTurns.slice(-Math.min(T, options.lastTurns));
     }
   } else if (options.startTurn !== undefined || options.endTurn !== undefined) {
-    let start = 1;
-    if (options.startTurn !== undefined) {
-      start = options.startTurn < 0 ? Math.max(1, T + 1 + options.startTurn) : Math.max(1, options.startTurn);
-    }
-    let end = T;
-    if (options.endTurn !== undefined) {
-      end = options.endTurn < 0 ? Math.min(T, Math.max(1, T + 1 + options.endTurn)) : Math.min(T, options.endTurn);
-    }
+    if (options.includeSubtree === true) {
+      let start = 1;
+      if (options.startTurn !== undefined) {
+        start = options.startTurn < 0 ? Math.max(1, T + 1 + options.startTurn) : Math.max(1, options.startTurn);
+      }
+      let end = T;
+      if (options.endTurn !== undefined) {
+        end = options.endTurn < 0 ? Math.min(T, Math.max(1, T + 1 + options.endTurn)) : Math.min(T, options.endTurn);
+      }
 
-    if (start <= end) {
-      slicedTurns = allTurns.slice(start - 1, end);
+      if (start <= end) {
+        slicedTurns = allTurns.slice(start - 1, end);
+      } else {
+        slicedTurns = [];
+      }
     } else {
-      slicedTurns = [];
+      const maxCanonical = Math.max(...allTurns.map((t) => t.localTurnIndex));
+      let start = 1;
+      if (options.startTurn !== undefined) {
+        start = options.startTurn < 0 ? Math.max(1, T + 1 + options.startTurn) : Math.max(1, options.startTurn);
+      }
+      let end = maxCanonical;
+      if (options.endTurn !== undefined) {
+        end = options.endTurn < 0 ? Math.max(1, T + 1 + options.endTurn) : options.endTurn;
+      }
+
+      if (start <= end) {
+        slicedTurns = allTurns.filter((t) => t.localTurnIndex >= start && t.localTurnIndex <= end);
+      } else {
+        slicedTurns = [];
+      }
     }
   } else if (!hasExplicitSlicing && !isExplicitFullOrDiskExport && T > 100) {
     slicedTurns = allTurns.slice(-100);
@@ -349,6 +370,7 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
   const needsStepPayloads =
     resolvedDetail.executions === "full" ||
     (hasThinking && resolvedDetail.thinking === "full") ||
+    (hasSystem && resolvedDetail.system === "full") ||
     Boolean(options.output?.endsWith(".json"));
 
   const loadedStepsMap = new Map<string, Map<number, StepData[]>>();
@@ -374,9 +396,9 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
   }
 
   for (const turn of slicedTurns) {
-    const unifiedIndex = turn.unifiedTurnIndex;
+    const displayTurnIndex = options.includeSubtree === true ? turn.unifiedTurnIndex : turn.localTurnIndex;
 
-    let header = `### [Turn ${unifiedIndex}]`;
+    let header = `### [Turn ${displayTurnIndex}]`;
     if (options.includeSubtree === true || turn.sessionId !== targetSessionId) {
       const roleStr = turn.role ? `Role: ${turn.role}, ` : "";
       header += ` (${roleStr}Session: ${turn.sessionId}, Local Turn: ${turn.localTurnIndex})`;
@@ -427,7 +449,11 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
       return true;
     });
 
-    // Render Executions / Thinking
+    // Render Executions / Thinking / System Events
+    const execOnlySteps = turnSteps.filter(
+      (step): step is Extract<StepData, { category: "execution" } | { category?: undefined }> =>
+        step.category === "execution" || (step.category === undefined && Boolean(step.toolName)),
+    );
     if (resolvedDetail.executions === "full") {
       for (const step of turnSteps) {
         const thinkingText = step.category === "agent" || step.category === undefined ? step.thinking : undefined;
@@ -440,7 +466,11 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
           outputSections.push(`> [!NOTE] Thinking\n> ${thinkingText.replaceAll("\n", "\n> ")}`);
         }
 
-        if (step.category === "execution" || (step.category === undefined && step.toolName)) {
+        if (step.category === "system" && hasSystem && resolvedDetail.system === "full") {
+          const sysType = step.type || "SYSTEM";
+          const sysBody = step.content ? `\n> ${step.content.replaceAll("\n", "\n> ")}` : "";
+          outputSections.push(`> [!NOTE] System Event: ${sysType}${sysBody}`);
+        } else if (step.category === "execution" || (step.category === undefined && step.toolName)) {
           outputSections.push(...formatFullExecutionStep(step, maxResultChars, store));
         }
       }
@@ -454,15 +484,14 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
         }
       }
 
-      if (turnSteps.length > 0) {
+      if (hasExecutions && execOnlySteps.length > 0) {
         outputSections.push("**Executions**:");
-        for (const step of turnSteps) {
-          const isExecLike = step.category === "execution" || step.category === undefined;
-          const sName = isExecLike && step.serverName ? `${step.serverName}/` : "";
-          const tName = (isExecLike ? step.toolName : undefined) || step.category;
-          const target = isExecLike && step.filePath ? ` \`${step.filePath}\`` : "";
-          const dur = isExecLike && step.toolDurationMs !== undefined ? ` (${step.toolDurationMs}ms)` : "";
-          const err = isExecLike && step.errorMessage ? ` - ERROR: ${step.errorMessage.slice(0, 100)}` : "";
+        for (const step of execOnlySteps) {
+          const sName = step.serverName ? `${step.serverName}/` : "";
+          const tName = step.toolName || "execution";
+          const target = step.filePath ? ` \`${step.filePath}\`` : "";
+          const dur = step.toolDurationMs !== undefined ? ` (${step.toolDurationMs}ms)` : "";
+          const err = step.errorMessage ? ` - ERROR: ${step.errorMessage.slice(0, 100)}` : "";
           outputSections.push(`- [${sName}${tName}]${target} - ${step.status}${dur}${err}`);
         }
       }
@@ -486,25 +515,14 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
 
   const formattedText = outputSections.join("\n").trim();
 
-  // Export to disk if output option specified
+  // Export to disk if output option specified (routed through confined output writer)
   if (options.output) {
-    try {
-      const rawPath = options.output;
-      let targetPath = path.resolve(rawPath);
+    const sanitizedId = (targetSessionId || "query").replace(/[^a-zA-Z0-9_-]/g, "_");
+    const isJson = options.output.trim().toLowerCase().endsWith(".json");
+    const defaultFilename = `transcript_${sanitizedId}_${Date.now()}${isJson ? ".json" : ".md"}`;
 
-      const isDir = (fs.existsSync(targetPath) && fs.statSync(targetPath).isDirectory()) || !path.extname(targetPath);
-
-      if (isDir) {
-        const sanitizedId = (targetSessionId || "query").replace(/[^a-zA-Z0-9_-]/g, "_");
-        const ext = rawPath.endsWith(".json") ? ".json" : ".md";
-        fs.mkdirSync(targetPath, { recursive: true });
-        targetPath = path.join(targetPath, `transcript_${sanitizedId}_${Date.now()}${ext}`);
-      } else {
-        fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-      }
-
-      if (targetPath.endsWith(".json")) {
-        const exportData = {
+    const exportPayload = isJson
+      ? {
           sessionId: targetSessionId,
           includeSubtree: options.includeSubtree,
           detailLevel: options.detailLevel || "compact",
@@ -519,24 +537,28 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
             assistantResponse: t.assistantResponse,
             steps: loadedStepsMap.get(t.sessionId)?.get(t.localTurnIndex) || [],
           })),
-        };
-        fs.writeFileSync(targetPath, JSON.stringify(exportData, null, 2), "utf8");
-      } else {
-        fs.writeFileSync(targetPath, formattedText, "utf8");
-      }
+        }
+      : formattedText;
 
+    const writeResult = writeConfinedOutput(exportPayload, options.output, defaultFilename, {
+      config: options.config,
+      tool: "query_transcript",
+    });
+
+    if (!writeResult.ok) {
       return {
-        text: `Transcript successfully exported to: ${targetPath} (${formattedText.length} characters)`,
-        truncated: false,
-        charCount: formattedText.length,
-      };
-    } catch (err: any) {
-      return {
-        text: `Error exporting transcript: ${err?.message || String(err)}`,
+        text: writeResult.error,
         truncated: false,
         charCount: 0,
+        isError: true,
       };
     }
+
+    return {
+      text: `Transcript successfully exported to: ${writeResult.targetPath} (${formattedText.length} characters)`,
+      truncated: false,
+      charCount: formattedText.length,
+    };
   }
 
   return {
@@ -544,95 +566,5 @@ export async function queryTranscript(options: TranscriptQueryOptions = {}): Pro
     raw: slicedTurns,
     truncated: false,
     charCount: formattedText.length,
-  };
-}
-
-export async function getSessionDetailsFromDb(
-  sessionId: string,
-  options: {
-    includeToolCalls?: boolean;
-    includeCallResults?: boolean;
-    startStep?: number;
-    endStep?: number;
-    excludeContent?: boolean;
-    conversationStepsOnly?: boolean;
-    reverseSteps?: boolean;
-    startConversationStep?: number;
-    endConversationStep?: number;
-    includeUndone?: boolean;
-  } = {},
-): Promise<any> {
-  const store = getStore();
-  const session = store.getSession(sessionId);
-  if (!session) return null;
-
-  const includeSteps = !!(options.includeToolCalls || options.includeCallResults || options.conversationStepsOnly);
-  let fetchedSteps = includeSteps
-    ? store.getSteps(session.id, {
-        includeUndone: options.includeUndone,
-        includePayloads: !options.excludeContent,
-      })
-    : [];
-
-  const { startStep, endStep, startConversationStep, endConversationStep } = options;
-  if (startStep !== undefined) {
-    fetchedSteps = fetchedSteps.filter((s) => s.stepIndex >= startStep);
-  }
-  if (endStep !== undefined) {
-    fetchedSteps = fetchedSteps.filter((s) => s.stepIndex <= endStep);
-  }
-  if (options.conversationStepsOnly) {
-    fetchedSteps = fetchedSteps.filter((s) => s.category === "user" || s.category === "agent");
-  }
-
-  const dbChunks: Array<{ step_index: number; chunk_text: string }> = [];
-
-  // Query all steps (without payloads) for this session to build the absolute conversation_step_index mapping
-  const allConvSteps = store.getSteps(session.id, {
-    includeUndone: options.includeUndone,
-    includePayloads: false,
-  });
-  const sortedConvSteps = [...allConvSteps].sort((a, b) => a.stepIndex - b.stepIndex);
-  const convStepIndexMap = new Map<number, number>();
-  sortedConvSteps.forEach((step, idx) => {
-    convStepIndexMap.set(step.stepIndex, idx + 1);
-  });
-
-  if (startConversationStep !== undefined) {
-    fetchedSteps = fetchedSteps.filter((s) => (convStepIndexMap.get(s.stepIndex) ?? 0) >= startConversationStep);
-  }
-  if (endConversationStep !== undefined) {
-    fetchedSteps = fetchedSteps.filter(
-      (s) => (convStepIndexMap.get(s.stepIndex) ?? Number.MAX_SAFE_INTEGER) <= endConversationStep,
-    );
-  }
-  if (options.reverseSteps) {
-    fetchedSteps = [...fetchedSteps].reverse();
-  }
-
-  const dbSteps = fetchedSteps.map((s) => ({
-    step_index: s.stepIndex,
-    type: s.type,
-    source: s.source,
-    status: s.status,
-    content: s.category !== "execution" ? s.content : undefined,
-    thinking: s.category === "agent" || s.category === undefined ? s.thinking : undefined,
-    tool_calls: s.toolCalls,
-    created_at: s.createdAt,
-    is_undone: Boolean(s.isUndone || (s as any).is_undone),
-    conversation_step_index: convStepIndexMap.get(s.stepIndex) ?? null,
-  }));
-
-  return {
-    id: session.id,
-    adapter: session.adapter,
-    title: session.title,
-    project_path: session.projectPath,
-    created_at: session.createdAt,
-    first_prompt: session.firstPrompt,
-    second_prompt: session.secondPrompt,
-    parent_id: session.parentId || null,
-    chunks: dbChunks,
-    steps: dbSteps,
   };
 }

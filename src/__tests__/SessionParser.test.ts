@@ -9,9 +9,10 @@ import { CursorAdapter } from "../adapters/cursor/index.js";
 import { parseCursorComposer } from "../adapters/cursor/parser.js";
 import { ADAPTERS, type DiscoverSessionsOptions, type HistoryAdapter } from "../adapters/index.js";
 import { cleanUserRequest, estimateTokensFromText as countTokens } from "../adapters/utils.js";
+import { loadConfig } from "../config.js";
 import { SqliteHistoryStore, setStore } from "../db.js";
 import { type EmbeddingClient, getEmbeddingClient, setEmbeddingClient } from "../embeddings.js";
-import { syncHistory, syncSingleSession } from "../index.js";
+import { resetConfig, setConfig, syncHistory, syncSingleSession } from "../index.js";
 import { MockEmbeddingClient } from "./doubles/MockEmbeddingClient.js";
 
 describe("SessionParser Tests (2-Layer Architecture)", () => {
@@ -1174,9 +1175,8 @@ Always write clean code
       ADAPTERS.splice(0, ADAPTERS.length, stubAdapter);
 
       try {
-        // 1. Baseline: both env vars unset -> stat-cache fast path is active
-        delete process.env.CHRONICLE_FORCE_FULL_SYNC;
-        delete process.env.CHRONICLE_DISABLE_STAT_CACHE;
+        // 1. Baseline: both config flags false -> stat-cache fast path is active
+        setConfig(loadConfig([], {}));
 
         await syncHistory(false);
         assert.strictEqual(getSessionLogStatsCalls, 1);
@@ -1188,8 +1188,7 @@ Always write clean code
         // 2. CHRONICLE_FORCE_FULL_SYNC=true -> bypasses stat-cache fast path
         getSessionLogStatsCalls = 0;
         capturedCalls.length = 0;
-        process.env.CHRONICLE_FORCE_FULL_SYNC = "true";
-        delete process.env.CHRONICLE_DISABLE_STAT_CACHE;
+        setConfig(loadConfig([], { CHRONICLE_FORCE_FULL_SYNC: "true" }));
 
         await syncHistory(false);
         assert.strictEqual(getSessionLogStatsCalls, 0);
@@ -1200,8 +1199,7 @@ Always write clean code
         // 3. CHRONICLE_DISABLE_STAT_CACHE=true -> bypasses stat-cache fast path
         getSessionLogStatsCalls = 0;
         capturedCalls.length = 0;
-        delete process.env.CHRONICLE_FORCE_FULL_SYNC;
-        process.env.CHRONICLE_DISABLE_STAT_CACHE = "true";
+        setConfig(loadConfig([], { CHRONICLE_DISABLE_STAT_CACHE: "true" }));
 
         await syncHistory(false);
         assert.strictEqual(getSessionLogStatsCalls, 0);
@@ -1209,6 +1207,7 @@ Always write clean code
         assert.strictEqual(capturedCalls[0]?.force, true);
         assert.strictEqual(capturedCalls[0]?.cachedStats, undefined);
       } finally {
+        resetConfig();
         ADAPTERS.splice(0, ADAPTERS.length, ...originalAdapters);
         setStore(null as unknown as SqliteHistoryStore);
         stubStore.close();

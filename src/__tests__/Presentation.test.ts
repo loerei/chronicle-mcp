@@ -89,7 +89,7 @@ describe("Presentation Layer Tests", () => {
     });
 
     it("formats sessions into compact 1-line numbered markdown with error badge pluralization", () => {
-      const mockSessions: (SessionData & Record<string, any>)[] = [
+      const mockSessions: SessionData[] = [
         {
           id: "105081dd-a4e8-4b79-983e-267df2d178ab",
           adapter: "antigravity",
@@ -105,10 +105,10 @@ describe("Presentation Layer Tests", () => {
           id: "829fc62c-4705-4dce-99dc-2dfd4a8592b9",
           adapter: "antigravity",
           title: "Single Error Session",
-          project_path: "d:/Projects/chronicle-mcp",
-          total_turns: 10,
-          total_steps: 40,
-          error_count: 1,
+          projectPath: "d:/Projects/chronicle-mcp",
+          totalTurns: 10,
+          totalSteps: 40,
+          errorCount: 1,
           createdAt: 1700001000,
           firstPrompt: "init",
         },
@@ -321,6 +321,108 @@ describe("Presentation Layer Tests", () => {
 
       projected[0].title = "Mutated";
       assert.equal(source.title, "Original");
+    });
+  });
+
+  describe("formatRelationshipTreeMarkdown & formatSessionBenchmarksMarkdown", () => {
+    it("renders relationship tree and benchmark markdown from presentation.ts", async () => {
+      const { formatRelationshipTreeMarkdown, formatSessionBenchmarksMarkdown } = await import("../presentation.js");
+      const relMd = formatRelationshipTreeMarkdown({
+        sessionId: "root-12345678",
+        rootSessionId: "root-12345678",
+        current: {
+          id: "root-12345678",
+          adapter: "antigravity",
+          title: "Root session",
+          createdAt: 1000,
+          totalTurns: 2,
+          lifecycle: { status: "completed", hasTurnCompletion: true },
+        },
+        parent: null,
+        ancestors: [],
+        children: [
+          {
+            id: "child-abcdef12",
+            adapter: "antigravity",
+            title: "Child worker",
+            role: "researcher",
+            createdAt: 1100,
+            totalTurns: 1,
+            lifecycle: { status: "completed", hasTurnCompletion: true },
+            children: [],
+          },
+        ],
+        siblings: [],
+      });
+      assert.ok(relMd.includes("# Session Hierarchy for `root-12345678`"));
+      assert.ok(relMd.includes("[CURRENT / ROOT]"));
+      assert.ok(relMd.includes("[researcher]"));
+
+      const benchMd = formatSessionBenchmarksMarkdown(
+        [
+          {
+            sessionId: "sess-11112222",
+            title: "Alpha Session",
+            totalSteps: 10,
+            toolCallsCount: 4,
+            durationMs: 2500,
+            cumulativeInputTokens: 1000,
+            cacheHitTokens: 600,
+            cacheMissTokens: 400,
+            cacheHitRate: 60,
+            estimatedCostSavings: 54,
+            peakContextSize: 500,
+            currentContextSize: 300,
+            checkpointsCount: 1,
+            estimatedOutputTokens: 200,
+            errorStepsCount: 0,
+            hasDetailedSteps: true,
+          },
+        ],
+        { groups: [{ name: "Variant A", sessionIds: ["sess-11112222"] }] },
+      );
+      assert.ok(benchMd.includes("## Group Comparison"));
+      assert.ok(benchMd.includes("**Variant A** (1 sessions)"));
+      assert.ok(benchMd.includes("54.0%"));
+    });
+
+    it("renders multi-level ancestor/sibling and parent/sibling relationship trees", async () => {
+      const { formatRelationshipTreeMarkdown } = await import("../presentation.js");
+      const baseNode = (id: string, title: string) => ({
+        id,
+        adapter: "antigravity",
+        title,
+        createdAt: 1000,
+        totalTurns: 1,
+        lifecycle: { status: "completed" as const, hasTurnCompletion: true as const },
+      });
+
+      const withAncestors = formatRelationshipTreeMarkdown({
+        sessionId: "curr-11111111",
+        rootSessionId: "root-00000000",
+        current: baseNode("curr-11111111", "Current"),
+        parent: baseNode("par-22222222", "Parent"),
+        ancestors: [baseNode("root-00000000", "Root"), baseNode("par-22222222", "Parent")],
+        children: [{ ...baseNode("kid-33333333", "Child"), children: [] }],
+        siblings: [baseNode("sib-44444444", "Sibling")],
+      });
+      assert.ok(withAncestors.includes("[ROOT]"));
+      assert.ok(withAncestors.includes("[ANCESTOR]"));
+      assert.ok(withAncestors.includes("[CURRENT]"));
+      assert.ok(withAncestors.includes("[SIBLING]"));
+
+      const withParentOnly = formatRelationshipTreeMarkdown({
+        sessionId: "curr-11111111",
+        rootSessionId: "par-22222222",
+        current: baseNode("curr-11111111", "Current"),
+        parent: baseNode("par-22222222", "Parent"),
+        ancestors: [],
+        children: [{ ...baseNode("kid-33333333", "Child"), children: [] }],
+        siblings: [baseNode("sib-44444444", "Sibling")],
+      });
+      assert.ok(withParentOnly.includes("[PARENT]"));
+      assert.ok(withParentOnly.includes("[CURRENT]"));
+      assert.ok(withParentOnly.includes("[SIBLING]"));
     });
   });
 });
