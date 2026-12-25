@@ -420,14 +420,6 @@ function checkPathSegmentsNoSymlink(realSessionDir: string, relativePath: string
   return { ok: true, candidatePath: current };
 }
 
-function findAdapter(name: string | undefined, adapters?: readonly HistoryAdapter[]): HistoryAdapter | undefined {
-  if (!name) return undefined;
-  if (adapters) {
-    return adapters.find((a) => a.name === name);
-  }
-  return getAdapter(name);
-}
-
 function resolveArtifactDirsForSession(
   sid: string,
   store: HistoryStore,
@@ -443,26 +435,10 @@ function resolveArtifactDirsForSession(
     return isPathContained(resolved, base) && resolved !== base ? { brainDir: base, sessionDir: resolved } : null;
   }
   const adapterName = store.getSession(sid)?.adapter;
-  let sessionDir: string | null = null;
-  if (adapters) {
-    const matched = findAdapter(adapterName, adapters);
-    if (matched) {
-      sessionDir = matched.getSessionArtifactDir?.(sid) ?? null;
-    } else {
-      for (const a of adapters) {
-        const dir = a.getSessionArtifactDir?.(sid);
-        if (dir && fs.existsSync(dir)) {
-          sessionDir = dir;
-          break;
-        }
-      }
-    }
-  } else {
-    sessionDir = getSessionArtifactDir(sid, adapterName);
-  }
+  const sessionDir = getSessionArtifactDir(sid, adapterName, adapters);
   if (!sessionDir) return null;
 
-  const adapterBrainDir = findAdapter(adapterName, adapters)?.getArtifactBaseDir?.();
+  const adapterBrainDir = adapterName ? getAdapter(adapterName, adapters)?.getArtifactBaseDir?.() : undefined;
   const brainDir = adapterBrainDir ? path.resolve(adapterBrainDir) : path.dirname(path.resolve(sessionDir));
   const resolvedSessionDir = path.resolve(sessionDir);
   return isPathContained(resolvedSessionDir, brainDir) && resolvedSessionDir !== brainDir
@@ -1081,14 +1057,11 @@ export async function readSessionArtifacts(
   }
 
   if (trimmedOutput) {
-    const extraAuthorizedRoots = adapters
-      ? adapters.map((a) => a.getArtifactBaseDir?.()).filter((d): d is string => Boolean(d))
-      : undefined;
     const writeRes = writeConfinedOutput(md, trimmedOutput, `artifacts_${canonicalSessionId}.md`, {
       config: options.config,
+      adapters,
       tool: auditTool,
       format: "markdown",
-      extraAuthorizedRoots,
     });
     if (!writeRes.ok) {
       return {

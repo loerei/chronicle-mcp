@@ -3,7 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { getArtifactDirs } from "./adapters/index.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { getArtifactDirs, type HistoryAdapter } from "./adapters/index.js";
 import type { AppConfig } from "./config.js";
 import { getErrorMessage, isEnoentError, logger, redactPaths } from "./logger.js";
 
@@ -48,6 +49,7 @@ export type WriteConfinedResult =
 export interface WriteConfinedOptions {
   config?: AppConfig;
   extraAuthorizedRoots?: string[];
+  adapters?: readonly HistoryAdapter[];
   tool?: string;
   format?: "markdown" | "json" | "html";
   expectDirectory?: boolean;
@@ -193,10 +195,18 @@ export function isPathContained(candidate: string, root: string): boolean {
  * workspace cwd, os.tmpdir(), explicitly configured exportDir, and adapter brain dirs.
  * Unrestricted HOME/USERPROFILE and APPDATA roots are intentionally excluded.
  */
-export function getAuthorizedExportRoots(config?: AppConfig, extraRoots: string[] = []): string[] {
-  const rawRoots = [process.cwd(), os.tmpdir(), config?.exportDir ?? "", ...getArtifactDirs(), ...extraRoots].filter(
-    Boolean,
-  );
+export function getAuthorizedExportRoots(
+  config?: AppConfig,
+  extraRoots: string[] = [],
+  adapters?: readonly HistoryAdapter[],
+): string[] {
+  const rawRoots = [
+    process.cwd(),
+    os.tmpdir(),
+    config?.exportDir ?? "",
+    ...getArtifactDirs(adapters),
+    ...extraRoots,
+  ].filter(Boolean);
 
   const resolved: string[] = [];
   const seen = new Set<string>();
@@ -377,7 +387,7 @@ function preflightOutputTargetInternal(
     };
   }
 
-  const authorizedRoots = getAuthorizedExportRoots(options.config, options.extraAuthorizedRoots);
+  const authorizedRoots = getAuthorizedExportRoots(options.config, options.extraAuthorizedRoots, options.adapters);
   const blockedDbDirs = getBlockedDbDirectories(options.config);
 
   const blocked = checkOutputTargetAllowed(
@@ -611,11 +621,12 @@ export function handleOutputWrite(
   config?: AppConfig,
   options?: {
     extraAuthorizedRoots?: string[];
+    adapters?: readonly HistoryAdapter[];
     tool?: string;
     format?: "markdown" | "json" | "html";
     expectDirectory?: boolean;
   },
-): any {
+): CallToolResult {
   if (!outputPath) {
     const text = typeof content === "string" ? content : JSON.stringify(content, null, 2);
     return {
@@ -631,6 +642,7 @@ export function handleOutputWrite(
   const res = writeConfinedOutput(content, outputPath, defaultFilename, {
     config,
     extraAuthorizedRoots: options?.extraAuthorizedRoots,
+    adapters: options?.adapters,
     tool: options?.tool,
     format: options?.format,
     expectDirectory: options?.expectDirectory,

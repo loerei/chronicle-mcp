@@ -844,7 +844,10 @@ export async function computeSessionBenchmarks(
   };
 }
 
-export async function getToolUsageStats(options: ToolUsageStatsOptions = {}): Promise<ToolUsageReport> {
-  const store = getStore();
+export async function getToolUsageStats(
+  options: ToolUsageStatsOptions = {},
+  deps?: BenchmarkEngineDeps,
+): Promise<ToolUsageReport> {
+  const store = deps?.store ?? getStore();
   return store.getToolUsageStats(options);
 }

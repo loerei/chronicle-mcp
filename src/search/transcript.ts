@@ -34,7 +34,7 @@ export const DEFAULT_UNSLICED_MAX_TURNS = 100;
 
 export interface TranscriptEngineDeps {
   store?: HistoryStore;
-  adapters?: HistoryAdapter[];
+  adapters?: readonly HistoryAdapter[];
 }
 
 export type QueryTranscriptResult =
@@ -342,25 +342,15 @@ function formatTurnHeader(turn: AnnotatedTurn, targetSessionId: string, includeS
 function checkDeliveryWithDeps(
   recipientId: string,
   adapterName: string | undefined,
-  adapters: HistoryAdapter[] | undefined,
+  adapters: readonly HistoryAdapter[] | undefined,
 ): { isDelivered: boolean; pendingCount: number } | undefined {
-  if (adapters) {
-    if (adapterName) {
-      return adapters.find((a) => a.name === adapterName)?.checkMessageDelivery?.(recipientId);
-    }
-    for (const adapter of adapters) {
-      const res = adapter.checkMessageDelivery?.(recipientId);
-      if (res) return res;
-    }
-    return undefined;
-  }
-  return checkMessageDeliveryForSession(recipientId, undefined, undefined, adapterName);
+  return checkMessageDeliveryForSession(recipientId, undefined, undefined, adapterName, adapters);
 }
 
 function formatSendMessageDelivery(
   step: Extract<StepData, { category: "execution" } | { category?: undefined }>,
   store: HistoryStore,
-  adapters: HistoryAdapter[] | undefined,
+  adapters: readonly HistoryAdapter[] | undefined,
 ): string | null {
   if (step.toolName !== "send_message" || step.toolArgs === undefined) {
     return null;
@@ -424,7 +414,7 @@ function formatExecutionStep(
   executionLevel: TranscriptExecutionLevel,
   maxFieldChars: number,
   store: HistoryStore,
-  adapters: HistoryAdapter[] | undefined,
+  adapters: readonly HistoryAdapter[] | undefined,
 ): string[] {
   const sName = step.serverName ? `${step.serverName}/` : "";
   const tName = step.toolName || (executionLevel === "summary" ? "execution" : "tool");
@@ -1043,6 +1033,7 @@ export async function queryTranscript(
 
     const writeResult = writeConfinedOutput(exportPayload, options.output, defaultFilename, {
       config: options.config,
+      adapters,
       format: resolvedFormat,
       tool: "query_transcript",
     });
