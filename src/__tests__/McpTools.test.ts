@@ -391,7 +391,7 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
         sessionId: "child-sess-1",
         output: tempExportPath,
       });
-      assert.ok(resExport.content[0].text.includes("Output successfully saved to:"));
+      assert.ok(resExport.content[0].text.includes("Exported to ["));
       assert.ok(fs.existsSync(tempExportPath));
       const savedContent = fs.readFileSync(tempExportPath, "utf-8");
       assert.ok(savedContent.includes("# Session Hierarchy for `child-sess-1`"));

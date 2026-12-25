@@ -1,12 +1,13 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppConfig } from "../config.js";
 import { closeStore, SqliteHistoryStore, setStore } from "../db.js";
 import { handleChronicleGuide } from "../guide.js";
 import { handleGetSessionArtifacts, handleOutputWrite, handleQueryTranscript } from "../index.js";
-import { writeConfinedOutput } from "../output.js";
+import { preflightOutputTarget, writeConfinedOutput } from "../output.js";
 import { wrapMarkdownFence } from "../presentation.js";
 import { queryTranscript } from "../search/transcript.js";
 
@@ -128,28 +129,145 @@ describe("Security Hardening", () => {
       expect(fs.existsSync(targetInDbDir)).toBe(false);
     });
 
-    it("creates non-existent directory targets and writes defaultFilename inside them", () => {
-      const newDirNoSlash = path.join(tempDir, "new-export-dir");
+    it("creates non-existent directory targets with explicit intent and rejects ambiguous extensionless paths", () => {
       const cfg = makeConfig({ dbPath: path.join(tempDir, "db", "history.db") });
 
-      const res = writeConfinedOutput("hello world", newDirNoSlash, "report.md", { config: cfg });
+      const ambiguousPath = path.join(tempDir, "ambiguous-no-ext");
+      const ambiguousRes = writeConfinedOutput("hello", ambiguousPath, "report.md", { config: cfg });
+      expect(ambiguousRes.ok).toBe(false);
+      if (!ambiguousRes.ok) {
+        expect(ambiguousRes.code).toBe("INVALID_OUTPUT_PATH");
+      }
+      expect(fs.existsSync(ambiguousPath)).toBe(false);
+
+      const newDirNoSlash = path.join(tempDir, "new-dir-no-slash");
+      const res = writeConfinedOutput("dir-payload", newDirNoSlash, "report.md", {
+        config: cfg,
+        expectDirectory: true,
+      });
       expect(res.ok).toBe(true);
       if (res.ok) {
         const expectedPath = path.join(newDirNoSlash, "report.md");
         expect(fs.statSync(newDirNoSlash).isDirectory()).toBe(true);
         expect(fs.existsSync(expectedPath)).toBe(true);
-        expect(fs.readFileSync(expectedPath, "utf-8")).toBe("hello world");
+        expect(fs.readFileSync(expectedPath, "utf-8")).toBe("dir-payload");
       }
 
       const newDirTrailingSlash = `${path.join(tempDir, "nested", "with-slash")}${path.sep}`;
-      const res2 = writeConfinedOutput("second", newDirTrailingSlash, "out.json", { config: cfg });
+      const res2 = writeConfinedOutput("second", newDirTrailingSlash, "out.json", { config: cfg, format: "json" });
       expect(res2.ok).toBe(true);
       if (res2.ok) {
         expect(fs.existsSync(path.join(tempDir, "nested", "with-slash", "out.json"))).toBe(true);
       }
     });
 
-    it("sets isError: true when queryTranscript encounters a write failure", async () => {
+    it("supports .htm chart output and derives omitted directory defaultFilename extension from format", () => {
+      const cfg = makeConfig({ dbPath: path.join(tempDir, "db", "history.db") });
+
+      const htmPath = path.join(tempDir, "chart.htm");
+      const htmRes = writeConfinedOutput("<h1>Chart</h1>", htmPath, undefined, { config: cfg, format: "html" });
+      expect(htmRes.ok).toBe(true);
+      expect(fs.readFileSync(htmPath, "utf-8")).toBe("<h1>Chart</h1>");
+
+      const jsonDir = `${path.join(tempDir, "json-auto-ext")}${path.sep}`;
+      const jsonDirRes = writeConfinedOutput({ ok: true }, jsonDir, undefined, { config: cfg, format: "json" });
+      expect(jsonDirRes.ok).toBe(true);
+      if (jsonDirRes.ok) {
+        expect(path.extname(jsonDirRes.targetPath)).toBe(".json");
+        expect(JSON.parse(fs.readFileSync(jsonDirRes.targetPath, "utf-8"))).toEqual({ ok: true });
+      }
+    });
+
+    it("reports root categories on PATH_BLOCKED without leaking blocked DB paths or homedir", () => {
+      const stderrLines: string[] = [];
+      vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+        stderrLines.push(String(chunk));
+        return true;
+      });
+
+      const dbDir = path.join(tempDir, "db");
+      const secretMarker = "db-secret-marker-dir";
+      const nestedDbTarget = path.join(dbDir, secretMarker, "evil.sh");
+      const cfg = makeConfig({ dbPath: path.join(dbDir, "history.db") });
+
+      const dbBlocked = writeConfinedOutput("bad", nestedDbTarget, undefined, { config: cfg });
+      expect(dbBlocked.ok).toBe(false);
+      if (!dbBlocked.ok) {
+        expect(dbBlocked.code).toBe("PATH_BLOCKED");
+        expect(dbBlocked.error).toContain("workspace cwd");
+        expect(dbBlocked.error).toContain("OS temp dir");
+        expect(dbBlocked.error).toContain("configured exportDir");
+        expect(dbBlocked.error).toContain("adapter brain dirs");
+      }
+
+      const homeTarget = path.join(os.homedir(), ".chronicle-redaction-check", "out.sh");
+      const homeBlocked = writeConfinedOutput("bad", homeTarget, undefined, { config: cfg });
+      expect(homeBlocked.ok).toBe(false);
+      if (!homeBlocked.ok) {
+        expect(homeBlocked.code).toBe("PATH_BLOCKED");
+        expect(homeBlocked.error).not.toContain(os.homedir());
+      }
+
+      const homePreflight = preflightOutputTarget(homeTarget, { config: cfg });
+      expect(homePreflight.ok).toBe(false);
+      if (!homePreflight.ok) {
+        expect(homePreflight.code).toBe("PATH_BLOCKED");
+        expect(homePreflight.error).not.toContain(os.homedir());
+      }
+
+      const lastLog = JSON.parse(stderrLines[stderrLines.length - 1]) as Record<string, unknown>;
+      expect(lastLog.code).toBe("PATH_BLOCKED");
+    });
+
+    it("rejects extension/format mismatches and disallowed extensions before mkdirSync or writeFileSync", () => {
+      const cfg = makeConfig({ dbPath: path.join(tempDir, "db", "history.db") });
+      const mkdirSpy = vi.spyOn(fs, "mkdirSync");
+      const writeSpy = vi.spyOn(fs, "writeFileSync");
+
+      // Branch 1: directory-intent target with mismatched defaultFilename
+      const badDir = path.join(tempDir, "new-dir-bad-ext");
+      const badDirRes = writeConfinedOutput({ a: 1 }, `${badDir}${path.sep}`, "report.md", {
+        config: cfg,
+        format: "json",
+      });
+      expect(badDirRes.ok).toBe(false);
+      if (!badDirRes.ok) {
+        expect(badDirRes.code).toBe("INVALID_OUTPUT_PATH");
+      }
+      expect(fs.existsSync(badDir)).toBe(false);
+      expect(mkdirSpy.mock.calls.filter(([p]) => String(p).startsWith(badDir))).toHaveLength(0);
+      expect(writeSpy.mock.calls.filter(([p]) => String(p).startsWith(badDir))).toHaveLength(0);
+
+      // Branch 2: file target under nonexistent parent dir with mismatched format
+      const badParent = path.join(tempDir, "new-parent");
+      const badFile = path.join(badParent, "report.md");
+      const badFileRes = writeConfinedOutput({ a: 1 }, badFile, undefined, { config: cfg, format: "json" });
+      expect(badFileRes.ok).toBe(false);
+      if (!badFileRes.ok) {
+        expect(badFileRes.code).toBe("INVALID_OUTPUT_PATH");
+      }
+      expect(fs.existsSync(badParent)).toBe(false);
+      expect(mkdirSpy.mock.calls.filter(([p]) => String(p).startsWith(badParent))).toHaveLength(0);
+      expect(writeSpy.mock.calls.filter(([p]) => String(p) === badFile)).toHaveLength(0);
+
+      // Unconditional ALLOWED_EXPORT_EXTENSIONS check when format is omitted
+      const badExtTarget = path.join(tempDir, "script-parent", "script.sh");
+      const badExtRes = writeConfinedOutput("data", badExtTarget, undefined, { config: cfg });
+      expect(badExtRes.ok).toBe(false);
+      if (!badExtRes.ok) {
+        expect(badExtRes.code).toBe("INVALID_OUTPUT_PATH");
+      }
+      expect(fs.existsSync(badExtTarget)).toBe(false);
+      expect(mkdirSpy.mock.calls.filter(([p]) => String(p).includes("script-parent"))).toHaveLength(0);
+      expect(writeSpy).not.toHaveBeenCalled();
+    });
+
+    it("sets isError: true and logs structured io.write_error when queryTranscript write fails", async () => {
+      const stderrLines: string[] = [];
+      vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+        stderrLines.push(String(chunk));
+        return true;
+      });
       const cfg = makeConfig({ dbPath: path.join(tempDir, "db", "history.db") });
       const badTarget = path.join(tempDir, "export-target.md");
       const spy = vi.spyOn(fs, "writeFileSync").mockImplementationOnce(() => {
@@ -165,6 +283,258 @@ describe("Security Hardening", () => {
       expect(spy).toHaveBeenCalled();
       expect(res.isError).toBe(true);
       expect(res.text).toContain("simulated disk full");
+      expect(fs.readdirSync(tempDir).filter((f) => f.endsWith(".tmp"))).toHaveLength(0);
+
+      const errLog = stderrLines
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+        .find((entry) => entry.event === "io.write_error");
+      expect(errLog).toBeDefined();
+      expect(errLog?.tool).toBe("query_transcript");
+      expect(errLog?.code).toBe("IO_ERROR");
+      expect(typeof errLog?.stack).toBe("string");
+    });
+
+    it("closes fd before unlinking .tmp and defaults tool to 'unknown' on direct write failure", () => {
+      const stderrLines: string[] = [];
+      vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+        stderrLines.push(String(chunk));
+        return true;
+      });
+      const cfg = makeConfig({ dbPath: path.join(tempDir, "db", "history.db") });
+      const badTarget = path.join(tempDir, "direct-fail.md");
+
+      const events: string[] = [];
+      let openedFd: number | undefined;
+      let createdTmpPath = "";
+      const realOpen = fs.openSync.bind(fs);
+      const realClose = fs.closeSync.bind(fs);
+      const realUnlink = fs.unlinkSync.bind(fs);
+
+      vi.spyOn(fs, "openSync").mockImplementation(((p: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode | null) => {
+        const fd = realOpen(p, flags, mode);
+        if (String(p).endsWith(".tmp")) {
+          openedFd = fd;
+          createdTmpPath = String(p);
+        }
+        return fd;
+      }) as typeof fs.openSync);
+      vi.spyOn(fs, "writeFileSync").mockImplementationOnce(() => {
+        throw new Error("boom write");
+      });
+      vi.spyOn(fs, "closeSync").mockImplementation((fd) => {
+        if (fd === openedFd) {
+          events.push("close");
+        }
+        realClose(fd);
+      });
+      const unlinkSpy = vi.spyOn(fs, "unlinkSync").mockImplementation((p) => {
+        if (String(p) === createdTmpPath) {
+          events.push("unlink");
+        }
+        realUnlink(p);
+      });
+
+      const res = writeConfinedOutput("payload", badTarget, undefined, { config: cfg });
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.code).toBe("IO_ERROR");
+      }
+      expect(openedFd).toBeDefined();
+      expect(events).toEqual(["close", "unlink"]);
+      expect(unlinkSpy.mock.calls.filter(([p]) => String(p) === createdTmpPath)).toHaveLength(1);
+      expect(fs.readdirSync(tempDir).filter((f) => f.endsWith(".tmp"))).toHaveLength(0);
+
+      const errLog = stderrLines
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+        .find((entry) => entry.event === "io.write_error");
+      expect(errLog?.tool).toBe("unknown");
+      expect(errLog?.code).toBe("IO_ERROR");
+      expect(typeof errLog?.stack).toBe("string");
+    });
+
+    it("handles renameSync ENOENT without retry, EBUSY transient retry, and persistent EPERM exhaustion", () => {
+      const cfg = makeConfig({ dbPath: path.join(tempDir, "db", "history.db") });
+      const realRename = fs.renameSync.bind(fs);
+
+      // (a) ENOENT -> 1 attempt
+      const stderrLines: string[] = [];
+      vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+        stderrLines.push(String(chunk));
+        return true;
+      });
+      const enoentTarget = path.join(tempDir, "rename-enoent.md");
+      const enoentSpy = vi.spyOn(fs, "renameSync").mockImplementationOnce(() => {
+        throw Object.assign(new Error("no such file"), { code: "ENOENT" });
+      });
+      const enoentRes = writeConfinedOutput("enoent-body", enoentTarget, undefined, { config: cfg });
+      expect(enoentRes.ok).toBe(false);
+      if (!enoentRes.ok) {
+        expect(enoentRes.code).toBe("IO_ERROR");
+      }
+      expect(enoentSpy).toHaveBeenCalledTimes(1);
+      expect(fs.existsSync(enoentTarget)).toBe(false);
+      expect(fs.readdirSync(tempDir).filter((f) => f.endsWith(".tmp"))).toHaveLength(0);
+      const enoentLog = stderrLines
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+        .find((entry) => entry.event === "io.write_error");
+      expect(enoentLog?.code).toBe("IO_ERROR");
+      enoentSpy.mockRestore();
+
+      // (b) transient EBUSY -> succeeds on attempt 2
+      const ebusyTarget = path.join(tempDir, "rename-ebusy.md");
+      let ebusyCalls = 0;
+      const ebusySpy = vi.spyOn(fs, "renameSync").mockImplementation((src, dest) => {
+        ebusyCalls++;
+        if (ebusyCalls === 1) {
+          throw Object.assign(new Error("busy"), { code: "EBUSY" });
+        }
+        realRename(src, dest);
+      });
+      const ebusyRes = writeConfinedOutput("ebusy-body", ebusyTarget, undefined, { config: cfg });
+      expect(ebusyRes.ok).toBe(true);
+      expect(ebusySpy).toHaveBeenCalledTimes(2);
+      expect(fs.readFileSync(ebusyTarget, "utf-8")).toBe("ebusy-body");
+      expect(fs.readdirSync(tempDir).filter((f) => f.endsWith(".tmp"))).toHaveLength(0);
+      ebusySpy.mockRestore();
+
+      // (c) persistent EPERM -> fails after 3 attempts
+      const epermTarget = path.join(tempDir, "rename-eperm.md");
+      const epermSpy = vi.spyOn(fs, "renameSync").mockImplementation(() => {
+        throw Object.assign(new Error("perm denied"), { code: "EPERM" });
+      });
+      const epermRes = writeConfinedOutput("eperm-body", epermTarget, undefined, { config: cfg });
+      expect(epermRes.ok).toBe(false);
+      if (!epermRes.ok) {
+        expect(epermRes.code).toBe("IO_ERROR");
+      }
+      expect(epermSpy).toHaveBeenCalledTimes(3);
+      expect(fs.existsSync(epermTarget)).toBe(false);
+      expect(fs.readdirSync(tempDir).filter((f) => f.endsWith(".tmp"))).toHaveLength(0);
+    });
+
+    it("fails with IO_ERROR before mkdirSync/openSync on circular object serialization", () => {
+      const cfg = makeConfig({ dbPath: path.join(tempDir, "db", "history.db") });
+      const newParentDir = path.join(tempDir, "circular-parent");
+      const target = path.join(newParentDir, "data.json");
+      const openSpy = vi.spyOn(fs, "openSync");
+      const circular: Record<string, unknown> = {};
+      circular.self = circular;
+
+      const res = writeConfinedOutput(circular, target, undefined, { config: cfg, format: "json" });
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.code).toBe("IO_ERROR");
+      }
+      expect(fs.existsSync(newParentDir)).toBe(false);
+      expect(openSpy).not.toHaveBeenCalled();
+    });
+
+    it("blocks ADS colons, reserved device names, control chars, trailing dots/spaces, and backslash filenames before realpathSync", () => {
+      const cfg = makeConfig({ dbPath: path.join(tempDir, "db", "history.db") });
+      const realpathSpy = vi.spyOn(fs, "realpathSync");
+      const mkdirSpy = vi.spyOn(fs, "mkdirSync");
+      const openSpy = vi.spyOn(fs, "openSync");
+      const writeSpy = vi.spyOn(fs, "writeFileSync");
+
+      const invalidPaths = [
+        "report.txt:stream.md",
+        path.join(tempDir, "sub:stream", "report.md"),
+        path.join(tempDir, "CON.md"),
+        path.join(tempDir, "CON .md"),
+        path.join(tempDir, "sub", "NUL .json"),
+        path.join(tempDir, "COM0.txt"),
+        path.join(tempDir, "report\0.md"),
+        path.join(tempDir, "report\n.md"),
+        path.join(tempDir, "report\x1b[31m.md"),
+        "./report.md.",
+        "./CON .md",
+        "./sub /out.md",
+      ];
+
+      for (const badPath of invalidPaths) {
+        realpathSpy.mockClear();
+        const res = writeConfinedOutput("data", badPath, undefined, { config: cfg });
+        expect(res.ok, `Expected rejection for ${JSON.stringify(badPath)}`).toBe(false);
+        if (!res.ok) {
+          expect(res.code).toBe("INVALID_OUTPUT_PATH");
+        }
+        expect(realpathSpy).not.toHaveBeenCalled();
+      }
+      expect(fs.existsSync(path.join(tempDir, "sub:stream"))).toBe(false);
+
+      const dirWithTrailingSep = `${path.join(tempDir, "dir-bad-name")}${path.sep}`;
+      const invalidFilenames = ["CON.md", "AUX .md", "NUL.json", "sub\\evil.md", "bad\0name.md", "bad\nname.md"];
+      for (const badFilename of invalidFilenames) {
+        const res = writeConfinedOutput("data", dirWithTrailingSep, badFilename, { config: cfg });
+        expect(res.ok, `Expected filename rejection for ${JSON.stringify(badFilename)}`).toBe(false);
+        if (!res.ok) {
+          expect(res.code).toBe("INVALID_OUTPUT_PATH");
+        }
+      }
+
+      expect(mkdirSpy).not.toHaveBeenCalled();
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(writeSpy).not.toHaveBeenCalled();
+    });
+
+    it("allows valid relative navigation segments in preflightOutputTarget and maps ELOOP/EACCES to IO_ERROR", () => {
+      const cfg = makeConfig({ dbPath: path.join(tempDir, "db", "history.db") });
+
+      const relCwd = preflightOutputTarget("./report.md", { config: cfg });
+      expect(relCwd.ok).toBe(true);
+
+      const relParent = preflightOutputTarget(path.join(tempDir, "sub", "..", "report.md"), { config: cfg });
+      expect(relParent.ok).toBe(true);
+
+      vi.spyOn(fs, "realpathSync").mockImplementationOnce(() => {
+        throw Object.assign(new Error("too many symbolic links"), { code: "ELOOP" });
+      });
+      const eloopRes = preflightOutputTarget(path.join(tempDir, "loop.md"), { config: cfg });
+      expect(eloopRes.ok).toBe(false);
+      if (!eloopRes.ok) {
+        expect(eloopRes.code).toBe("IO_ERROR");
+      }
+
+      vi.spyOn(fs, "realpathSync").mockImplementationOnce(() => {
+        throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+      });
+      const eaccesRes = preflightOutputTarget(path.join(tempDir, "denied.md"), { config: cfg });
+      expect(eaccesRes.ok).toBe(false);
+      if (!eaccesRes.ok) {
+        expect(eaccesRes.code).toBe("IO_ERROR");
+      }
+    });
+
+    it("handles 240-char filenames atomically, maps openSync ENAMETOOLONG to INVALID_OUTPUT_PATH, and percent-encodes file URLs", () => {
+      const cfg = makeConfig({ dbPath: path.join(tempDir, "db", "history.db") });
+
+      const longTarget = path.join(tempDir, `${"a".repeat(237)}.md`);
+      const longRes = writeConfinedOutput("long-payload", longTarget, undefined, { config: cfg });
+      expect(longRes.ok).toBe(true);
+      expect(fs.readFileSync(longTarget, "utf-8")).toBe("long-payload");
+      expect(fs.readdirSync(tempDir).filter((f) => f.endsWith(".tmp"))).toHaveLength(0);
+
+      const tooLongTarget = path.join(tempDir, "too-long.md");
+      vi.spyOn(fs, "openSync").mockImplementationOnce(() => {
+        throw Object.assign(new Error("name too long"), { code: "ENAMETOOLONG" });
+      });
+      const tooLongRes = writeConfinedOutput("x", tooLongTarget, undefined, { config: cfg });
+      expect(tooLongRes.ok).toBe(false);
+      if (!tooLongRes.ok) {
+        expect(tooLongRes.code).toBe("INVALID_OUTPUT_PATH");
+      }
+      expect(fs.readdirSync(tempDir).filter((f) => f.endsWith(".tmp"))).toHaveLength(0);
+
+      const encodedTarget = path.join(tempDir, "report #1.md");
+      const encodedRes = writeConfinedOutput("encoded", encodedTarget, undefined, { config: cfg });
+      expect(encodedRes.ok).toBe(true);
+      if (encodedRes.ok) {
+        const expectedUrl = pathToFileURL(encodedTarget).href;
+        expect(expectedUrl).not.toMatch(/^file:\/\/\/\//);
+        expect(expectedUrl).toContain("%20");
+        expect(expectedUrl).toContain("%23");
+        expect(encodedRes.message).toBe(`Exported to [report #1.md](${expectedUrl}) (7 bytes).`);
+      }
     });
 
     it("blocks symlink escapes pointing outside authorized roots", () => {
