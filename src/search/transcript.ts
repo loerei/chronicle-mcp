@@ -2,6 +2,7 @@ import { checkMessageDeliveryForSession } from "../adapters/index.js";
 import type {
   SessionData,
   StepData,
+  ToolFilterOptions,
   TranscriptComponentDetailLevel,
   TranscriptDetailLevel,
   TurnData,
@@ -12,12 +13,7 @@ import { writeConfinedOutput } from "../output.js";
 import { wrapMarkdownFence } from "../presentation.js";
 import { tryFormatPayload } from "./hybrid.js";
 
-export interface ToolFilterOptions {
-  name?: string | string[];
-  server?: string;
-  status?: "DONE" | "ERROR" | "PENDING";
-  kind?: "mcp" | "command" | "native" | "subagent";
-}
+export type { ToolFilterOptions };
 
 export interface TranscriptQueryOptions {
   sessionId?: string;

@@ -1,4 +1,10 @@
+import { ToolDomainError } from "../adapters/types.js";
 import type { GetStepsOptions, SearchHistoryFilter } from "./types.js";
+
+export interface TimeRangeBounds {
+  start: number | null;
+  end: number | null;
+}
 
 export type NormalizedPathColumn = "file_path" | "s.project_path" | "project_path";
 
@@ -94,7 +100,7 @@ export function applySqliteTurnFilters(
   }
 
   if (filter?.timeRange !== undefined) {
-    const range = parseTimeRange(filter.timeRange);
+    const range = resolveTimeRange(filter.timeRange);
     if (range) {
       if (range.start !== null) {
         sql += " AND t.created_at >= ?";
@@ -144,14 +150,15 @@ const BOUND_TOKEN_PATTERN =
   "(?:\\d+|\\d{4}-\\d{2}-\\d{2}(?:[Tt ]\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d{1,9})?)?(?:[Zz]|[+-]\\d{2}:?\\d{2})?)?)";
 const COLON_RANGE_RE = new RegExp(`^(${BOUND_TOKEN_PATTERN})?\\s*:\\s*(${BOUND_TOKEN_PATTERN})?$`);
 
-function invalidTimeRangeError(input: string, detail?: string): Error {
+function invalidTimeRangeError(input: string, detail?: string): ToolDomainError {
   const suffix = detail ? `: ${detail}.` : ".";
-  return new Error(
+  return new ToolDomainError(
+    "INVALID_TIME_RANGE",
     `Invalid timeRange "${input}"${suffix} Expected ISO-8601 range separated by ".." or ":" (e.g., "2026-06-20..2026-06-22").`,
   );
 }
 
-function validateCalendarDate(y: number, m: number, d: number, datePart: string, originalInput: string): void {
+export function validateCalendarDate(y: number, m: number, d: number, datePart: string, originalInput: string): void {
   if (m < 1 || m > 12 || d < 1 || d > 31) {
     throw invalidTimeRangeError(originalInput);
   }
@@ -161,11 +168,28 @@ function validateCalendarDate(y: number, m: number, d: number, datePart: string,
   }
 }
 
-function parseTimeRangeBound(raw: string, isEnd: boolean, originalInput: string): number | null {
+export interface ParseIsoDateBoundOptions {
+  requireTimezone?: boolean;
+  allowNumericEpoch?: boolean;
+}
+
+export function parseIsoDateBound(
+  raw: string,
+  isEnd: boolean,
+  originalInput: string,
+  options?: ParseIsoDateBoundOptions,
+): number | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
+  const allowNumericEpoch = options?.allowNumericEpoch ?? true;
   if (/^\d+$/.test(trimmed)) {
+    if (!allowNumericEpoch) {
+      throw invalidTimeRangeError(
+        originalInput,
+        "bare numeric epochs are not allowed; use ISO-8601 dates or datetimes",
+      );
+    }
     const num = Number(trimmed);
     if (!Number.isSafeInteger(num)) {
       throw invalidTimeRangeError(originalInput);
@@ -187,6 +211,9 @@ function parseTimeRangeBound(raw: string, isEnd: boolean, originalInput: string)
 
   const isoMatch = ISO_DATETIME_PARTS_RE.exec(trimmed);
   if (isoMatch) {
+    if (options?.requireTimezone && isoMatch[8] === undefined && isoMatch[9] === undefined) {
+      throw invalidTimeRangeError(originalInput, "timezone offset (Z or ±HH:MM/±HHMM) is required");
+    }
     const datePart = `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
     const y = Number(isoMatch[1]);
     const m = Number(isoMatch[2]);
@@ -215,7 +242,7 @@ function parseTimeRangeBound(raw: string, isEnd: boolean, originalInput: string)
   throw invalidTimeRangeError(originalInput);
 }
 
-export function parseTimeRange(timeRange: string): { start: number | null; end: number | null } | null {
+export function parseTimeRange(timeRange: string): TimeRangeBounds | null {
   if (!timeRange?.trim()) {
     return null;
   }
@@ -242,8 +269,8 @@ export function parseTimeRange(timeRange: string): { start: number | null; end: 
     rawEnd = match[2] ?? "";
   }
 
-  const start = parseTimeRangeBound(rawStart, false, timeRange);
-  const end = parseTimeRangeBound(rawEnd, true, timeRange);
+  const start = parseIsoDateBound(rawStart, false, timeRange);
+  const end = parseIsoDateBound(rawEnd, true, timeRange);
 
   if (start === null && end === null) {
     throw invalidTimeRangeError(timeRange);
@@ -252,5 +279,29 @@ export function parseTimeRange(timeRange: string): { start: number | null; end: 
     throw invalidTimeRangeError(timeRange, "start must be less than or equal to end");
   }
 
+  return { start, end };
+}
+
+export function resolveTimeRange(input?: string | TimeRangeBounds): TimeRangeBounds | null {
+  if (input === undefined) {
+    return null;
+  }
+  if (typeof input === "string") {
+    return parseTimeRange(input);
+  }
+  const start = input.start ?? null;
+  const end = input.end ?? null;
+  if (start === null && end === null) {
+    throw new ToolDomainError("INVALID_TIME_RANGE", "Invalid timeRange: provide start, end, or both.");
+  }
+  if (start !== null && !Number.isSafeInteger(start)) {
+    throw new ToolDomainError("INVALID_TIME_RANGE", `Invalid timeRange start bound: ${String(start)}`);
+  }
+  if (end !== null && !Number.isSafeInteger(end)) {
+    throw new ToolDomainError("INVALID_TIME_RANGE", `Invalid timeRange end bound: ${String(end)}`);
+  }
+  if (start !== null && end !== null && start > end) {
+    throw new ToolDomainError("INVALID_TIME_RANGE", "Invalid timeRange: start must be less than or equal to end.");
+  }
   return { start, end };
 }

@@ -9,7 +9,7 @@ export { generateInteractiveContextChartHtml, type StepContextPoint } from "./se
 export {
   dotProduct,
   type GranularDetailLevel,
-  SearchHistoryFilter,
+  type SearchHistoryFilter,
   type SearchHistoryOptions,
   type SearchHistoryResult,
   type SearchResult,

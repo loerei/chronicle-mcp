@@ -1,6 +1,6 @@
 import type { GranularDetailLevel, TranscriptComponentDetailLevel, TranscriptDetailLevel } from "../adapters/types.js";
 import { stripAnsi } from "../adapters/utils.js";
-import { type SearchResult as DbSearchResult, getStore, SearchHistoryFilter } from "../db.js";
+import { type SearchResult as DbSearchResult, getStore, type SearchHistoryFilter } from "../db.js";
 import { getEmbeddingClient } from "../embeddings.js";
 import { formatSearchHistoryMarkdown, projectFields } from "../presentation.js";
 
@@ -8,7 +8,7 @@ export type { GranularDetailLevel, TranscriptComponentDetailLevel, TranscriptDet
 
 export type SearchResult = DbSearchResult;
 
-export { SearchHistoryFilter };
+export type { SearchHistoryFilter };
 
 export interface SearchHistoryOptions {
   query?: string;

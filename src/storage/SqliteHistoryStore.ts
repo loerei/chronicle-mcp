@@ -9,7 +9,6 @@ import type {
   StepData,
   ThrashingTool,
   ToolUsageReport,
-  ToolUsageStatsOptions,
   TurnData,
 } from "../adapters/types.js";
 import {
@@ -17,7 +16,7 @@ import {
   buildNormalizedPathLikeClause,
   buildStepFilterClauses,
   escapeLikePattern,
-  parseTimeRange,
+  resolveTimeRange,
   sanitizeFts5Query,
 } from "./filters.js";
 import { computeTurnTextHash, initDatabaseSchema } from "./migrations.js";
@@ -33,6 +32,7 @@ import {
   type SearchHistoryFilter,
   type SessionSaveBatchItem,
   type SqliteHistoryStoreOptions,
+  type ToolUsageStatsOptions,
   type TurnEmbeddingMeta,
   turnEmbeddingKey,
   type VectorInput,
@@ -232,7 +232,7 @@ export function buildListSessionsSql(
   }
 
   if (options.timeRange !== undefined) {
-    const range = parseTimeRange(options.timeRange);
+    const range = resolveTimeRange(options.timeRange);
     if (range) {
       if (range.start !== null) {
         where.push("s.last_active_at >= ?");
@@ -1473,7 +1473,7 @@ export class SqliteHistoryStore implements HistoryStore {
     }
 
     if (options.timeRange !== undefined) {
-      const range = parseTimeRange(options.timeRange);
+      const range = resolveTimeRange(options.timeRange);
       if (range) {
         if (range.start !== null) {
           subWhere.push("last_active_at >= ?");

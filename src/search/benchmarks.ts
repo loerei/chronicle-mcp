@@ -1,6 +1,6 @@
-import type { SessionBenchmarkMetrics, StepData, ToolUsageReport, ToolUsageStatsOptions } from "../adapters/types.js";
+import type { SessionBenchmarkMetrics, StepData, ToolUsageReport } from "../adapters/types.js";
 import { estimateTokensFromText } from "../adapters/utils.js";
-import { getStore } from "../db.js";
+import { getStore, type ToolUsageStatsOptions } from "../db.js";
 import { computeCostSavingsPercent } from "../presentation.js";
 
 interface StepAnalysis {

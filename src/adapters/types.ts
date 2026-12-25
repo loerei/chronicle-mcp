@@ -1,3 +1,40 @@
+export const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+
+export type ToolErrorCode =
+  | "INVALID_ARGUMENT"
+  | "INVALID_TIME_RANGE"
+  | "SESSION_NOT_FOUND"
+  | "INVALID_SESSION_PREFIX"
+  | "AMBIGUOUS_SESSION_ID"
+  | "NO_ACTIVE_PROJECT"
+  | "INVALID_OUTPUT_PATH"
+  | "PATH_BLOCKED"
+  | "IO_ERROR"
+  | "EMBEDDING_UNAVAILABLE"
+  | "SYNC_FAILED"
+  | "STORE_ERROR";
+
+export class ToolDomainError extends Error {
+  readonly code: ToolErrorCode;
+  constructor(code: ToolErrorCode, message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "ToolDomainError";
+    this.code = code;
+  }
+}
+
+export type ToolWarningCode =
+  | "EMBEDDING_FALLBACK_TO_KEYWORD"
+  | "TRANSCRIPT_BUDGET_TRUNCATED"
+  | "FIELD_TRUNCATED"
+  | "MISSING_SESSIONS_SKIPPED"
+  | "MIXED_TOKEN_SOURCES"
+  | "ARTIFACT_SKIPPED"
+  | "SYNC_SKIPPED_COOLDOWN"
+  | "SYNC_CANCELLED"
+  | "SYNC_PARTIAL_FAILURE"
+  | "DELIVERY_UNVERIFIED";
+
 export interface SessionData {
   id: string;
   adapter: string;
@@ -124,7 +161,7 @@ export type TranscriptDetailLevel = TranscriptComponentDetailLevel | GranularDet
 export interface ToolFilterOptions {
   name?: string | string[];
   server?: string;
-  status?: "DONE" | "ERROR";
+  status?: "DONE" | "ERROR" | "PENDING";
   kind?: "mcp" | "command" | "native" | "subagent";
 }
 
@@ -154,28 +191,6 @@ export interface TranscriptQueryOptions {
   startStep?: number;
   /** Transitional property for legacy query compatibility */
   endStep?: number;
-  /** Transitional property for legacy query compatibility */
-  categories?: string[];
-  /** Transitional property for legacy query compatibility */
-  sources?: string[];
-  /** Transitional property for legacy query compatibility */
-  sort?: string;
-}
-
-export interface SearchHistoryFilter {
-  onlyUserPrompts?: boolean;
-  onlySubagents?: boolean;
-  role?: string;
-  hasErrors?: boolean;
-}
-
-export interface SearchHistoryOptions {
-  query: string;
-  mode?: "hybrid" | "semantic" | "keyword";
-  scope?: "workspace" | "all";
-  projectPath?: string;
-  filter?: SearchHistoryFilter;
-  limit?: number;
 }
 
 export interface SearchHistoryResult {
@@ -288,18 +303,20 @@ export interface SessionBenchmarkMetrics {
   estimatedOutputTokens: number;
   errorStepsCount: number;
   hasDetailedSteps: boolean;
+  adapter?: string;
+  role?: string;
+  projectPath?: string | null;
+  tokenSource?: "exact" | "estimated" | "mixed" | "none";
+  cacheWriteTokens?: number;
+  thinkingTokens?: number;
+  undoneStepCount?: number;
+  checkpointStepIndices?: number[];
+  topTools?: PerToolStat[];
 }
 
 export interface ArtifactDescriptor {
   sessionId: string;
   filename: string;
-}
-
-export interface ToolUsageStatsOptions {
-  limit?: number;
-  projectPath?: string;
-  scope?: "workspace" | "all";
-  timeRange?: string;
 }
 
 export interface PerToolStat {

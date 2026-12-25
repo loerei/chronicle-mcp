@@ -16,6 +16,7 @@ function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     autoSyncCooldownMs: 5000,
     forceFullSync: false,
     disableStatCache: false,
+    enableGuideTool: false,
     ...overrides,
   });
 }

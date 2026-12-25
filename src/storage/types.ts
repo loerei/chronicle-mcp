@@ -2,13 +2,13 @@ import type {
   ArtifactDescriptor,
   SessionData,
   SessionInbox,
+  SessionLifecycle,
   SessionRelationshipResult,
   StepData,
   ToolUsageReport,
-  ToolUsageStatsOptions,
   TurnData,
 } from "../adapters/types.js";
-
+import type { TimeRangeBounds } from "./filters.js";
 import type { OpenDatabaseOptions } from "./pragmas.js";
 
 export type { OpenDatabaseOptions };
@@ -18,16 +18,123 @@ export interface SqliteHistoryStoreOptions extends OpenDatabaseOptions {
 }
 
 export interface ListSessionsOptions {
+  sessionIds?: string[];
   projectPath?: string;
   scope?: "workspace" | "all";
   adapter?: string;
   parentId?: string;
+  rootId?: string;
+  lifecycleStatus?: SessionLifecycle["status"];
+  filePath?: string;
   role?: string;
   hasErrors?: boolean;
-  timeRange?: string; // "start:end" epoch ms
+  timeRange?: string | TimeRangeBounds;
   limit?: number;
   offset?: number;
   sortBy?: "active" | "created";
+}
+
+export interface ListProjectsOptions {
+  adapter?: string;
+  projectPath?: string;
+  scope?: "workspace" | "all";
+  timeRange?: string | TimeRangeBounds;
+  limit?: number;
+  offset?: number;
+  sortBy?: "active" | "sessions" | "path";
+}
+
+export interface ProjectSummary {
+  projectPath: string | null;
+  sessionCount: number;
+  totalTurns: number;
+  totalSteps: number;
+  errorCount: number;
+  lastActiveAt: number;
+}
+
+export interface ToolUsageStatsOptions {
+  sessionIds?: string[];
+  includeSubtree?: boolean;
+  adapter?: string;
+  serverName?: string;
+  toolName?: string;
+  minCalls?: number;
+  thrashThreshold?: number;
+  onlyThrashing?: boolean;
+  topN?: number;
+  sortBy?: "calls" | "errors" | "failureRate" | "avgDurationMs";
+  maxDurationMs?: number | null;
+  limit?: number;
+  projectPath?: string;
+  scope?: "workspace" | "all";
+  timeRange?: string | TimeRangeBounds;
+}
+
+export type SessionIdResolution =
+  | { status: "exact"; sessionId: string }
+  | { status: "prefix"; sessionId: string }
+  | {
+      status: "ambiguous";
+      prefix: string;
+      candidates: Array<{ id: string; title: string; adapter: string; lastActiveAt?: number }>;
+    }
+  | { status: "not_found"; input: string }
+  | { status: "invalid_prefix"; input: string };
+
+export interface IndexHealth {
+  totalSessions: number;
+  totalTurns: number;
+  totalSteps: number;
+  embeddedTurns: number;
+  embeddingCoverage: number;
+  dbSizeBytes?: number;
+  lastSyncedAt?: number;
+}
+
+export interface QueryStepsOptions {
+  sessionIds?: string[];
+  includeSubtree?: boolean;
+  adapter?: string;
+  projectPath?: string;
+  scope?: "workspace" | "all";
+  turnIndex?: number;
+  startTurn?: number;
+  endTurn?: number;
+  startStep?: number;
+  endStep?: number;
+  category?: "user" | "agent" | "execution" | "system";
+  kind?: "mcp" | "command" | "native" | "subagent";
+  status?: "DONE" | "ERROR" | "PENDING";
+  toolName?: string | string[];
+  serverName?: string;
+  filePath?: string;
+  exitCode?: number;
+  nonZeroExitOnly?: boolean;
+  minDurationMs?: number;
+  subagentSessionId?: string;
+  hasError?: boolean;
+  includeUndone?: boolean;
+  includePayloads?: boolean;
+  timeRange?: string | TimeRangeBounds;
+  groupBy?: "session" | "tool" | "server" | "status" | "category" | "kind" | "turn";
+  order?: "chronological" | "reverse_chronological";
+  limit?: number;
+  offset?: number;
+}
+
+export interface QueryStepsGroup {
+  key: string;
+  count: number;
+  errorCount: number;
+}
+
+export interface QueryStepsResult {
+  steps: Array<StepData & { sessionId?: string; errorMessage?: string }>;
+  groups?: QueryStepsGroup[];
+  totalCount: number;
+  hasMore: boolean;
+  missingSessionIds?: string[];
 }
 
 export interface GetTurnsOptions {
@@ -93,11 +200,15 @@ export interface SearchResult {
 }
 
 export interface SearchHistoryFilter {
+  adapter?: string;
+  sessionId?: string;
+  rootId?: string;
+  onlyRoot?: boolean;
   role?: string;
   hasErrors?: boolean;
   onlySubagents?: boolean;
   onlyUserPrompts?: boolean;
-  timeRange?: string; // "start:end"
+  timeRange?: string | TimeRangeBounds;
 }
 
 export type VectorInput = Float32Array | Buffer | number[];
