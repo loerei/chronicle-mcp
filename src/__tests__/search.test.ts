@@ -172,15 +172,15 @@ describe("Chronicle Search Engine Tests", () => {
       mode: "keyword",
       projectPath: "d:/projects/c",
     });
-    assert.strictEqual(hitsC.length, 1);
-    assert.strictEqual(hitsC[0].sessionId, "session-c");
+    assert.strictEqual(hitsC.results.length, 1);
+    assert.strictEqual(hitsC.results[0].sessionId, "session-c");
 
     const hitsNone = await searchHistory({
       query: "Match",
       mode: "keyword",
       projectPath: "d:/projects/nonexistent",
     });
-    assert.strictEqual(hitsNone.length, 0);
+    assert.strictEqual(hitsNone.results.length, 0);
   });
 
   it("should insert, query, and slice session steps correctly", async () => {

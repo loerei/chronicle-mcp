@@ -3,8 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { SessionData, StepData, TurnData } from "../adapters/types.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { type SessionData, type StepData, ToolDomainError, type TurnData } from "../adapters/types.js";
 import { loadConfig } from "../config.js";
 import { SqliteHistoryStore, setStore } from "../db.js";
 import { EMBEDDING_DIMENSION, type EmbeddingClient, getEmbeddingClient, setEmbeddingClient } from "../embeddings.js";
@@ -196,17 +196,55 @@ describe("Edge-Case Coverage Contracts", () => {
       expect(legacyRes.length).toBe(1);
       expect(legacyRes[0]).toMatchObject({ sessionId: "search-edge-1", stepIndex: 1 });
 
-      setEmbeddingClient({
-        embed: async () => {
-          throw new Error("Simulated ONNX failure");
-        },
+      const prevClient = getEmbeddingClient();
+      const stderrLines: string[] = [];
+      const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+        stderrLines.push(String(chunk));
+        return true;
       });
-      const fallbackRes = await searchHistory({
-        query: "alpha unique keyword",
-        mode: "hybrid",
-        limit: 5,
-      });
-      expect(fallbackRes.length).toBeGreaterThan(0);
+      try {
+        const homeModelPath = path.join(os.homedir(), "models", "onnx.bin");
+        setEmbeddingClient({
+          embed: async () => {
+            throw new Error(`Simulated ONNX failure at ${homeModelPath}`);
+          },
+        });
+        const fallbackRes = await searchHistory({
+          query: "alpha unique keyword",
+          mode: "hybrid",
+          limit: 5,
+        });
+        expect(fallbackRes.results.length).toBeGreaterThan(0);
+        expect(fallbackRes.requestedMode).toBe("hybrid");
+        expect(fallbackRes.effectiveMode).toBe("keyword");
+        expect(fallbackRes.warnings.some((w) => w.code === "EMBEDDING_FALLBACK_TO_KEYWORD")).toBe(true);
+
+        const warnRecord = stderrLines
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .map((l) => JSON.parse(l) as Record<string, unknown>)
+          .find((r) => r.event === "search.embedding_fallback");
+        expect(warnRecord).toBeDefined();
+        expect(warnRecord?.code).toBe("EMBEDDING_FALLBACK_TO_KEYWORD");
+        expect(warnRecord?.cause).toBeDefined();
+        expect(JSON.stringify(warnRecord)).not.toContain(os.homedir());
+        expect(JSON.stringify(warnRecord)).toContain("onnx.bin");
+
+        await expect(
+          searchHistory({
+            query: "alpha unique keyword",
+            mode: "semantic",
+            limit: 5,
+          }),
+        ).rejects.toMatchObject({
+          name: ToolDomainError.name,
+          code: "EMBEDDING_UNAVAILABLE",
+          cause: expect.any(Error),
+        });
+      } finally {
+        setEmbeddingClient(prevClient);
+        stderrSpy.mockRestore();
+      }
     } finally {
       sqlite.close();
     }

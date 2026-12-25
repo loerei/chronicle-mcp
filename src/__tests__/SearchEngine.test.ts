@@ -2,10 +2,12 @@ import assert from "node:assert";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, it } from "vitest";
-import type { SessionData, StepData, TurnData } from "../adapters/types.js";
+import { afterEach, beforeEach, describe, it, vi } from "vitest";
+import { type SessionData, type StepData, ToolDomainError, type TurnData } from "../adapters/types.js";
 import { SqliteHistoryStore, sanitizeFts5Query, setStore } from "../db.js";
 import { EMBEDDING_DIMENSION, type EmbeddingClient, getEmbeddingClient, setEmbeddingClient } from "../embeddings.js";
+import { formatSearchHistoryMarkdown, projectFields } from "../presentation.js";
+import { MAX_SEARCH_CANDIDATE_POOL, tryFormatPayload } from "../search/hybrid.js";
 import { queryTranscript, searchHistory } from "../search.js";
 import { MockEmbeddingClient } from "./doubles/MockEmbeddingClient.js";
 
@@ -73,27 +75,33 @@ describe("SearchEngine & Progressive Disclosure Test Suite", () => {
       query: "SessionParser",
       mode: "keyword",
     });
-    assert.strictEqual(hitsSymbol.length, 1);
-    assert.strictEqual(hitsSymbol[0].sessionId, "sess-fts-1");
+    assert.strictEqual(hitsSymbol.results.length, 1);
+    assert.strictEqual(hitsSymbol.results[0].sessionId, "sess-fts-1");
+    assert.strictEqual(hitsSymbol.requestedMode, "keyword");
+    assert.strictEqual(hitsSymbol.effectiveMode, "keyword");
+    assert.strictEqual(hitsSymbol.scoreKind, "rank_reciprocal");
 
     // Path match
     const hitsPath = await searchHistory({
       query: "src/db.ts",
       mode: "keyword",
     });
-    assert.strictEqual(hitsPath.length, 1);
+    assert.strictEqual(hitsPath.results.length, 1);
 
     // Sanitization with quotes & special characters
     const sanitized = sanitizeFts5Query('error: "ERR_INVALID_ARG" --test');
     assert.ok(sanitized);
     assert.ok(!sanitized.includes('""ERR_INVALID_ARG""'));
 
-    // Empty query short-circuit
+    // Empty query short-circuit (zero embedding calls)
+    const embedSpy = vi.spyOn(mockEmbeddings, "embed");
     const emptyHits = await searchHistory({
       query: "   ",
-      mode: "keyword",
+      mode: "hybrid",
     });
-    assert.deepStrictEqual(emptyHits, []);
+    assert.deepStrictEqual(emptyHits.results, []);
+    assert.strictEqual(embedSpy.mock.calls.length, 0);
+    embedSpy.mockRestore();
   });
 
   // Scenario 2: Vector Semantic Search Mode
@@ -153,11 +161,13 @@ describe("SearchEngine & Progressive Disclosure Test Suite", () => {
       mode: "semantic",
       limit: 2,
     });
-    assert.strictEqual(hits.length, 2);
-    assert.strictEqual(hits[0].turnIndex, 1);
-    assert.ok(hits[0].score > 0.99);
-    assert.strictEqual(hits[1].turnIndex, 2);
-    assert.ok(Math.abs(hits[1].score) < 1e-4);
+    assert.strictEqual(hits.results.length, 2);
+    assert.strictEqual(hits.effectiveMode, "semantic");
+    assert.strictEqual(hits.scoreKind, "cosine");
+    assert.strictEqual(hits.results[0].turnIndex, 1);
+    assert.ok(hits.results[0].score > 0.99);
+    assert.strictEqual(hits.results[1].turnIndex, 2);
+    assert.ok(Math.abs(hits.results[1].score) < 1e-4);
   });
 
   // Scenario 3: Hybrid Search & RRF Fusion
@@ -219,9 +229,12 @@ describe("SearchEngine & Progressive Disclosure Test Suite", () => {
       mode: "hybrid",
       limit: 5,
     });
-    assert.ok(hits.length >= 1);
-    assert.strictEqual(hits[0].turnIndex, 1);
-    assert.strictEqual(hits[0].conversationLink, "conversation://sess-hybrid-1");
+    assert.ok(hits.results.length >= 1);
+    assert.strictEqual(hits.requestedMode, "hybrid");
+    assert.strictEqual(hits.effectiveMode, "hybrid");
+    assert.strictEqual(hits.scoreKind, "rrf");
+    assert.strictEqual(hits.results[0].turnIndex, 1);
+    assert.strictEqual(hits.results[0].conversationLink, "conversation://sess-hybrid-1");
   });
 
   // Scenario 4: Search Filters
@@ -293,8 +306,8 @@ describe("SearchEngine & Progressive Disclosure Test Suite", () => {
       mode: "keyword",
       filter: { role: "researcher" },
     });
-    assert.strictEqual(roleHits.length, 1);
-    assert.strictEqual(roleHits[0].sessionId, "sess-child");
+    assert.strictEqual(roleHits.results.length, 1);
+    assert.strictEqual(roleHits.results[0].sessionId, "sess-child");
 
     // Filter by hasErrors
     const errorHits = await searchHistory({
@@ -302,8 +315,8 @@ describe("SearchEngine & Progressive Disclosure Test Suite", () => {
       mode: "keyword",
       filter: { hasErrors: true },
     });
-    assert.strictEqual(errorHits.length, 1);
-    assert.strictEqual(errorHits[0].sessionId, "sess-parent");
+    assert.strictEqual(errorHits.results.length, 1);
+    assert.strictEqual(errorHits.results[0].sessionId, "sess-parent");
 
     // Filter by onlySubagents
     const subHits = await searchHistory({
@@ -311,8 +324,8 @@ describe("SearchEngine & Progressive Disclosure Test Suite", () => {
       mode: "keyword",
       filter: { onlySubagents: true },
     });
-    assert.strictEqual(subHits.length, 1);
-    assert.strictEqual(subHits[0].sessionId, "sess-child");
+    assert.strictEqual(subHits.results.length, 1);
+    assert.strictEqual(subHits.results[0].sessionId, "sess-child");
 
     // Filter by onlyUserPrompts
     const promptOnlyHits = await searchHistory({
@@ -320,7 +333,7 @@ describe("SearchEngine & Progressive Disclosure Test Suite", () => {
       mode: "keyword",
       filter: { onlyUserPrompts: true },
     });
-    assert.strictEqual(promptOnlyHits.length, 1);
+    assert.strictEqual(promptOnlyHits.results.length, 1);
   });
 
   // Scenario 5: Symmetric Negative Turn Index Slicing
@@ -824,5 +837,198 @@ describe("SearchEngine & Progressive Disclosure Test Suite", () => {
     const [afterReset] = await client.embed(["custom text"]);
     assert.ok(afterReset instanceof Float32Array);
     assert.strictEqual(afterReset.length, EMBEDDING_DIMENSION);
+  });
+
+  it("13. Two-phase hydration, pagination, candidate pool cap, limits, matchedField, and skipped missing rows", async () => {
+    const turns: TurnData[] = [];
+    for (let i = 1; i <= 28; i++) {
+      turns.push({
+        turnIndex: i,
+        userPrompt: `paginated search item ${i} ${"u".repeat(250)}`,
+        assistantResponse: `assistant reply ${i}`,
+        turnText: `paginated search item ${i} assistant reply ${i}`,
+        turnVector: new Float32Array(EMBEDDING_DIMENSION),
+        createdAt: 1000 + i,
+      });
+    }
+    store.saveSession(
+      {
+        id: "sess-page-1",
+        title: "Pagination Session",
+        adapter: "antigravity",
+        projectPath: "d:/Projects/chronicle-mcp",
+        firstPrompt: "paginated search",
+        createdAt: 1000,
+        lastActiveAt: 2000,
+      },
+      turns,
+      [],
+    );
+
+    const ftsSpy = vi.spyOn(store, "searchTurnsFTS");
+    const vecSpy = vi.spyOn(store, "searchTurnsVector");
+    const hydrateSpy = vi.spyOn(store, "getTurnsByIds");
+    const embedSpy = vi.spyOn(mockEmbeddings, "embed");
+
+    // limit: 0 short-circuits with zero FTS/vector/embedding calls
+    const zeroRes = await searchHistory({ query: "paginated", mode: "hybrid", limit: 0 });
+    assert.strictEqual(zeroRes.results.length, 0);
+    assert.strictEqual(ftsSpy.mock.calls.length, 0);
+    assert.strictEqual(vecSpy.mock.calls.length, 0);
+    assert.strictEqual(embedSpy.mock.calls.length, 0);
+
+    // offset: 20, limit: 5 -> non-empty page, hydrateFullText: false, getTurnsByIds called once with 5 winning IDs
+    const pageRes = await searchHistory({ query: "paginated", mode: "hybrid", offset: 20, limit: 5 });
+    assert.strictEqual(pageRes.results.length, 5);
+    assert.strictEqual(ftsSpy.mock.calls[0]?.[2]?.hydrateFullText, false);
+    assert.strictEqual(vecSpy.mock.calls[0]?.[2]?.hydrateFullText, false);
+    assert.strictEqual(hydrateSpy.mock.calls.length, 1);
+    assert.strictEqual(hydrateSpy.mock.calls[0]?.[0]?.length, 5);
+
+    // maxFieldChars: 0 returns full >250-char prompt untruncated
+    const fullRes = await searchHistory({ query: "paginated", mode: "keyword", limit: 150, maxFieldChars: 0 });
+    assert.strictEqual(fullRes.results.length, 28);
+    assert.ok(fullRes.results[0].matchedUserPrompt.length > 250);
+
+    // Extreme offset caps candidateLimit at MAX_SEARCH_CANDIDATE_POOL and warns
+    ftsSpy.mockClear();
+    const extremeRes = await searchHistory({ query: "paginated", mode: "keyword", offset: 5000, limit: 100 });
+    assert.strictEqual(ftsSpy.mock.calls[0]?.[1], MAX_SEARCH_CANDIDATE_POOL);
+    assert.ok(extremeRes.warnings.some((w) => w.code === "FIELD_TRUNCATED"));
+
+    // Concurrent deletion / undone row omitted by getTurnsByIds is skipped without throwing TypeError
+    const origGetTurnsByIds = store.getTurnsByIds.bind(store);
+    hydrateSpy.mockImplementationOnce((ids) => {
+      const m = origGetTurnsByIds(ids);
+      const firstKey = m.keys().next().value;
+      if (firstKey !== undefined) m.delete(firstKey);
+      return m;
+    });
+    const skippedRes = await searchHistory({ query: "paginated", mode: "keyword", limit: 5 });
+    assert.strictEqual(skippedRes.results.length, 4);
+
+    // >100 limit is not silently clamped to 100
+    const manyTurns: TurnData[] = [];
+    for (let i = 1; i <= 110; i++) {
+      manyTurns.push({
+        turnIndex: i,
+        userPrompt: `bulkneedle item ${i}`,
+        assistantResponse: `bulk reply ${i}`,
+        turnText: `bulkneedle item ${i} bulk reply ${i}`,
+        turnVector: new Float32Array(EMBEDDING_DIMENSION),
+        createdAt: 1000 + i,
+      });
+    }
+    store.saveSession(
+      {
+        id: "sess-bulk-1",
+        title: "Bulk",
+        adapter: "antigravity",
+        projectPath: "d:/Projects/chronicle-mcp",
+        firstPrompt: "bulkneedle",
+        createdAt: 1000,
+        lastActiveAt: 2000,
+      },
+      manyTurns,
+      [],
+    );
+    const bulkRes = await searchHistory({ query: "bulkneedle", mode: "keyword", limit: 150 });
+    assert.strictEqual(bulkRes.results.length, 110);
+
+    ftsSpy.mockRestore();
+    vecSpy.mockRestore();
+    hydrateSpy.mockRestore();
+    embedSpy.mockRestore();
+  });
+
+  it("14. matchedAssistantSnippet past char 200, expandTop, onlyUserPrompts guard, embedding errors, and tryFormatPayload", async () => {
+    const longPrefix = "p".repeat(240);
+    store.saveSession(
+      {
+        id: "sess-assist-1",
+        title: "Assistant Match",
+        adapter: "antigravity",
+        projectPath: "d:/Projects/chronicle-mcp",
+        firstPrompt: "generic question",
+        createdAt: 1000,
+        lastActiveAt: 2000,
+      },
+      [
+        {
+          turnIndex: 1,
+          userPrompt: "generic question",
+          assistantResponse: `${longPrefix} UniqueDeepMarkerFound`,
+          turnText: `generic question ${longPrefix} UniqueDeepMarkerFound`,
+          turnVector: new Float32Array(EMBEDDING_DIMENSION),
+          createdAt: 1000,
+        },
+      ],
+      [],
+    );
+
+    const assistRes = await searchHistory(
+      { query: "UniqueDeepMarkerFound", mode: "keyword", expandTop: 1 },
+      {
+        expandTurn: async (sid, tIdx) => `EXPANDED:${sid}:${tIdx}`,
+      },
+    );
+    assert.strictEqual(assistRes.results.length, 1);
+    assert.strictEqual(assistRes.results[0].matchedField, "assistant");
+    assert.strictEqual(assistRes.results[0].expanded, "EXPANDED:sess-assist-1:1");
+    const assistMd = formatSearchHistoryMarkdown("UniqueDeepMarkerFound", assistRes.results, "keyword");
+    assert.ok(assistMd.includes("pppp"));
+    assert.ok(!assistMd.includes("generic question"));
+    const assistProj = projectFields(assistRes.results, ["snippet"], "search");
+    assert.ok(String(assistProj[0].snippet).includes("pppp"));
+
+    // onlyUserPrompts: true rejected in hybrid and semantic modes
+    for (const badMode of ["hybrid", "semantic"] as const) {
+      await assert.rejects(
+        () => searchHistory({ query: "generic", mode: badMode, filter: { onlyUserPrompts: true } }),
+        (err: unknown) => err instanceof ToolDomainError && err.code === "INVALID_ARGUMENT",
+      );
+    }
+
+    // Empty / undefined query vectors trigger EMBEDDING_UNAVAILABLE in semantic and fallback in hybrid
+    for (const badVec of [[], [undefined]] as unknown as Float32Array[][]) {
+      setEmbeddingClient({ embed: async () => badVec });
+      await assert.rejects(
+        () => searchHistory({ query: "generic", mode: "semantic" }),
+        (err: unknown) => err instanceof ToolDomainError && err.code === "EMBEDDING_UNAVAILABLE",
+      );
+      const fb = await searchHistory({ query: "generic", mode: "hybrid" });
+      assert.strictEqual(fb.effectiveMode, "keyword");
+      assert.ok(fb.warnings.some((w) => w.code === "EMBEDDING_FALLBACK_TO_KEYWORD"));
+    }
+
+    // Hybrid mode propagates store.searchTurnsVector errors instead of masking them as fallback
+    setEmbeddingClient(mockEmbeddings);
+    const vecErrSpy = vi.spyOn(store, "searchTurnsVector").mockImplementationOnce(() => {
+      throw new Error("Simulated vector store failure");
+    });
+    await assert.rejects(() => searchHistory({ query: "generic", mode: "hybrid" }), /Simulated vector store failure/);
+    vecErrSpy.mockRestore();
+
+    // tryFormatPayload checks
+    assert.strictEqual(tryFormatPayload(null, 10), "");
+    assert.strictEqual(tryFormatPayload(undefined, 10), "");
+    assert.strictEqual(tryFormatPayload("\x1b[31merror\x1b[0m", 10), "error");
+    const emojiTrunc = tryFormatPayload("a😀b", 2);
+    assert.ok(emojiTrunc.startsWith("a\n... [Truncated: output exceeded 2 characters]"));
+    assert.ok(!emojiTrunc.includes("\uD83D"));
+    assert.strictEqual(tryFormatPayload({ a: 1 }, 0), '{\n  "a": 1\n}');
+    assert.strictEqual(tryFormatPayload('{"a":1}', 100, { pretty: false }), '{"a":1}');
+    const parseSpy = vi.spyOn(JSON, "parse");
+    tryFormatPayload(`{"a":"${"x".repeat(50)}"}`, 10);
+    assert.strictEqual(parseSpy.mock.calls.length, 0);
+    parseSpy.mockRestore();
+
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    assert.strictEqual(tryFormatPayload(circular, 100, { pretty: true }), "[object Object]");
+    assert.strictEqual(tryFormatPayload(circular, 100, { pretty: false }), "[object Object]");
+
+    assert.throws(() => tryFormatPayload({}, Number.NaN), RangeError);
+    assert.throws(() => tryFormatPayload({}, -1), RangeError);
   });
 });
