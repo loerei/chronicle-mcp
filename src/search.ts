@@ -1,9 +1,16 @@
 export {
+  analyzeSteps,
+  type BenchmarkEngineDeps,
+  type ComputeBenchmarksGroup,
+  type ComputeBenchmarksOptions,
   computeSessionBenchmarks,
   getToolUsageStats,
   isCheckpointStep,
   isConversationalStep,
   isPlannerResponseStep,
+  type SessionBenchmarksResponse,
+  type StepAnalysis,
+  simulateCaching,
 } from "./search/benchmarks.js";
 export { generateInteractiveContextChartHtml, type StepContextPoint } from "./search/chart.js";
 export {

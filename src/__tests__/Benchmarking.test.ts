@@ -1,9 +1,10 @@
 import assert from "node:assert";
-import { afterEach, beforeEach, describe, it } from "vitest";
-import type { SessionData, StepData, TurnData } from "../adapters/types.js";
+import zlib from "node:zlib";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { type SessionData, type StepData, ToolDomainError, type TurnData } from "../adapters/types.js";
 import { SqliteHistoryStore, setStore } from "../db.js";
 import { type EmbeddingClient, getEmbeddingClient, setEmbeddingClient } from "../embeddings.js";
-import { computeSessionBenchmarks, searchHistory } from "../search.js";
+import { analyzeSteps, computeSessionBenchmarks, searchHistory, simulateCaching } from "../search.js";
 import { MockEmbeddingClient } from "./doubles/MockEmbeddingClient.js";
 
 describe("Benchmarking Logic", () => {
@@ -16,9 +17,10 @@ describe("Benchmarking Logic", () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     setEmbeddingClient(originalEmbeddingClient);
     sqliteStore.close();
-    setStore(null as any);
+    setStore(null as unknown as SqliteHistoryStore);
   });
 
   it("should calculate session benchmark metrics and caching simulation correctly", async () => {
@@ -531,9 +533,9 @@ describe("Benchmarking Logic", () => {
       limit: 5,
     });
     assert.strictEqual(embedCallCount, 1, "Hybrid search should issue exactly one embedding call per query");
-    assert.strictEqual(hits.length, 5, "Hybrid search must enforce requested limit across 50 indexed turns");
-    assert.strictEqual(hits[0].sessionId, "perf-session-1");
-    assert.strictEqual(hits[0].turnIndex, 1);
+    assert.strictEqual(hits.results.length, 5, "Hybrid search must enforce requested limit across 50 indexed turns");
+    assert.strictEqual(hits.results[0].sessionId, "perf-session-1");
+    assert.strictEqual(hits.results[0].turnIndex, 1);
   });
 
   it("should generate interactive HTML line chart HTML string correctly", async () => {
@@ -1152,5 +1154,364 @@ describe("Benchmarking Logic", () => {
     assert.ok(!html.includes(xssTitle));
     assert.ok(html.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert.ok(html.includes("&lt;img src=x onerror=alert(2)&gt;"));
+  });
+
+  it("matches exact O(1) simulateCaching arithmetic on non-zero checkpoint steps", () => {
+    const steps: StepData[] = [
+      { stepIndex: 0, turnIndex: 1, category: "system", type: "CHECKPOINT", status: "DONE", content: "ckpt" },
+      { stepIndex: 1, turnIndex: 1, category: "user", status: "DONE", content: "user" },
+      { stepIndex: 2, turnIndex: 1, category: "agent", status: "DONE", content: "model1" },
+      { stepIndex: 3, turnIndex: 1, category: "agent", status: "DONE", content: "model2" },
+    ];
+    const ctx = [100, 50, 20, 30];
+    const out = [0, 0, 20, 30];
+    const res = simulateCaching(steps, ctx, out);
+
+    assert.strictEqual(res.cumulativeInputTokens, 320);
+    assert.strictEqual(res.cacheHitTokens, 170);
+    assert.strictEqual(res.cacheMissTokens, 150);
+    assert.strictEqual(res.peakContextSize, 170);
+    assert.strictEqual(res.currentContextSize, 200);
+    assert.strictEqual(res.checkpointsCount, 1);
+    assert.deepStrictEqual(res.checkpointStepIndices, [0]);
+  });
+
+  it("tracks tokenSource, cacheWriteTokens, thinkingTokens, undone counts, missingSessionIds, MIXED_TOKEN_SOURCES, subtree, toolBreakdown, groups, and fields", async () => {
+    const store = sqliteStore;
+    setStore(store);
+
+    const exactId = "bench-v3-exact-root";
+    const childId = "bench-v3-exact-child";
+    const estId = "bench-v3-estimated-1";
+
+    store.saveSession(
+      {
+        id: exactId,
+        adapter: "antigravity",
+        title: "Exact Root",
+        role: "Lead",
+        projectPath: "/repo/demo",
+        createdAt: 1000,
+        firstPrompt: "start",
+      },
+      [
+        {
+          turnIndex: 1,
+          userPrompt: "active",
+          assistantResponse: "ok",
+          inputTokens: 100,
+          outputTokens: 20,
+          thinkingTokens: 5,
+          isUndone: false,
+          createdAt: 1000,
+        },
+        {
+          turnIndex: 2,
+          userPrompt: "undone",
+          assistantResponse: "gone",
+          inputTokens: 9999,
+          outputTokens: 9999,
+          thinkingTokens: 9999,
+          isUndone: true,
+          createdAt: 1500,
+        },
+      ],
+      [
+        {
+          stepIndex: 0,
+          turnIndex: 1,
+          category: "agent",
+          status: "DONE",
+          content: "reply",
+          inputTokens: 100,
+          cacheReadTokens: 40,
+          cacheWriteTokens: 15,
+          contextTokens: 155,
+          outputTokens: 20,
+          thinkingTokens: 5,
+          tokenSource: "exact",
+          createdAt: 1000,
+        },
+        {
+          stepIndex: 1,
+          turnIndex: 1,
+          category: "execution",
+          kind: "mcp",
+          serverName: "github",
+          toolName: "list_issues",
+          status: "DONE",
+          toolDurationMs: 25,
+          createdAt: 1100,
+        },
+        {
+          stepIndex: 2,
+          turnIndex: 2,
+          category: "agent",
+          status: "DONE",
+          content: "undone step",
+          inputTokens: 8888,
+          contextTokens: 8888,
+          outputTokens: 8888,
+          thinkingTokens: 8888,
+          tokenSource: "exact",
+          isUndone: true,
+          createdAt: 1500,
+        },
+      ],
+    );
+
+    store.saveSession(
+      {
+        id: childId,
+        adapter: "antigravity",
+        title: "Exact Child",
+        parentId: exactId,
+        rootId: exactId,
+        depth: 1,
+        createdAt: 1200,
+        firstPrompt: "sub",
+      },
+      [{ turnIndex: 1, userPrompt: "sub", assistantResponse: "done", createdAt: 1200 }],
+      [
+        {
+          stepIndex: 0,
+          turnIndex: 1,
+          category: "agent",
+          status: "DONE",
+          content: "subreply",
+          inputTokens: 50,
+          cacheReadTokens: 10,
+          cacheWriteTokens: 5,
+          contextTokens: 65,
+          outputTokens: 10,
+          thinkingTokens: 2,
+          tokenSource: "exact",
+          createdAt: 1200,
+        },
+      ],
+    );
+
+    store.saveSession(
+      {
+        id: estId,
+        adapter: "cursor",
+        title: "Estimated Session",
+        createdAt: 2000,
+        firstPrompt: "hello",
+      },
+      [{ turnIndex: 1, userPrompt: "hello", assistantResponse: "world", thinkingTokens: 12, createdAt: 2000 }],
+      [
+        { stepIndex: 0, turnIndex: 1, category: "user", status: "DONE", content: "hello", createdAt: 2000 },
+        { stepIndex: 1, turnIndex: 1, category: "agent", status: "DONE", content: "world", createdAt: 2100 },
+      ],
+    );
+
+    // Groups without top-level sessionIds + missing ID + mixed sources + tool breakdown
+    const resp = await computeSessionBenchmarks(
+      {
+        groups: [
+          { name: "Exact", sessionIds: [exactId] },
+          { name: "Est", sessionIds: [estId, "missing-bench-xyz"] },
+        ],
+        includeToolBreakdown: true,
+        topTools: 5,
+      },
+      { store },
+    );
+
+    expect(resp.missingSessionIds).toEqual(["missing-bench-xyz"]);
+    expect(resp.warnings.some((w) => w.code === "MISSING_SESSIONS_SKIPPED")).toBe(true);
+    expect(resp.warnings.some((w) => w.code === "MIXED_TOKEN_SOURCES")).toBe(true);
+    expect(resp.metrics).toHaveLength(2);
+
+    const exactM = resp.metrics.find((m) => m.sessionId === exactId);
+    expect(exactM?.tokenSource).toBe("exact");
+    expect(exactM?.exactStepCount).toBe(1);
+    expect(exactM?.cacheWriteTokens).toBe(15);
+    expect(exactM?.thinkingTokens).toBe(5);
+    expect(exactM?.undoneTurnCount).toBe(1);
+    expect(exactM?.undoneStepCount).toBe(1);
+    expect(exactM?.totalTurns).toBe(1);
+    expect(exactM?.totalSteps).toBe(2);
+    expect(exactM?.cumulativeInputTokens).toBe(155);
+    expect(exactM?.adapter).toBe("antigravity");
+    expect(exactM?.role).toBe("Lead");
+    expect(exactM?.projectPath).toBe("/repo/demo");
+    expect(exactM?.topTools?.length).toBeGreaterThan(0);
+
+    const estM = resp.metrics.find((m) => m.sessionId === estId);
+    expect(estM?.tokenSource).toBe("estimated");
+    expect(estM?.thinkingTokens).toBe(12);
+    expect(estM?.cacheWriteTokens).toBe(0);
+    expect(Number.isNaN(estM?.durationMs)).toBe(false);
+
+    // Subtree rollup
+    const subResp = await computeSessionBenchmarks({ sessionIds: [exactId], includeSubtree: true }, { store });
+    expect(subResp.metrics).toHaveLength(1);
+    expect(subResp.metrics[0].subtreeSessionCount).toBe(2);
+    expect(subResp.metrics[0].cumulativeInputTokens).toBe(220);
+    expect(subResp.metrics[0].cacheWriteTokens).toBe(20);
+    expect(subResp.metrics[0].thinkingTokens).toBe(7);
+
+    // fields projection
+    const projResp = await computeSessionBenchmarks(
+      { sessionIds: [exactId], includeToolBreakdown: true, fields: ["sessionId", "adapter", "role", "topTools"] },
+      { store },
+    );
+    expect(Object.keys(projResp.metrics[0]).sort()).toEqual(["adapter", "role", "sessionId", "topTools"]);
+
+    // Guard analyzeSteps / durationMs against createdAt: Number.NaN
+    const nanAnalysis = analyzeSteps([
+      { stepIndex: 0, turnIndex: 1, category: "user", status: "DONE", content: "a", createdAt: 1000 },
+      { stepIndex: 1, turnIndex: 1, category: "agent", status: "DONE", content: "b", createdAt: Number.NaN },
+    ]);
+    expect(nanAnalysis.minCreatedAt).toBe(1000);
+    expect(nanAnalysis.maxCreatedAt).toBe(1000);
+    expect(Number.isNaN(nanAnalysis.maxCreatedAt - nanAnalysis.minCreatedAt)).toBe(false);
+
+    const nanStore = {
+      resolveSessionIdDetailed: (id: string) => ({ status: "exact" as const, id }),
+      getSession: (id: string) => ({
+        id,
+        adapter: "cursor",
+        title: "NaN Timestamp",
+        createdAt: 1000,
+        firstPrompt: "x",
+      }),
+      getTurns: () => [],
+      getSteps: () => [
+        { stepIndex: 0, turnIndex: 1, category: "user" as const, status: "DONE", content: "x", createdAt: Number.NaN },
+      ],
+    } as unknown as typeof store;
+    const nanResp = await computeSessionBenchmarks({ sessionIds: ["nan-ts-1"] }, { store: nanStore });
+    expect(nanResp.metrics[0].durationMs).toBeNull();
+  });
+
+  it("skips zstd decompression on exact-token sessions without non-CHECKPOINT system steps and overlays only system content otherwise", async () => {
+    const store = sqliteStore;
+    setStore(store);
+
+    const noSysId = "bench-zstd-no-sys";
+    const withSysId = "bench-zstd-with-sys";
+    const bigBody = "Z".repeat(300);
+
+    store.saveSession(
+      { id: noSysId, adapter: "antigravity", title: "No Sys", createdAt: 1000, firstPrompt: "hi" },
+      [],
+      [
+        { stepIndex: 0, turnIndex: 1, category: "user", status: "DONE", content: bigBody, createdAt: 1000 },
+        {
+          stepIndex: 1,
+          turnIndex: 1,
+          category: "agent",
+          status: "DONE",
+          content: bigBody,
+          inputTokens: 100,
+          contextTokens: 100,
+          outputTokens: 20,
+          tokenSource: "exact",
+          createdAt: 1100,
+        },
+      ],
+    );
+
+    store.saveSession(
+      { id: withSysId, adapter: "antigravity", title: "With Sys", createdAt: 1000, firstPrompt: "hi" },
+      [],
+      [
+        { stepIndex: 0, turnIndex: 1, category: "user", status: "DONE", content: bigBody, createdAt: 1000 },
+        {
+          stepIndex: 1,
+          turnIndex: 1,
+          category: "agent",
+          status: "DONE",
+          content: bigBody,
+          inputTokens: 100,
+          contextTokens: 100,
+          outputTokens: 20,
+          tokenSource: "exact",
+          createdAt: 1100,
+        },
+        {
+          stepIndex: 5,
+          turnIndex: 2,
+          category: "system",
+          type: "SYSTEM_NOTE",
+          status: "DONE",
+          content: `# Resuming from a compaction\n${bigBody}`,
+          createdAt: 1200,
+        },
+      ],
+    );
+
+    const spy = vi.spyOn(zlib, "zstdDecompressSync");
+
+    spy.mockClear();
+    const r1 = await computeSessionBenchmarks({ sessionIds: [noSysId] }, { store });
+    expect(spy).toHaveBeenCalledTimes(0);
+    expect(r1.metrics[0].checkpointsCount).toBe(0);
+
+    spy.mockClear();
+    const r2 = await computeSessionBenchmarks({ sessionIds: [withSysId] }, { store });
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(r2.metrics[0].checkpointsCount).toBe(1);
+    expect(r2.metrics[0].checkpointStepIndices).toEqual([5]);
+  });
+
+  it("throws AMBIGUOUS_SESSION_ID when benchmark prefix collides", async () => {
+    const store = sqliteStore;
+    store.saveSession(
+      { id: "benchamb-111", adapter: "antigravity", title: "A1", createdAt: 1000, firstPrompt: "1" },
+      [],
+      [],
+    );
+    store.saveSession(
+      { id: "benchamb-222", adapter: "antigravity", title: "A2", createdAt: 1001, firstPrompt: "2" },
+      [],
+      [],
+    );
+
+    await expect(computeSessionBenchmarks({ sessionIds: ["benchamb"] }, { store })).rejects.toMatchObject({
+      name: ToolDomainError.name,
+      code: "AMBIGUOUS_SESSION_ID",
+    });
+  });
+
+  it("invokes onSessionSteps once with active-only steps and precomputed StepAnalysis", async () => {
+    const store = sqliteStore;
+    const sid = "bench-hook-sess";
+    store.saveSession(
+      { id: sid, adapter: "antigravity", title: "Hook", createdAt: 1000, firstPrompt: "hi" },
+      [],
+      [
+        { stepIndex: 0, turnIndex: 1, category: "user", status: "DONE", content: "active", createdAt: 1000 },
+        {
+          stepIndex: 1,
+          turnIndex: 1,
+          category: "agent",
+          status: "DONE",
+          content: "undone",
+          isUndone: true,
+          createdAt: 1100,
+        },
+      ],
+    );
+
+    const received: Array<{ sessionId: string; stepCount: number; hasAnalysis: boolean }> = [];
+    const resp = await computeSessionBenchmarks(
+      {
+        sessionIds: [sid],
+        onSessionSteps: (sessionId, steps, analysis) => {
+          received.push({
+            sessionId,
+            stepCount: steps.length,
+            hasAnalysis: Boolean(analysis && analysis.stepContextTokens.length === steps.length),
+          });
+        },
+      },
+      { store },
+    );
+    expect(resp.metrics[0].undoneStepCount).toBe(1);
+    expect(received).toEqual([{ sessionId: sid, stepCount: 1, hasAnalysis: true }]);
   });
 });
