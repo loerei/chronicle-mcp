@@ -92,7 +92,7 @@ function createProgressReporter(extra: ToolExtraLike): ProgressReporter {
   return new ProgressReporter(progressNotify, { label: "Syncing" });
 }
 
-function mapErrorCode(err: unknown): ToolErrorCode {
+export function mapErrorCode(err: unknown): ToolErrorCode {
   if (err instanceof ToolDomainError) {
     return err.code;
   }
@@ -100,6 +100,66 @@ function mapErrorCode(err: unknown): ToolErrorCode {
     return "INVALID_ARGUMENT";
   }
   return "STORE_ERROR";
+}
+
+export function resolveSessionOrThrow(ctx: ToolContext, rawId: string): string {
+  const resolution = ctx.store.resolveSessionIdDetailed(rawId);
+  if (resolution.status === "not_found") {
+    throw new ToolDomainError("SESSION_NOT_FOUND", `Session "${rawId}" not found.`);
+  }
+  if (resolution.status === "invalid_prefix") {
+    throw new ToolDomainError(
+      "INVALID_SESSION_PREFIX",
+      `Invalid session ID or prefix "${rawId}". Provide at least 6 safe characters.`,
+    );
+  }
+  if (resolution.status === "ambiguous") {
+    const candidates = (resolution.candidates ?? []).map((c) => `${c.id} (${c.adapter}): ${c.title}`).join(", ");
+    throw new ToolDomainError(
+      "AMBIGUOUS_SESSION_ID",
+      `Session prefix "${rawId}" matches multiple sessions: ${candidates}`,
+    );
+  }
+  if (!resolution.id) {
+    throw new ToolDomainError("SESSION_NOT_FOUND", `Session "${rawId}" not found.`);
+  }
+  return resolution.id;
+}
+
+export function resolveSessionIdsList(
+  ctx: ToolContext,
+  rawIds: readonly string[] | undefined,
+): { resolvedIds: string[]; missingSessionIds: string[] } {
+  if (!rawIds || rawIds.length === 0) {
+    return { resolvedIds: [], missingSessionIds: [] };
+  }
+  const resolvedIds: string[] = [];
+  const seenResolved = new Set<string>();
+  const missingSessionIds: string[] = [];
+  const seenMissing = new Set<string>();
+
+  for (const rawId of rawIds) {
+    const resolution = ctx.store.resolveSessionIdDetailed(rawId);
+    if (resolution.status === "ambiguous") {
+      const candidates = (resolution.candidates ?? []).map((c) => `${c.id} (${c.adapter}): ${c.title}`).join(", ");
+      throw new ToolDomainError(
+        "AMBIGUOUS_SESSION_ID",
+        `Session prefix "${rawId}" matches multiple sessions: ${candidates}`,
+      );
+    }
+    if (resolution.status === "not_found" || resolution.status === "invalid_prefix" || !resolution.id) {
+      if (!seenMissing.has(rawId)) {
+        seenMissing.add(rawId);
+        missingSessionIds.push(rawId);
+      }
+      continue;
+    }
+    if (!seenResolved.has(resolution.id)) {
+      seenResolved.add(resolution.id);
+      resolvedIds.push(resolution.id);
+    }
+  }
+  return { resolvedIds, missingSessionIds };
 }
 
 export function createToolContext(config: AppConfig, deps: ChronicleServerDeps = {}): ToolContext {
