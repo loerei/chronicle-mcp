@@ -13,10 +13,11 @@ import {
   type TranscriptQueryOptions,
   type TurnData,
 } from "../adapters/types.js";
-import { getStore, type HistoryStore, type StepPayloadColumn } from "../db.js";
+import { getStore, type HistoryStore } from "../db.js";
 import { logger } from "../logger.js";
 import { writeConfinedOutput } from "../output.js";
 import { projectFields, truncateField, wrapMarkdownFence } from "../presentation.js";
+import type { StepPayloadColumn } from "../storage/types.js";
 import { tryFormatPayload } from "./hybrid.js";
 
 export type {
@@ -133,10 +134,10 @@ export function normalizeDetailLevel(options: TranscriptQueryOptions): ResolvedD
   const thinking = base.thinking ?? false;
   const system = base.system ?? false;
 
-  if (!VALID_DIALOGUE_LEVELS.has(dialogue)) {
+  if (typeof dialogue !== "string" || !VALID_DIALOGUE_LEVELS.has(dialogue)) {
     throw new ToolDomainError("INVALID_ARGUMENT", `Invalid detailLevel.dialogue "${String(dialogue)}".`);
   }
-  if (!VALID_EXECUTION_LEVELS.has(executions)) {
+  if (typeof executions !== "string" || !VALID_EXECUTION_LEVELS.has(executions)) {
     throw new ToolDomainError("INVALID_ARGUMENT", `Invalid detailLevel.executions "${String(executions)}".`);
   }
   if (typeof thinking !== "boolean") {
@@ -146,11 +147,14 @@ export function normalizeDetailLevel(options: TranscriptQueryOptions): ResolvedD
     throw new ToolDomainError("INVALID_ARGUMENT", "detailLevel.system must be a boolean.");
   }
 
-  if (dialogue === "off" && executions === "off" && !thinking && !system) {
+  const resolvedDialogue = dialogue as TranscriptDialogueLevel;
+  const resolvedExecutions = executions as TranscriptExecutionLevel;
+
+  if (resolvedDialogue === "off" && resolvedExecutions === "off" && !thinking && !system) {
     throw new ToolDomainError("INVALID_ARGUMENT", "At least one transcript component must be enabled.");
   }
 
-  return { dialogue, executions, thinking, system };
+  return { dialogue: resolvedDialogue, executions: resolvedExecutions, thinking, system };
 }
 
 function validateIngressBounds(options: TranscriptQueryOptions): QueryTranscriptResult | null {
