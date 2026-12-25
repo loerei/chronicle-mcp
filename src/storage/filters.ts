@@ -1,5 +1,5 @@
 import { ToolDomainError } from "../adapters/types.js";
-import type { GetStepsOptions, SearchHistoryFilter } from "./types.js";
+import type { SearchHistoryFilter, StepFilterOptions } from "./types.js";
 
 export interface TimeRangeBounds {
   start: number | null;
@@ -35,21 +35,59 @@ export function buildNormalizedPathLikeClause(
   };
 }
 
-export function buildStepFilterClauses(options: GetStepsOptions, sql: string, params: unknown[]): string {
+const STEP_ALIAS_SQL: Record<"" | "st", string> = {
+  "": "",
+  st: "st.",
+};
+
+export function buildStepFilterClauses(
+  options: StepFilterOptions,
+  sql: string,
+  params: unknown[],
+  alias: "" | "st" = "",
+): string {
+  if (!Object.hasOwn(STEP_ALIAS_SQL, alias)) {
+    throw new RangeError(`Unsupported step table alias: ${String(alias)}`);
+  }
+  const p = STEP_ALIAS_SQL[alias];
+  const filePathCol: NormalizedPathColumn = alias === "st" ? "st.file_path" : "file_path";
+
+  if (!options.includeUndone) {
+    sql += ` AND ${p}is_undone = 0`;
+  }
   if (options.category !== undefined) {
-    sql += ` AND category = ?`;
+    sql += ` AND ${p}category = ?`;
     params.push(options.category);
   }
   if (options.kind !== undefined) {
-    sql += ` AND kind = ?`;
+    sql += ` AND ${p}kind = ?`;
     params.push(options.kind);
   }
+  if (options.type !== undefined) {
+    sql += ` AND ${p}type = ?`;
+    params.push(options.type);
+  }
   if (options.status !== undefined) {
-    sql += ` AND status = ?`;
+    sql += ` AND ${p}status = ?`;
     params.push(options.status);
   }
+  if (options.exitCode !== undefined) {
+    sql += ` AND ${p}exit_code = ?`;
+    params.push(options.exitCode);
+  }
+  if (options.nonZeroExitOnly === true) {
+    sql += ` AND ${p}exit_code IS NOT NULL AND ${p}exit_code != 0`;
+  }
+  if (options.minDurationMs !== undefined) {
+    sql += ` AND ${p}tool_duration_ms IS NOT NULL AND ${p}tool_duration_ms >= ?`;
+    params.push(options.minDurationMs);
+  }
+  if (options.subagentSessionId !== undefined) {
+    sql += ` AND ${p}subagent_session_id = ?`;
+    params.push(options.subagentSessionId);
+  }
   if (options.filePath !== undefined) {
-    const { clause, param } = buildNormalizedPathLikeClause("file_path", options.filePath);
+    const { clause, param } = buildNormalizedPathLikeClause(filePathCol, options.filePath);
     sql += ` AND ${clause}`;
     params.push(param);
   }
@@ -59,17 +97,34 @@ export function buildStepFilterClauses(options: GetStepsOptions, sql: string, pa
         sql += ` AND 1 = 0`;
       } else {
         const placeholders = options.toolName.map(() => "?").join(",");
-        sql += ` AND tool_name IN (${placeholders})`;
+        sql += ` AND ${p}tool_name IN (${placeholders})`;
         params.push(...options.toolName);
       }
     } else {
-      sql += ` AND tool_name = ?`;
+      sql += ` AND ${p}tool_name = ?`;
       params.push(options.toolName);
     }
   }
   if (options.serverName !== undefined) {
-    sql += ` AND server_name = ?`;
-    params.push(options.serverName);
+    if (options.serverName === "native") {
+      sql += ` AND (${p}server_name IS NULL OR ${p}server_name = 'native')`;
+    } else {
+      sql += ` AND ${p}server_name = ?`;
+      params.push(options.serverName);
+    }
+  }
+  if (options.timeRange !== undefined) {
+    const range = resolveTimeRange(options.timeRange);
+    if (range) {
+      if (range.start !== null) {
+        sql += ` AND ${p}created_at >= ?`;
+        params.push(range.start);
+      }
+      if (range.end !== null) {
+        sql += ` AND ${p}created_at <= ?`;
+        params.push(range.end);
+      }
+    }
   }
   return sql;
 }

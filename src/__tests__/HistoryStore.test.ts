@@ -11,6 +11,7 @@ import { handleListSessions } from "../index.js";
 import { logger } from "../logger.js";
 import {
   buildNormalizedPathLikeClause,
+  buildStepFilterClauses,
   type NormalizedPathColumn,
   parseTimeRange,
   resolveTimeRange,
@@ -2594,6 +2595,57 @@ describe("SqliteHistoryStore Regression Tests & EXPLAIN QUERY PLAN", () => {
       rawDb.close();
       store.close();
     }
+  });
+
+  it("validates buildStepFilterClauses alias allowlist and getSteps/getStepsForTurns startStep/endStep ranges", () => {
+    const params: unknown[] = [];
+    const sql = buildStepFilterClauses({ serverName: "native", status: "ERROR" }, "1=1", params, "st");
+    expect(sql).toContain("st.is_undone = 0");
+    expect(sql).toContain("(st.server_name IS NULL OR st.server_name = 'native')");
+    expect(() => buildStepFilterClauses({}, "1=1", [], "evil" as unknown as "" | "st")).toThrow(RangeError);
+    expect(() => buildStepFilterClauses({}, "1=1", [], "toString" as unknown as "" | "st")).toThrow(RangeError);
+
+    const store = createMemoryStore();
+    store.saveSession(
+      {
+        id: "step-range-sess",
+        adapter: "antigravity",
+        title: "Step Range",
+        createdAt: 1000,
+        lastActiveAt: 4000,
+        firstPrompt: "range",
+      },
+      [],
+      [0, 1, 2, 3].map((idx) => ({
+        stepIndex: idx,
+        turnIndex: 1,
+        stepOrder: idx,
+        category: "execution" as const,
+        status: "DONE",
+        toolName: "read_file",
+        createdAt: 1000 + idx * 100,
+      })),
+    );
+
+    // Inclusive [1, 2], single-sided, and exact match
+    expect(store.getSteps("step-range-sess", { startStep: 1, endStep: 2 }).map((s) => s.stepIndex)).toEqual([1, 2]);
+    expect(store.getSteps("step-range-sess", { startStep: 2 }).map((s) => s.stepIndex)).toEqual([2, 3]);
+    expect(store.getSteps("step-range-sess", { endStep: 1 }).map((s) => s.stepIndex)).toEqual([0, 1]);
+    expect(store.getSteps("step-range-sess", { startStep: 2, endStep: 2 }).map((s) => s.stepIndex)).toEqual([2]);
+
+    const byTurn = store.getStepsForTurns("step-range-sess", [1], { startStep: 1, endStep: 2 });
+    expect(byTurn.get(1)?.map((s) => s.stepIndex)).toEqual([1, 2]);
+
+    // Boundary RangeError rejections on stepIndex/startStep/endStep
+    for (const bad of [-1, 1.5, Number.NaN]) {
+      expect(() => store.getSteps("step-range-sess", { stepIndex: bad })).toThrow(RangeError);
+      expect(() => store.getSteps("step-range-sess", { startStep: bad })).toThrow(RangeError);
+      expect(() => store.getSteps("step-range-sess", { endStep: bad })).toThrow(RangeError);
+      expect(() => store.getStepsForTurns("step-range-sess", [1], { startStep: bad })).toThrow(RangeError);
+      expect(() => store.getStepsForTurns("step-range-sess", [1], { endStep: bad })).toThrow(RangeError);
+    }
+    expect(() => store.getSteps("step-range-sess", { startStep: 3, endStep: 1 })).toThrow(RangeError);
+    expect(() => store.getStepsForTurns("step-range-sess", [1], { startStep: 3, endStep: 1 })).toThrow(RangeError);
   });
 });
 

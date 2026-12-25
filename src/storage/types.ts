@@ -108,19 +108,12 @@ export interface IndexHealth {
   vectorIndexMode: VectorIndexMode;
 }
 
-export interface QueryStepsOptions {
-  sessionIds?: string[];
-  includeSubtree?: boolean;
-  adapter?: string;
-  projectPath?: string;
-  scope?: "workspace" | "all";
-  turnIndex?: number;
-  startTurn?: number;
-  endTurn?: number;
-  startStep?: number;
-  endStep?: number;
+export type StepPayloadColumn = "content" | "thinking" | "toolArgs" | "toolResult";
+
+export interface StepFilterOptions {
   category?: "user" | "agent" | "execution" | "system";
   kind?: "mcp" | "command" | "native" | "subagent";
+  type?: string;
   status?: "DONE" | "ERROR" | "PENDING";
   toolName?: string | string[];
   serverName?: string;
@@ -129,12 +122,29 @@ export interface QueryStepsOptions {
   nonZeroExitOnly?: boolean;
   minDurationMs?: number;
   subagentSessionId?: string;
-  hasError?: boolean;
-  includeUndone?: boolean;
-  includePayloads?: boolean;
   timeRange?: string | TimeRangeBounds;
-  groupBy?: "session" | "tool" | "server" | "status" | "category" | "kind" | "turn";
-  order?: "chronological" | "reverse_chronological";
+  includeUndone?: boolean;
+}
+
+export type QueryStepRow = StepData & { sessionId: string };
+
+export interface QueryStepsOptions extends StepFilterOptions {
+  sessionIds?: string[];
+  includeSubtree?: boolean;
+  sessionLimit?: number;
+  adapter?: string;
+  projectPath?: string;
+  scope?: "workspace" | "all";
+  turnIndex?: number;
+  startTurn?: number;
+  endTurn?: number;
+  stepIndex?: number;
+  startStep?: number;
+  endStep?: number;
+  includePayloads?: boolean;
+  payloadColumns?: readonly StepPayloadColumn[];
+  groupBy?: "none" | "file" | "tool" | "session" | "status";
+  sortBy?: "timeDesc" | "timeAsc" | "durationDesc";
   limit?: number;
   offset?: number;
 }
@@ -146,7 +156,7 @@ export interface QueryStepsGroup {
 }
 
 export interface QueryStepsResult {
-  steps: Array<StepData & { sessionId?: string; errorMessage?: string }>;
+  steps: QueryStepRow[];
   groups?: QueryStepsGroup[];
   totalCount: number;
   hasMore: boolean;
@@ -163,17 +173,13 @@ export interface GetTurnsOptions {
   limit?: number;
 }
 
-export interface GetStepsOptions {
+export interface GetStepsOptions extends StepFilterOptions {
   turnIndex?: number;
   stepIndex?: number;
-  category?: "user" | "agent" | "execution" | "system";
-  kind?: "mcp" | "command" | "native" | "subagent";
-  status?: "DONE" | "ERROR" | "PENDING";
-  toolName?: string | string[];
-  serverName?: string;
-  filePath?: string;
-  includeUndone?: boolean;
+  startStep?: number;
+  endStep?: number;
   includePayloads?: boolean;
+  payloadColumns?: readonly StepPayloadColumn[];
   limit?: number;
 }
 
@@ -287,6 +293,7 @@ export interface HistoryStore {
   getTurnEmbeddingsMeta(sessionId: string): Map<string, TurnEmbeddingMeta>;
   getSteps(sessionId: string, options?: GetStepsOptions): StepData[];
   getStepsForTurns(sessionId: string, turnIndices: number[], options?: GetStepsOptions): Map<number, StepData[]>;
+  querySteps(options?: QueryStepsOptions): QueryStepsResult;
   getSubtreeSessionIds(sessionId: string): string[];
   getSessionRelationship(sessionId: string, options?: GetSessionRelationshipOptions): SessionRelationshipResult | null;
   getArtifactDescriptors(sessionId: string, includeSubtree?: boolean, artifactName?: string): ArtifactDescriptor[];

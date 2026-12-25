@@ -1,4 +1,4 @@
-import type { DatabaseSync, StatementSync } from "node:sqlite";
+import type { DatabaseSync, SQLInputValue, StatementSync } from "node:sqlite";
 import {
   type ArtifactDescriptor,
   type PerToolStat,
@@ -37,11 +37,16 @@ import {
   type ListSessionsOptions,
   type ListSessionsResult,
   type ProjectSummary,
+  type QueryStepRow,
+  type QueryStepsGroup,
+  type QueryStepsOptions,
+  type QueryStepsResult,
   type SearchHistoryFilter,
   type SessionIdCandidate,
   type SessionIdResolution,
   type SessionSaveBatchItem,
   type SqliteHistoryStoreOptions,
+  type StepPayloadColumn,
   type ToolUsageStatsOptions,
   type TurnEmbeddingMeta,
   turnEmbeddingKey,
@@ -55,6 +60,69 @@ import {
   VectorIndex,
   type VectorIndexMode,
 } from "./vector-index.js";
+
+export const DEFAULT_QUERY_STEPS_LIMIT = 50;
+
+const STEP_PAYLOAD_COLUMN_SQL: Record<StepPayloadColumn, string> = {
+  content: "sp.content_z",
+  thinking: "sp.thinking_z",
+  toolArgs: "sp.tool_args_z",
+  toolResult: "sp.tool_result_z",
+};
+
+const QUERY_STEPS_SORT_SQL: Record<
+  "timeDesc" | "timeAsc" | "durationDesc",
+  { sortExpr: string; direction: "ASC" | "DESC" }
+> = {
+  timeDesc: { sortExpr: "st.created_at", direction: "DESC" },
+  timeAsc: { sortExpr: "st.created_at", direction: "ASC" },
+  durationDesc: { sortExpr: "COALESCE(st.tool_duration_ms, -1)", direction: "DESC" },
+};
+
+const QUERY_STEPS_GROUP_SQL: Record<"file" | "tool" | "session" | "status", string> = {
+  file: "COALESCE(st.file_path, '(none)')",
+  tool: "COALESCE(st.server_name, 'native') || '::' || COALESCE(st.tool_name, 'unknown')",
+  session: "st.session_id",
+  status: "st.status",
+};
+
+function buildStepPayloadSelectSql(includePayloads?: boolean, payloadColumns?: readonly StepPayloadColumn[]): string {
+  if (includePayloads === false) {
+    return "SELECT st.*, sp.error_message";
+  }
+  if (payloadColumns !== undefined) {
+    const seen = new Set<string>();
+    const cols: string[] = [];
+    for (const col of payloadColumns) {
+      if (!Object.hasOwn(STEP_PAYLOAD_COLUMN_SQL, col)) {
+        throw new RangeError(`Unsupported payloadColumn: ${String(col)}`);
+      }
+      if (!seen.has(col)) {
+        seen.add(col);
+        cols.push(STEP_PAYLOAD_COLUMN_SQL[col]);
+      }
+    }
+    return cols.length > 0 ? `SELECT st.*, sp.error_message, ${cols.join(", ")}` : "SELECT st.*, sp.error_message";
+  }
+  return "SELECT st.*, sp.error_message, sp.content_z, sp.thinking_z, sp.tool_args_z, sp.tool_result_z";
+}
+
+function validateStepRangeOptions(options: { stepIndex?: number; startStep?: number; endStep?: number }): void {
+  for (const [name, value] of [
+    ["stepIndex", options.stepIndex],
+    ["startStep", options.startStep],
+    ["endStep", options.endStep],
+  ] as const) {
+    if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
+      throw new RangeError(`Invalid ${name}: expected non-negative safe integer, got ${String(value)}`);
+    }
+  }
+  if (options.startStep !== undefined && options.endStep !== undefined && options.startStep > options.endStep) {
+    throw new RangeError(
+      `Invalid step range: startStep (${options.startStep}) must be <= endStep (${options.endStep})`,
+    );
+  }
+}
 
 function normalizePositiveLimit(value: number): number {
   return Number.isFinite(value) ? Math.min(Math.floor(value), Number.MAX_SAFE_INTEGER) : 0;
@@ -1527,6 +1595,9 @@ export class SqliteHistoryStore implements HistoryStore {
   }
 
   getSteps(sessionId: string, options: GetStepsOptions = {}): StepData[] {
+    validateStepRangeOptions(options);
+    const selectClause = buildStepPayloadSelectSql(options.includePayloads, options.payloadColumns);
+
     const resolvedSessionId = this.resolveSessionId(sessionId);
     if (!resolvedSessionId) return [];
 
@@ -1536,16 +1607,8 @@ export class SqliteHistoryStore implements HistoryStore {
       if (maxRows <= 0) return [];
     }
 
-    const selectClause =
-      options.includePayloads === false
-        ? "SELECT st.*, sp.error_message"
-        : "SELECT st.*, sp.error_message, sp.content_z, sp.thinking_z, sp.tool_args_z, sp.tool_result_z";
     let sql = `${selectClause} FROM transcript_steps st LEFT JOIN step_payloads sp ON sp.step_id = st.id WHERE st.session_id = ?`;
     const params: any[] = [resolvedSessionId];
-
-    if (!options.includeUndone) {
-      sql += ` AND st.is_undone = 0`;
-    }
 
     if (options.turnIndex !== undefined) {
       let resolvedTurn = options.turnIndex;
@@ -1565,8 +1628,16 @@ export class SqliteHistoryStore implements HistoryStore {
       sql += ` AND st.step_index = ?`;
       params.push(options.stepIndex);
     }
+    if (options.startStep !== undefined) {
+      sql += ` AND st.step_index >= ?`;
+      params.push(options.startStep);
+    }
+    if (options.endStep !== undefined) {
+      sql += ` AND st.step_index <= ?`;
+      params.push(options.endStep);
+    }
 
-    sql = buildStepFilterClauses(options, sql, params);
+    sql = buildStepFilterClauses(options, sql, params, "st");
 
     sql += ` ORDER BY st.turn_index ASC, st.step_order ASC`;
 
@@ -1580,6 +1651,9 @@ export class SqliteHistoryStore implements HistoryStore {
   }
 
   getStepsForTurns(sessionId: string, turnIndices: number[], options: GetStepsOptions = {}): Map<number, StepData[]> {
+    validateStepRangeOptions(options);
+    const selectClause = buildStepPayloadSelectSql(options.includePayloads, options.payloadColumns);
+
     const result = new Map<number, StepData[]>();
     if (!turnIndices || turnIndices.length === 0) {
       return result;
@@ -1594,25 +1668,39 @@ export class SqliteHistoryStore implements HistoryStore {
       return result;
     }
 
-    const selectClause =
-      options.includePayloads === false
-        ? "SELECT st.*, sp.error_message"
-        : "SELECT st.*, sp.error_message, sp.content_z, sp.thinking_z, sp.tool_args_z, sp.tool_result_z";
-
     const BATCH_SIZE = 500;
     for (let i = 0; i < uniqueTurnIndices.length; i += BATCH_SIZE) {
       const chunk = uniqueTurnIndices.slice(i, i + BATCH_SIZE);
       const placeholders = chunk.map(() => "?").join(",");
-      let sql = `${selectClause} FROM transcript_steps st LEFT JOIN step_payloads sp ON sp.step_id = st.id WHERE st.session_id = ? AND st.turn_index IN (${placeholders})`;
+      let filterSql = `st.session_id = ? AND st.turn_index IN (${placeholders})`;
       const params: any[] = [resolvedSessionId, ...chunk];
 
-      if (!options.includeUndone) {
-        sql += ` AND st.is_undone = 0`;
+      if (options.stepIndex !== undefined) {
+        filterSql += ` AND st.step_index = ?`;
+        params.push(options.stepIndex);
+      }
+      if (options.startStep !== undefined) {
+        filterSql += ` AND st.step_index >= ?`;
+        params.push(options.startStep);
+      }
+      if (options.endStep !== undefined) {
+        filterSql += ` AND st.step_index <= ?`;
+        params.push(options.endStep);
       }
 
-      sql = buildStepFilterClauses(options, sql, params);
+      filterSql = buildStepFilterClauses(options, filterSql, params, "st");
 
-      sql += ` ORDER BY st.turn_index ASC, st.step_order ASC`;
+      const sql = `
+        WITH filtered_steps AS (
+          SELECT st.*
+          FROM transcript_steps st
+          WHERE ${filterSql}
+        )
+        ${selectClause}
+        FROM filtered_steps st
+        LEFT JOIN step_payloads sp ON sp.step_id = st.id
+        ORDER BY st.turn_index ASC, st.step_order ASC
+      `;
 
       const rows = this.db.prepare(sql).all(...params) as any[];
       for (const r of rows) {
@@ -1621,6 +1709,264 @@ export class SqliteHistoryStore implements HistoryStore {
       }
     }
     return result;
+  }
+
+  querySteps(options: QueryStepsOptions = {}): QueryStepsResult {
+    validateStepRangeOptions(options);
+    const sortBy = options.sortBy ?? "timeDesc";
+    if (!Object.hasOwn(QUERY_STEPS_SORT_SQL, sortBy)) {
+      throw new RangeError(`Unsupported querySteps sortBy: ${String(sortBy)}`);
+    }
+    const sortSpec = QUERY_STEPS_SORT_SQL[sortBy];
+
+    const groupBy = options.groupBy ?? "none";
+    if (groupBy !== "none" && !Object.hasOwn(QUERY_STEPS_GROUP_SQL, groupBy)) {
+      throw new RangeError(`Unsupported querySteps groupBy: ${String(groupBy)}`);
+    }
+
+    const selectClause = buildStepPayloadSelectSql(options.includePayloads, options.payloadColumns);
+
+    let missingSessionIds: string[] | undefined;
+    let targetSessionsSql = "SELECT id FROM sessions";
+    const targetParams: Array<string | number> = [];
+
+    if (options.sessionIds !== undefined) {
+      const dedupedIds = normalizeSessionIds(options.sessionIds);
+      if (dedupedIds.length === 0) {
+        return {
+          steps: [],
+          ...(groupBy !== "none" ? { groups: [] } : {}),
+          totalCount: 0,
+          hasMore: false,
+        };
+      }
+      const existingRows = this.db
+        .prepare("SELECT id FROM sessions WHERE id IN (SELECT value FROM json_each(?) WHERE type = 'text')")
+        .all(JSON.stringify(dedupedIds)) as Array<{ id: string }>;
+      const existingSet = new Set(existingRows.map((r) => r.id));
+      const existingIds = dedupedIds.filter((id) => existingSet.has(id));
+      const missing = dedupedIds.filter((id) => !existingSet.has(id));
+      if (missing.length > 0) {
+        missingSessionIds = missing;
+      }
+      if (existingIds.length === 0) {
+        return {
+          steps: [],
+          ...(groupBy !== "none" ? { groups: [] } : {}),
+          totalCount: 0,
+          hasMore: false,
+          ...(missingSessionIds ? { missingSessionIds } : {}),
+        };
+      }
+
+      let effectiveIds = existingIds;
+      if (options.includeSubtree) {
+        const expanded = new Set<string>();
+        for (const id of existingIds) {
+          for (const subId of this.getSubtreeSessionIds(id)) {
+            expanded.add(subId);
+          }
+        }
+        effectiveIds = Array.from(expanded);
+      }
+
+      const subWhere: string[] = ["id IN (SELECT value FROM json_each(?) WHERE type = 'text')"];
+      targetParams.push(JSON.stringify(effectiveIds));
+      if (options.adapter !== undefined) {
+        subWhere.push("adapter = ?");
+        targetParams.push(options.adapter);
+      }
+      targetSessionsSql += ` WHERE ${subWhere.join(" AND ")}`;
+      if (options.sessionLimit !== undefined && Number.isFinite(options.sessionLimit)) {
+        const sl = Math.min(Number.MAX_SAFE_INTEGER, Math.max(1, Math.floor(options.sessionLimit)));
+        targetSessionsSql += " ORDER BY last_active_at DESC LIMIT ?";
+        targetParams.push(sl);
+      }
+    } else {
+      const subWhere: string[] = [];
+      let resolvedProjectPath = options.projectPath;
+      const effectiveScope = options.scope ?? "all";
+      if (resolvedProjectPath === undefined && effectiveScope === "workspace") {
+        resolvedProjectPath = this.getActiveProjectPath();
+        if (resolvedProjectPath === undefined) {
+          return {
+            steps: [],
+            ...(groupBy !== "none" ? { groups: [] } : {}),
+            totalCount: 0,
+            hasMore: false,
+          };
+        }
+      }
+      if (resolvedProjectPath !== undefined) {
+        const { clause, param } = buildNormalizedPathLikeClause("project_path", resolvedProjectPath);
+        subWhere.push(clause);
+        targetParams.push(param);
+      }
+      if (options.adapter !== undefined) {
+        subWhere.push("adapter = ?");
+        targetParams.push(options.adapter);
+      }
+      if (subWhere.length > 0) {
+        targetSessionsSql += ` WHERE ${subWhere.join(" AND ")}`;
+      }
+      const sessionLimit =
+        options.sessionLimit !== undefined && Number.isFinite(options.sessionLimit)
+          ? Math.min(Number.MAX_SAFE_INTEGER, Math.max(1, Math.floor(options.sessionLimit)))
+          : effectiveScope === "all"
+            ? 30
+            : undefined;
+      if (sessionLimit !== undefined) {
+        targetSessionsSql += " ORDER BY last_active_at DESC LIMIT ?";
+        targetParams.push(sessionLimit);
+      }
+    }
+
+    let stepWhere = "st.session_id IN (SELECT id FROM target_sessions)";
+    const stepParams: SQLInputValue[] = [];
+    if (options.turnIndex !== undefined) {
+      stepWhere += " AND st.turn_index = ?";
+      stepParams.push(options.turnIndex);
+    }
+    if (options.startTurn !== undefined) {
+      stepWhere += " AND st.turn_index >= ?";
+      stepParams.push(options.startTurn);
+    }
+    if (options.endTurn !== undefined) {
+      stepWhere += " AND st.turn_index <= ?";
+      stepParams.push(options.endTurn);
+    }
+    if (options.stepIndex !== undefined) {
+      stepWhere += " AND st.step_index = ?";
+      stepParams.push(options.stepIndex);
+    }
+    if (options.startStep !== undefined) {
+      stepWhere += " AND st.step_index >= ?";
+      stepParams.push(options.startStep);
+    }
+    if (options.endStep !== undefined) {
+      stepWhere += " AND st.step_index <= ?";
+      stepParams.push(options.endStep);
+    }
+    stepWhere = buildStepFilterClauses(options, stepWhere, stepParams, "st");
+
+    if (groupBy !== "none") {
+      const groupExpr = QUERY_STEPS_GROUP_SQL[groupBy];
+      const groupSql = `
+        WITH target_sessions AS MATERIALIZED (
+          ${targetSessionsSql}
+        )
+        SELECT
+          ${groupExpr} AS group_key,
+          COUNT(*) AS cnt,
+          SUM(CASE WHEN st.status = 'ERROR' THEN 1 ELSE 0 END) AS err_cnt
+        FROM transcript_steps st
+        WHERE ${stepWhere}
+        GROUP BY group_key
+        ORDER BY cnt DESC, group_key ASC
+      `;
+      const rows = this.db.prepare(groupSql).all(...targetParams, ...stepParams) as Array<{
+        group_key: string;
+        cnt: number;
+        err_cnt: number;
+      }>;
+      let totalCount = 0;
+      const groups: QueryStepsGroup[] = rows.map((r) => {
+        const count = Number(r.cnt ?? 0);
+        totalCount += count;
+        return {
+          key: String(r.group_key),
+          count,
+          errorCount: Number(r.err_cnt ?? 0),
+        };
+      });
+      return {
+        steps: [],
+        groups,
+        totalCount,
+        hasMore: false,
+        ...(missingSessionIds ? { missingSessionIds } : {}),
+      };
+    }
+
+    const effectiveLimit =
+      options.limit === undefined
+        ? DEFAULT_QUERY_STEPS_LIMIT
+        : Number.isFinite(options.limit)
+          ? Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.floor(options.limit)))
+          : DEFAULT_QUERY_STEPS_LIMIT;
+    const effectiveOffset =
+      options.offset !== undefined && Number.isFinite(options.offset)
+        ? Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.floor(options.offset)))
+        : 0;
+
+    const countOnlySql = `
+      WITH target_sessions AS MATERIALIZED (
+        ${targetSessionsSql}
+      )
+      SELECT COUNT(*) AS cnt
+      FROM transcript_steps st
+      WHERE ${stepWhere}
+    `;
+
+    if (effectiveLimit === 0) {
+      const countRow = this.db.prepare(countOnlySql).get(...targetParams, ...stepParams) as { cnt: number } | undefined;
+      const totalCount = Number(countRow?.cnt ?? 0);
+      return {
+        steps: [],
+        totalCount,
+        hasMore: totalCount > effectiveOffset,
+        ...(missingSessionIds ? { missingSessionIds } : {}),
+      };
+    }
+
+    const pageSql = `
+      WITH target_sessions AS MATERIALIZED (
+        ${targetSessionsSql}
+      ),
+      filtered_ids AS (
+        SELECT
+          st.id,
+          ${sortSpec.sortExpr} AS _sort_col,
+          COUNT(*) OVER () AS _total_count
+        FROM transcript_steps st
+        WHERE ${stepWhere}
+      ),
+      paged_ids AS MATERIALIZED (
+        SELECT id, _sort_col, _total_count
+        FROM filtered_ids
+        ORDER BY _sort_col ${sortSpec.direction}, id ${sortSpec.direction}
+        LIMIT ? OFFSET ?
+      )
+      ${selectClause}, pid._total_count AS _total_count
+      FROM paged_ids pid
+      JOIN transcript_steps st ON st.id = pid.id
+      LEFT JOIN step_payloads sp ON sp.step_id = st.id
+      ORDER BY pid._sort_col ${sortSpec.direction}, st.id ${sortSpec.direction}
+    `;
+
+    const rows = this.db.prepare(pageSql).all(...targetParams, ...stepParams, effectiveLimit, effectiveOffset) as any[];
+
+    let totalCount: number;
+    if (rows.length > 0) {
+      totalCount = Number(rows[0]._total_count ?? 0);
+    } else if (effectiveOffset > 0) {
+      const countRow = this.db.prepare(countOnlySql).get(...targetParams, ...stepParams) as { cnt: number } | undefined;
+      totalCount = Number(countRow?.cnt ?? 0);
+    } else {
+      totalCount = 0;
+    }
+
+    const steps: QueryStepRow[] = rows.map((r) => ({
+      ...mapRowToStepData(r),
+      sessionId: String(r.session_id),
+    }));
+
+    return {
+      steps,
+      totalCount,
+      hasMore: totalCount > effectiveOffset + steps.length,
+      ...(missingSessionIds ? { missingSessionIds } : {}),
+    };
   }
 
   getSubtreeSessionIds(sessionId: string): string[] {
