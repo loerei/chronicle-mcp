@@ -157,13 +157,12 @@ describe("Edge-Case Coverage Contracts", () => {
 
       const filtered = await queryTranscript({
         sessionId: "qt-edge-1",
-        detailLevel: { dialogue: "summary", executions: "summary", thinking: "full" },
-        include: ["dialogue", "thinking", "executions", "system_events"],
+        detailLevel: { dialogue: "off", executions: "off", thinking: true, system: true },
         toolFilter: { server: "github", kind: "mcp" },
         output: tmpDir,
       });
 
-      expect(filtered.text).toContain("Transcript successfully exported to:");
+      expect(filtered.text).toContain("Exported to [");
       const files = fs.readdirSync(tmpDir);
       expect(files.length).toBe(1);
       const written = fs.readFileSync(path.join(tmpDir, files[0]), "utf8");

@@ -161,7 +161,7 @@ describe("Storage Metadata Hydration, Concurrency, and Adapter Decoupling", () =
     expect(compactRes.text).toContain("Profiler timeout after 5000ms");
     expect(compactRes.text).not.toContain("VERBOSE_TOOL_RESULT_PAYLOAD_XYZ789");
 
-    // 2. Full mode: includePayloads: true, includes toolArgs & toolResult
+    // 2. Full mode: payloadColumns includes all 4 columns, includePayloads omitted
     getSessionSpy.mockClear();
     getStepsForTurnsSpy.mockClear();
     const fullRes = await queryTranscript({ sessionId: "sess-1", detailLevel: "full" });
@@ -169,24 +169,28 @@ describe("Storage Metadata Hydration, Concurrency, and Adapter Decoupling", () =
     expect(getStepsForTurnsSpy).toHaveBeenLastCalledWith(
       "sess-1",
       [1],
-      expect.objectContaining({ includePayloads: true }),
+      expect.objectContaining({ payloadColumns: ["toolArgs", "toolResult", "thinking", "content"] }),
     );
+    const fullOpts = getStepsForTurnsSpy.mock.lastCall?.[2] as { includePayloads?: boolean } | undefined;
+    expect(fullOpts?.includePayloads).not.toBe(true);
     expect(fullRes.text).toContain("SELECT * FROM sessions");
     expect(fullRes.text).toContain("VERBOSE_TOOL_RESULT_PAYLOAD_XYZ789");
 
-    // 3. Compact executions + full thinking: includePayloads: true, includes thinking
+    // 3. Summary executions + thinking: true -> payloadColumns: ["thinking"], includePayloads omitted/not true
     getSessionSpy.mockClear();
     getStepsForTurnsSpy.mockClear();
     const thinkingRes = await queryTranscript({
       sessionId: "sess-1",
-      detailLevel: { executions: "compact", thinking: "full" },
+      detailLevel: { executions: "summary", thinking: true },
     });
     expect(getSessionSpy).toHaveBeenCalledTimes(1);
     expect(getStepsForTurnsSpy).toHaveBeenLastCalledWith(
       "sess-1",
       [1],
-      expect.objectContaining({ includePayloads: true }),
+      expect.objectContaining({ payloadColumns: ["thinking"] }),
     );
+    const thinkingOpts = getStepsForTurnsSpy.mock.lastCall?.[2] as { includePayloads?: boolean } | undefined;
+    expect(thinkingOpts?.includePayloads).not.toBe(true);
     expect(thinkingRes.text).toContain("Secret internal reasoning trace ABC123");
 
     // 4. Compact mode with .json disk export: includePayloads: true, JSON file preserves full payloads

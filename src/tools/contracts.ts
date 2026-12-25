@@ -1,5 +1,12 @@
 import { z } from "zod";
-import { SAFE_SESSION_ID_RE, ToolDomainError, type ToolErrorCode, type ToolWarningCode } from "../adapters/types.js";
+import {
+  SAFE_SESSION_ID_RE,
+  ToolDomainError,
+  type ToolErrorCode,
+  type ToolWarningCode,
+  type TranscriptDetailLevel,
+  type TranscriptGranularDetail,
+} from "../adapters/types.js";
 import { ALLOWED_EXPORT_EXTENSIONS, type OutputErrorCode, validateOutputFormatExtension } from "../output.js";
 import {
   BENCHMARK_FIELDS,
@@ -26,6 +33,8 @@ export {
   ToolDomainError,
   type ToolErrorCode,
   type ToolWarningCode,
+  type TranscriptDetailLevel,
+  type TranscriptGranularDetail,
   validateOutputFormatExtension,
 };
 
@@ -149,9 +158,12 @@ export const TranscriptGranularDetailSchema = z
   .refine(
     (v) => !(v.dialogue === "off" && v.executions === "off" && v.thinking === false && v.system === false),
     "At least one transcript component must be enabled.",
-  );
+  ) satisfies z.ZodType<TranscriptGranularDetail, TranscriptGranularDetail>;
 
-export const TranscriptDetailLevelSchema = z.union([z.enum(["compact", "full"]), TranscriptGranularDetailSchema]);
+export const TranscriptDetailLevelSchema = z.union([
+  z.enum(["compact", "full"]),
+  TranscriptGranularDetailSchema,
+]) satisfies z.ZodType<TranscriptDetailLevel, TranscriptDetailLevel>;
 
 export const SessionFieldSchema = z.enum(SESSION_FIELDS) satisfies z.ZodType<SessionField, SessionField>;
 
@@ -201,7 +213,7 @@ export type SearchScope = z.infer<typeof ScopeSchema>;
 export type TimeRangeInput = z.infer<typeof TimeRangeSchema>;
 export type NonNegativeBudget = z.infer<typeof NonNegativeBudgetSchema>;
 export type SimpleDetailLevel = z.infer<typeof SimpleDetailLevelSchema>;
-export type TranscriptGranularDetail = z.infer<typeof TranscriptGranularDetailSchema>;
+export type TranscriptGranularDetailInput = z.infer<typeof TranscriptGranularDetailSchema>;
 export type TranscriptDetailLevelInput = z.infer<typeof TranscriptDetailLevelSchema>;
 export type GuideTopic = z.infer<typeof GuideTopicSchema>;
 export type ErrorEnvelope = z.infer<typeof ErrorEnvelopeSchema>;

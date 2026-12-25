@@ -450,12 +450,13 @@ describe("SearchEngine & Progressive Disclosure Test Suite", () => {
     store.saveSession(bigSession, bigTurns, []);
 
     const resBig = await queryTranscript({ sessionId: "sess-big" });
-    assert.ok(resBig.text.includes("Transcript automatically capped to the last 100 turns"));
+    assert.ok(resBig.text.includes("Showing last 100 of 120 total turns"));
+    assert.ok(resBig.text.includes("maxTotalChars: 0"));
     assert.ok(resBig.text.includes("[Turn 120]"));
     assert.ok(!resBig.text.includes("[Turn 15]"));
     // When detailLevel: "full" is explicitly specified, all turns are returned without 100-turn cap
     const resBigFull = await queryTranscript({ sessionId: "sess-big", detailLevel: "full" });
-    assert.ok(!resBigFull.text.includes("Transcript automatically capped to the last 100 turns"));
+    assert.ok(!resBigFull.text.includes("Showing last 100 of 120 total turns"));
     assert.ok(resBigFull.text.includes("[Turn 1]"));
     assert.ok(resBigFull.text.includes("[Turn 120]"));
   });
@@ -534,13 +535,13 @@ describe("SearchEngine & Progressive Disclosure Test Suite", () => {
     assert.ok(resFull.text.includes("Deep architectural reasoning"));
     assert.ok(resFull.text.includes("Successfully applied patch to auth.ts"));
 
-    // Summary mode
-    const resSummary = await queryTranscript({
+    // Dialogue-only granular mode (executions: "off")
+    const resDialogueOnly = await queryTranscript({
       sessionId: "sess-prog-1",
-      detailLevel: "summary",
+      detailLevel: { dialogue: "both", executions: "off" },
     });
-    assert.ok(resSummary.text.includes("Here is the completed feature."));
-    assert.ok(!resSummary.text.includes("patchitright/patch_file"));
+    assert.ok(resDialogueOnly.text.includes("Here is the completed feature."));
+    assert.ok(!resDialogueOnly.text.includes("patchitright/patch_file"));
   });
 
   // Scenario 8: Subagent Subtree Resolution via recursive SQL CTE
@@ -786,11 +787,11 @@ describe("SearchEngine & Progressive Disclosure Test Suite", () => {
     ];
     store.saveSession(session, turns, steps);
 
-    // Test payload truncation in full mode with custom maxResultChars
+    // Test payload truncation in full mode with custom maxFieldChars
     const resTrunc = await queryTranscript({
       sessionId: "sess-export-1",
       detailLevel: "full",
-      maxResultChars: 100,
+      maxFieldChars: 100,
     });
     assert.ok(resTrunc.text.includes("[Truncated: output exceeded 100 characters]"));
 

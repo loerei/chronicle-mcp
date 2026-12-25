@@ -1,3 +1,5 @@
+import type { AppConfig } from "../config.js";
+
 export const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 
 export type ToolErrorCode =
@@ -147,16 +149,18 @@ export interface ChunkData {
   text: string;
 }
 
-export type TranscriptComponentDetailLevel = "compact" | "full" | "summary";
+export type TranscriptDialogueLevel = "off" | "user" | "assistant" | "both";
 
-export interface GranularDetailLevel {
-  dialogue?: TranscriptComponentDetailLevel;
-  executions?: TranscriptComponentDetailLevel;
-  thinking?: TranscriptComponentDetailLevel;
-  system?: TranscriptComponentDetailLevel;
+export type TranscriptExecutionLevel = "off" | "summary" | "args" | "result" | "error" | "both";
+
+export interface TranscriptGranularDetail {
+  dialogue?: TranscriptDialogueLevel;
+  executions?: TranscriptExecutionLevel;
+  thinking?: boolean;
+  system?: boolean;
 }
 
-export type TranscriptDetailLevel = TranscriptComponentDetailLevel | GranularDetailLevel;
+export type TranscriptDetailLevel = "compact" | "full" | TranscriptGranularDetail;
 
 export interface ToolFilterOptions {
   name?: string | string[];
@@ -171,26 +175,23 @@ export interface TranscriptQueryOptions {
   startTurn?: number;
   endTurn?: number;
   lastTurns?: number;
+  stepIndex?: number;
+  startStep?: number;
+  endStep?: number;
   detailLevel?: TranscriptDetailLevel;
-  dialogueDetailLevel?: TranscriptComponentDetailLevel;
-  executionsDetailLevel?: TranscriptComponentDetailLevel;
-  thinkingDetailLevel?: TranscriptComponentDetailLevel;
-  systemDetailLevel?: TranscriptComponentDetailLevel;
-  include?: Array<"dialogue" | "thinking" | "executions" | "system_events">;
   filePath?: string;
   toolFilter?: ToolFilterOptions;
   includeSubtree?: boolean;
-  maxResultChars?: number;
-  query?: string;
   includeUndone?: boolean;
+  omitEmptyTurns?: boolean;
+  matchText?: string;
   order?: "chronological" | "reverse_chronological";
-  limit?: number;
+  maxFieldChars?: number | null;
+  maxTotalChars?: number | null;
+  format?: "markdown" | "json";
+  fields?: readonly string[] | string;
   output?: string;
-
-  /** Transitional property for legacy query compatibility */
-  startStep?: number;
-  /** Transitional property for legacy query compatibility */
-  endStep?: number;
+  config?: AppConfig;
 }
 
 export interface SearchHistoryResult {
@@ -307,11 +308,15 @@ export interface SessionBenchmarkMetrics {
   role?: string;
   projectPath?: string | null;
   tokenSource?: "exact" | "estimated" | "mixed" | "none";
+  exactStepCount?: number;
+  estimatedStepCount?: number;
   cacheWriteTokens?: number;
   thinkingTokens?: number;
+  undoneTurnCount?: number;
   undoneStepCount?: number;
   checkpointStepIndices?: number[];
   topTools?: PerToolStat[];
+  subtreeSessionCount?: number;
 }
 
 export interface ArtifactDescriptor {

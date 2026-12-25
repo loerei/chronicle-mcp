@@ -1,18 +1,10 @@
-import {
-  type GranularDetailLevel,
-  ToolDomainError,
-  type ToolWarningCode,
-  type TranscriptComponentDetailLevel,
-  type TranscriptDetailLevel,
-} from "../adapters/types.js";
+import { ToolDomainError, type ToolWarningCode, type TranscriptDetailLevel } from "../adapters/types.js";
 import { stripAnsi } from "../adapters/utils.js";
 import { type SearchResult as DbSearchResult, getStore, type HistoryStore, type SearchHistoryFilter } from "../db.js";
 import { type EmbeddingClient, getEmbeddingClient } from "../embeddings.js";
 import { logger } from "../logger.js";
 import { sliceSafeUtf16, truncateField } from "../presentation.js";
 import type { HydratedTurnRow, VectorSearchResult } from "../storage/types.js";
-
-export type { GranularDetailLevel, TranscriptComponentDetailLevel, TranscriptDetailLevel };
 
 export type SearchResult = DbSearchResult;
 

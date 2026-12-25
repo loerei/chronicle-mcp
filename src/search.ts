@@ -8,14 +8,15 @@ export {
 export { generateInteractiveContextChartHtml, type StepContextPoint } from "./search/chart.js";
 export {
   dotProduct,
-  type GranularDetailLevel,
+  type FormatPayloadOptions,
+  type SearchEngineDeps,
   type SearchHistoryFilter,
   type SearchHistoryOptions,
+  type SearchHistoryResponse,
   type SearchHistoryResult,
   type SearchResult,
   searchHistory,
-  type TranscriptComponentDetailLevel,
-  type TranscriptDetailLevel,
+  tryFormatPayload,
 } from "./search/hybrid.js";
 export {
   normalizeDetailLevel,
@@ -23,5 +24,10 @@ export {
   queryTranscript,
   type ResolvedDetailLevels,
   type ToolFilterOptions,
+  type TranscriptDetailLevel,
+  type TranscriptDialogueLevel,
+  type TranscriptEngineDeps,
+  type TranscriptExecutionLevel,
+  type TranscriptGranularDetail,
   type TranscriptQueryOptions,
 } from "./search/transcript.js";
