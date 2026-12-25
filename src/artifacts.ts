@@ -1089,3 +1089,188 @@ export async function readSessionArtifacts(
     ...(globalNextLine !== undefined ? { nextLine: globalNextLine } : {}),
   };
 }
+
+export type ReadSingleArtifactResult =
+  { ok: true; content: string; sizeBytes: number; uri: string } | { ok: false; code: ToolErrorCode; error: string };
+
+/**
+ * Reads a single top-level markdown artifact by exact basename match for MCP resource URIs.
+ * Reuses all symlink/containment/extension guards, streams bytes without fs.readFileSync,
+ * and refuses files exceeding maxInlineBytes with actionable inspect_session guidance.
+ */
+export async function readSingleSessionArtifact(
+  sessionId: string,
+  filename: string,
+  deps?: ArtifactReaderDeps,
+  options?: { maxInlineBytes?: number },
+): Promise<ReadSingleArtifactResult> {
+  const auditTool = deps?.tool ?? "resource:artifact";
+  const store = deps?.store ?? getStore();
+  const adapters = deps?.adapters;
+  const maxInlineBytes = assertPositiveSafeInt(
+    options?.maxInlineBytes,
+    "maxInlineBytes",
+    DEFAULT_MAX_INLINE_ARTIFACT_BYTES,
+  );
+
+  if (!SAFE_SESSION_ID_RE.test(sessionId)) {
+    logger.warn("security.path_blocked", `Blocked invalid sessionId in ${auditTool}.`, { tool: auditTool });
+    return { ok: false, code: "INVALID_ARGUMENT", error: "Invalid sessionId format." };
+  }
+
+  const nameValidation = validateArtifactFilename(filename);
+  if (!nameValidation.ok) {
+    logger.warn("security.path_blocked", `Blocked invalid artifact filename in ${auditTool}: ${nameValidation.error}`, {
+      tool: auditTool,
+      entityId: sessionId,
+    });
+    return { ok: false, code: nameValidation.code, error: nameValidation.error };
+  }
+
+  const safeName = sanitizeDisplay(nameValidation.filename);
+  const resolvedPaths = resolveArtifactDirsForSession(sessionId, store, undefined, adapters);
+  if (!resolvedPaths || !fs.existsSync(resolvedPaths.brainDir)) {
+    return {
+      ok: false,
+      code: "INVALID_ARGUMENT",
+      error: `Artifact "${safeName}" not found for session "${sessionId}".`,
+    };
+  }
+
+  let realBrainDir: string;
+  let realSessionDir: string;
+  try {
+    realBrainDir = fs.realpathSync(resolvedPaths.brainDir);
+    const sessionLstat = fs.lstatSync(resolvedPaths.sessionDir);
+    if (sessionLstat.isSymbolicLink()) {
+      logger.warn("security.symlink_blocked", `Blocked symlinked artifact directory for session "${sessionId}".`, {
+        tool: auditTool,
+        entityId: sessionId,
+      });
+      return { ok: false, code: "PATH_BLOCKED", error: "Symlink blocked for artifact directory." };
+    }
+    realSessionDir = fs.realpathSync(resolvedPaths.sessionDir);
+  } catch (e: unknown) {
+    if (isEnoentError(e)) {
+      return {
+        ok: false,
+        code: "INVALID_ARGUMENT",
+        error: `Artifact "${safeName}" not found for session "${sessionId}".`,
+      };
+    }
+    return { ok: false, code: "IO_ERROR", error: redactPaths(getErrorMessage(e)) };
+  }
+
+  if (!isPathContained(realSessionDir, realBrainDir) || realSessionDir === realBrainDir) {
+    logger.warn("security.path_blocked", `Blocked artifact directory escape for session "${sessionId}".`, {
+      tool: auditTool,
+      entityId: sessionId,
+    });
+    return { ok: false, code: "PATH_BLOCKED", error: "Path traversal blocked." };
+  }
+
+  const segCheck = checkPathSegmentsNoSymlink(realSessionDir, nameValidation.filename);
+  if (!segCheck.ok) {
+    if (segCheck.kind === "symlink") {
+      logger.warn("security.symlink_blocked", `Blocked symlink artifact "${safeName}".`, {
+        tool: auditTool,
+        entityId: sessionId,
+      });
+      return { ok: false, code: "PATH_BLOCKED", error: `Symlink blocked for artifact "${safeName}".` };
+    }
+    if (segCheck.kind === "traversal") {
+      return { ok: false, code: "PATH_BLOCKED", error: "Path traversal blocked." };
+    }
+    if (segCheck.kind === "enoent") {
+      return {
+        ok: false,
+        code: "INVALID_ARGUMENT",
+        error: `Artifact "${safeName}" not found for session "${sessionId}".`,
+      };
+    }
+    if (segCheck.kind === "not_file") {
+      return { ok: false, code: "PATH_BLOCKED", error: `Target "${safeName}" is not a regular file.` };
+    }
+    return { ok: false, code: "IO_ERROR", error: redactPaths(getErrorMessage(segCheck.error)) };
+  }
+
+  let realTargetPath: string;
+  try {
+    realTargetPath = fs.realpathSync(segCheck.candidatePath);
+  } catch (e: unknown) {
+    return { ok: false, code: "IO_ERROR", error: redactPaths(getErrorMessage(e)) };
+  }
+
+  if (
+    !isPathContained(realTargetPath, realBrainDir) ||
+    !isPathContained(realTargetPath, realSessionDir) ||
+    realTargetPath.toLowerCase() === realSessionDir.toLowerCase()
+  ) {
+    logger.warn("security.path_blocked", `Blocked resolved path escape for artifact "${safeName}".`, {
+      tool: auditTool,
+      entityId: sessionId,
+    });
+    return { ok: false, code: "PATH_BLOCKED", error: "Path traversal blocked." };
+  }
+
+  if (path.extname(realTargetPath).toLowerCase() !== ".md") {
+    logger.warn("security.extension_blocked", `Blocked non-markdown artifact "${path.basename(realTargetPath)}".`, {
+      tool: auditTool,
+      entityId: sessionId,
+    });
+    return { ok: false, code: "PATH_BLOCKED", error: "Only .md files are allowed." };
+  }
+
+  const opened = openSafeArtifactReadStream(realTargetPath);
+  if (!opened.ok) {
+    if (opened.kind === "symlink") {
+      logger.warn("security.symlink_blocked", `Blocked symlink artifact "${safeName}".`, {
+        tool: auditTool,
+        entityId: sessionId,
+      });
+      return { ok: false, code: "PATH_BLOCKED", error: `Symlink blocked for artifact "${safeName}".` };
+    }
+    if (opened.kind === "not_file") {
+      return { ok: false, code: "PATH_BLOCKED", error: `Target "${safeName}" is not a regular file.` };
+    }
+    return { ok: false, code: "IO_ERROR", error: redactPaths(getErrorMessage(opened.error)) };
+  }
+
+  const { stream, stats } = opened;
+  if (stats.size > maxInlineBytes) {
+    stream.destroy();
+    const guidance = `Artifact "${safeName}" is ${stats.size} bytes (exceeds ${maxInlineBytes} byte inline limit). Use inspect_session with view: "artifacts", artifactName: "${safeName}", and startLine/endLine, headingsOnly: true, matchText, or output to read safely.`;
+    logger.warn(
+      "security.artifact_oversized",
+      `Refused oversized resource read for "${safeName}" (${stats.size} bytes > ${maxInlineBytes} bytes).`,
+      { tool: auditTool, entityId: sessionId },
+    );
+    return { ok: false, code: "INVALID_ARGUMENT", error: guidance };
+  }
+
+  const chunks: Buffer[] = [];
+  let totalRead = 0;
+  try {
+    for await (const rawChunk of stream) {
+      const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+      totalRead += chunk.length;
+      if (totalRead > maxInlineBytes) {
+        stream.destroy();
+        const guidance = `Artifact "${safeName}" exceeds ${maxInlineBytes} byte inline limit. Use inspect_session with view: "artifacts", artifactName: "${safeName}", and startLine/endLine, headingsOnly: true, matchText, or output to read safely.`;
+        return { ok: false, code: "INVALID_ARGUMENT", error: guidance };
+      }
+      chunks.push(chunk);
+    }
+  } catch (e: unknown) {
+    return { ok: false, code: "IO_ERROR", error: redactPaths(getErrorMessage(e)) };
+  } finally {
+    stream.destroy();
+  }
+
+  return {
+    ok: true,
+    content: Buffer.concat(chunks, totalRead).toString("utf-8"),
+    sizeBytes: totalRead,
+    uri: pathToFileURL(realTargetPath).href,
+  };
+}
