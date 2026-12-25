@@ -6,12 +6,14 @@ export interface TimeRangeBounds {
   end: number | null;
 }
 
-export type NormalizedPathColumn = "file_path" | "s.project_path" | "project_path";
+export type NormalizedPathColumn = "file_path" | "st.file_path" | "s.project_path" | "project_path" | "je.value";
 
 const NORMALIZED_PATH_COLUMN_SQL: Record<NormalizedPathColumn, string> = {
   file_path: "file_path",
+  "st.file_path": "st.file_path",
   "s.project_path": "s.project_path",
   project_path: "project_path",
+  "je.value": "je.value",
 };
 
 export function escapeLikePattern(input: string): string {

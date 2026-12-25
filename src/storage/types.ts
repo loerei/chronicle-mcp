@@ -10,6 +10,7 @@ import type {
 } from "../adapters/types.js";
 import type { TimeRangeBounds } from "./filters.js";
 import type { OpenDatabaseOptions } from "./pragmas.js";
+import type { VectorIndexMode } from "./vector-index.js";
 
 export type { OpenDatabaseOptions };
 
@@ -24,14 +25,23 @@ export interface ListSessionsOptions {
   adapter?: string;
   parentId?: string;
   rootId?: string;
+  onlySubagents?: boolean;
   lifecycleStatus?: SessionLifecycle["status"];
   filePath?: string;
   role?: string;
   hasErrors?: boolean;
+  timeField?: "active" | "created";
   timeRange?: string | TimeRangeBounds;
   limit?: number;
   offset?: number;
-  sortBy?: "active" | "created";
+  sortBy?: "active" | "created" | "tokens" | "turns" | "steps" | "errors";
+}
+
+export interface ListSessionsResult {
+  sessions: SessionData[];
+  totalCount: number;
+  hasMore: boolean;
+  missingSessionIds?: string[];
 }
 
 export interface ListProjectsOptions {
@@ -41,16 +51,18 @@ export interface ListProjectsOptions {
   timeRange?: string | TimeRangeBounds;
   limit?: number;
   offset?: number;
-  sortBy?: "active" | "sessions" | "path";
+  sortBy?: "active" | "sessions" | "tokens" | "errors" | "path";
 }
 
 export interface ProjectSummary {
   projectPath: string | null;
+  isActiveProject: boolean;
   sessionCount: number;
+  errorSessionCount: number;
   totalTurns: number;
-  totalSteps: number;
-  errorCount: number;
+  totalTokens: number;
   lastActiveAt: number;
+  adapters: string[];
 }
 
 export interface ToolUsageStatsOptions {
@@ -85,13 +97,15 @@ export interface SessionIdResolution {
 }
 
 export interface IndexHealth {
+  activeProjectPath: string | null;
   totalSessions: number;
-  totalTurns: number;
-  totalSteps: number;
+  sessionsByAdapter: Record<string, number>;
+  sessionsByLifecycle: Record<string, number>;
+  activeTurns: number;
   embeddedTurns: number;
-  embeddingCoverage: number;
-  dbSizeBytes?: number;
-  lastSyncedAt?: number;
+  embeddingCoveragePct: number;
+  embeddingModels: Record<string, number>;
+  vectorIndexMode: VectorIndexMode;
 }
 
 export interface QueryStepsOptions {
@@ -246,6 +260,9 @@ export interface HistoryStore {
   resolveSessionIdDetailed(id: string): SessionIdResolution;
   getSession(id: string): SessionData | null;
   listSessions(options?: ListSessionsOptions): SessionData[];
+  listSessionsWithCount(options?: ListSessionsOptions): ListSessionsResult;
+  listProjects(options?: ListProjectsOptions): ProjectSummary[];
+  getIndexHealth(): IndexHealth;
   getTurns(sessionId: string, options?: GetTurnsOptions): TurnData[];
   getTurnEmbeddingsMeta(sessionId: string): Map<string, TurnEmbeddingMeta>;
   getSteps(sessionId: string, options?: GetStepsOptions): StepData[];

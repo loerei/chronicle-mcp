@@ -8,7 +8,13 @@ import type { PerToolStat, SessionData, StepData, TurnData } from "../adapters/t
 import { type HistoryStore, initDatabaseSchema, SqliteHistoryStore, setStore } from "../db.js";
 import { EMBEDDING_DIMENSION } from "../embeddings.js";
 import { handleListSessions } from "../index.js";
-import { buildNormalizedPathLikeClause, type NormalizedPathColumn, parseTimeRange } from "../storage/filters.js";
+import { logger } from "../logger.js";
+import {
+  buildNormalizedPathLikeClause,
+  type NormalizedPathColumn,
+  parseTimeRange,
+  resolveTimeRange,
+} from "../storage/filters.js";
 import {
   buildThrashStatsSql,
   SESSION_ANCESTORS_CTE_SQL,
@@ -2104,6 +2110,374 @@ describe("SqliteHistoryStore Regression Tests & EXPLAIN QUERY PLAN", () => {
     expect(store.resolveSessionIdDetailed("bad/id!")).toEqual({ status: "invalid_prefix" });
     expect(store.resolveSessionIdDetailed("deadbeef")).toEqual({ status: "not_found" });
     expect(store.resolveSessionIdDetailed("s1")).toEqual({ status: "exact", id: "s1" });
+  });
+
+  it("parseJsonColumn guards malformed and wrong-shape JSON across all session mapping sites", () => {
+    const dbPath = path.join(tempDbDir, `json-guard-${Date.now()}.db`);
+    const store = new SqliteHistoryStore(dbPath);
+    const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const rawDb = new DatabaseSync(dbPath);
+    try {
+      store.saveSession({
+        id: "jg-root",
+        adapter: "antigravity",
+        title: "Root",
+        createdAt: 1000,
+        lastActiveAt: 2000,
+        firstPrompt: "root",
+        artifacts: ["root.md"],
+        filesTouched: ["src/root.ts"],
+        metadata: { ok: true },
+      });
+      store.saveSession({
+        id: "jg-bad-child",
+        adapter: "cursor",
+        title: "Bad Child",
+        parentId: "jg-root",
+        rootId: "jg-root",
+        depth: 1,
+        createdAt: 2000,
+        lastActiveAt: 3000,
+        firstPrompt: "bad",
+      });
+      store.saveSession({
+        id: "jg-good-child",
+        adapter: "cursor",
+        title: "Good Child",
+        parentId: "jg-root",
+        rootId: "jg-root",
+        depth: 1,
+        createdAt: 3000,
+        lastActiveAt: 4000,
+        firstPrompt: "good",
+        artifacts: ["valid.md"],
+      });
+
+      // Seed malformed JSON and wrong-shape JSON directly via raw SQLite handle
+      rawDb
+        .prepare(
+          "UPDATE sessions SET artifacts = '{not-json', files_touched = '{\"obj\":1}', metadata = '[1,2]' WHERE id = ?",
+        )
+        .run("jg-bad-child");
+
+      // 1. getSession
+      const bad = store.getSession("jg-bad-child");
+      expect(bad?.artifacts).toEqual([]);
+      expect(bad?.filesTouched).toEqual([]);
+      expect(bad?.metadata).toEqual({});
+      expect(warnSpy).toHaveBeenCalledWith(
+        "storage.artifacts_json_invalid",
+        expect.any(String),
+        expect.objectContaining({ entityId: "jg-bad-child" }),
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        "storage.files_touched_json_invalid",
+        expect.any(String),
+        expect.objectContaining({ entityId: "jg-bad-child" }),
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        "storage.metadata_json_invalid",
+        expect.any(String),
+        expect.objectContaining({ entityId: "jg-bad-child" }),
+      );
+
+      // 2. listSessionsWithCount (without filePath filter)
+      warnSpy.mockClear();
+      const listed = store.listSessionsWithCount();
+      const listedBad = listed.sessions.find((s) => s.id === "jg-bad-child");
+      expect(listedBad?.artifacts).toEqual([]);
+      expect(listedBad?.filesTouched).toEqual([]);
+      expect(listedBad?.metadata).toEqual({});
+      expect(warnSpy).toHaveBeenCalledWith(
+        "storage.artifacts_json_invalid",
+        expect.any(String),
+        expect.objectContaining({ entityId: "jg-bad-child" }),
+      );
+
+      // 3. getSessionRelationship (non-current child node)
+      warnSpy.mockClear();
+      const rel = store.getSessionRelationship("jg-root");
+      const relBad = rel?.children.find((c) => c.id === "jg-bad-child");
+      const relGood = rel?.children.find((c) => c.id === "jg-good-child");
+      expect(relBad?.artifacts).toEqual([]);
+      expect(relGood?.artifacts).toEqual(["valid.md"]);
+      expect(warnSpy).toHaveBeenCalledWith(
+        "storage.artifacts_json_invalid",
+        expect.any(String),
+        expect.objectContaining({ entityId: "jg-bad-child" }),
+      );
+
+      // 4. getArtifactDescriptors (bad row alongside valid sibling)
+      warnSpy.mockClear();
+      const descs = store.getArtifactDescriptors("jg-root", true);
+      expect(descs).toHaveLength(2);
+      expect(descs).toEqual(
+        expect.arrayContaining([
+          { sessionId: "jg-root", filename: "root.md" },
+          { sessionId: "jg-good-child", filename: "valid.md" },
+        ]),
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        "storage.artifacts_json_invalid",
+        expect.any(String),
+        expect.objectContaining({ entityId: "jg-bad-child" }),
+      );
+    } finally {
+      warnSpy.mockRestore();
+      rawDb.close();
+      store.close();
+    }
+  });
+
+  it("listSessionsWithCount supports extended filters, sorting, json_each filePath matching, and missingSessionIds", () => {
+    const dbPath = path.join(tempDbDir, `list-ext-${Date.now()}.db`);
+    const store = new SqliteHistoryStore(dbPath);
+    const rawDb = new DatabaseSync(dbPath);
+    try {
+      store.saveSession(
+        {
+          id: "ls-root",
+          adapter: "antigravity",
+          title: "Root",
+          projectPath: "C:\\Repo\\One",
+          createdAt: 1000,
+          lastActiveAt: 5000,
+          totalTokens: 100,
+          totalTurns: 2,
+          totalSteps: 5,
+          errorCount: 0,
+          firstPrompt: "r",
+          filesTouched: ["src\\Alpha\\File.ts"],
+          lifecycle: { status: "completed", hasTurnCompletion: true },
+        },
+        [{ turnIndex: 1, userPrompt: "u", assistantResponse: "a", errorCount: 0, createdAt: 1000 }],
+      );
+      store.saveSession(
+        {
+          id: "ls-sub",
+          adapter: "cursor",
+          title: "Sub",
+          projectPath: "C:\\Repo\\One",
+          parentId: "ls-root",
+          rootId: "ls-root",
+          depth: 1,
+          createdAt: 2000,
+          lastActiveAt: 9000,
+          totalTokens: 500,
+          totalTurns: 4,
+          totalSteps: 12,
+          errorCount: 3,
+          firstPrompt: "s",
+          lifecycle: { status: "in_flight", hasTurnCompletion: false },
+        },
+        [{ turnIndex: 1, userPrompt: "u", assistantResponse: "a", errorCount: 3, createdAt: 2000 }],
+      );
+      store.saveSession(
+        {
+          id: "ls-bad-json",
+          adapter: "antigravity",
+          title: "Malformed files_touched",
+          createdAt: 3000,
+          lastActiveAt: 4000,
+          firstPrompt: "b",
+        },
+        [],
+        [
+          {
+            stepIndex: 1,
+            turnIndex: 1,
+            stepOrder: 1,
+            category: "execution",
+            status: "DONE",
+            toolName: "read_file",
+            filePath: "C:/Other/Path.ts",
+            createdAt: 4000,
+          },
+        ],
+      );
+      rawDb.prepare("UPDATE sessions SET files_touched = '{broken' WHERE id = 'ls-bad-json'").run();
+
+      // rootId, onlySubagents, lifecycleStatus
+      expect(store.listSessionsWithCount({ rootId: "ls-root" }).sessions.map((s) => s.id)).toEqual(["ls-sub"]);
+      expect(store.listSessionsWithCount({ onlySubagents: true }).sessions.map((s) => s.id)).toEqual(["ls-sub"]);
+      expect(store.listSessionsWithCount({ lifecycleStatus: "in_flight" }).sessions.map((s) => s.id)).toEqual([
+        "ls-sub",
+      ]);
+
+      // Sorting
+      expect(store.listSessionsWithCount({ sortBy: "tokens" }).sessions[0].id).toBe("ls-sub");
+      expect(store.listSessionsWithCount({ sortBy: "turns" }).sessions[0].id).toBe("ls-sub");
+      expect(store.listSessionsWithCount({ sortBy: "steps" }).sessions[0].id).toBe("ls-sub");
+      expect(store.listSessionsWithCount({ sortBy: "errors" }).sessions[0].id).toBe("ls-sub");
+
+      // timeField: "created"
+      expect(
+        store
+          .listSessionsWithCount({ timeField: "created", timeRange: { start: 1500, end: 2500 } })
+          .sessions.map((s) => s.id),
+      ).toEqual(["ls-sub"]);
+
+      // filePath matching: bidirectional slashes, mixed case, files_touched-only, negative control, malformed JSON safe
+      expect(store.listSessionsWithCount({ filePath: "src/alpha/file.ts" }).sessions.map((s) => s.id)).toEqual([
+        "ls-root",
+      ]);
+      expect(store.listSessionsWithCount({ filePath: "c:\\other\\path.ts" }).sessions.map((s) => s.id)).toEqual([
+        "ls-bad-json",
+      ]);
+      expect(store.listSessionsWithCount({ filePath: "no/such/file.ts" }).sessions).toEqual([]);
+
+      // Pagination + totalCount + hasMore + missingSessionIds
+      const page = store.listSessionsWithCount({ limit: 1, offset: 0 });
+      expect(page.sessions).toHaveLength(1);
+      expect(page.totalCount).toBe(3);
+      expect(page.hasMore).toBe(true);
+
+      const withMissing = store.listSessionsWithCount({ sessionIds: ["ls-root", "missing-id", "ls-root"] });
+      expect(withMissing.sessions.map((s) => s.id)).toEqual(["ls-root"]);
+      expect(withMissing.totalCount).toBe(1);
+      expect(withMissing.missingSessionIds).toEqual(["missing-id"]);
+
+      // Empty sessionIds short-circuit
+      expect(store.listSessionsWithCount({ sessionIds: [] })).toEqual({ sessions: [], totalCount: 0, hasMore: false });
+
+      // >1,000 sessionIds via json_each(?)
+      const manyIds = Array.from({ length: 1200 }, (_, i) => `missing-${i}`);
+      manyIds.push("ls-root");
+      const manyRes = store.listSessionsWithCount({ sessionIds: manyIds });
+      expect(manyRes.sessions.map((s) => s.id)).toEqual(["ls-root"]);
+      expect(manyRes.missingSessionIds).toHaveLength(1200);
+    } finally {
+      rawDb.close();
+      store.close();
+    }
+  });
+
+  it("listProjects and getIndexHealth aggregate session, turn, and embedding metadata", () => {
+    const store = createMemoryStore();
+    const vec = createDenseVector(1);
+    store.saveSession(
+      {
+        id: "proj-a-1",
+        adapter: "antigravity",
+        title: "A1",
+        projectPath: "/repo/alpha",
+        createdAt: 1000,
+        lastActiveAt: 2000,
+        totalTokens: 100,
+        firstPrompt: "a1",
+        lifecycle: { status: "completed", hasTurnCompletion: true },
+      },
+      [
+        {
+          turnIndex: 1,
+          userPrompt: "u1",
+          assistantResponse: "a1",
+          errorCount: 1,
+          turnVector: vec,
+          embeddingModel: "m1",
+          createdAt: 1000,
+        },
+        { turnIndex: 2, userPrompt: "u2", assistantResponse: "a2", errorCount: 0, createdAt: 2000 },
+        {
+          turnIndex: 3,
+          userPrompt: "undone",
+          assistantResponse: "x",
+          isUndone: true,
+          turnVector: vec,
+          createdAt: 2500,
+        },
+      ],
+    );
+    store.saveSession(
+      {
+        id: "proj-a-2",
+        adapter: "cursor",
+        title: "A2",
+        projectPath: "/repo/alpha",
+        createdAt: 2000,
+        lastActiveAt: 5000,
+        totalTokens: 200,
+        firstPrompt: "a2",
+        lifecycle: { status: "in_flight", hasTurnCompletion: false },
+      },
+      [
+        {
+          turnIndex: 1,
+          userPrompt: "u3",
+          assistantResponse: "a3",
+          errorCount: 0,
+          turnVector: vec,
+          embeddingModel: "m2",
+          createdAt: 5000,
+        },
+      ],
+    );
+    store.saveSession(
+      {
+        id: "proj-b-1",
+        adapter: "cursor",
+        title: "B1",
+        projectPath: "/repo/beta",
+        createdAt: 3000,
+        lastActiveAt: 3000,
+        totalTokens: 50,
+        firstPrompt: "b1",
+        lifecycle: { status: "completed", hasTurnCompletion: true },
+      },
+      [{ turnIndex: 1, userPrompt: "u4", assistantResponse: "a4", errorCount: 0, createdAt: 3000 }],
+    );
+
+    const projects = store.listProjects();
+    expect(projects).toEqual([
+      {
+        projectPath: "/repo/alpha",
+        isActiveProject: true,
+        sessionCount: 2,
+        errorSessionCount: 1,
+        totalTurns: 3,
+        totalTokens: 300,
+        lastActiveAt: 5000,
+        adapters: ["antigravity", "cursor"],
+      },
+      {
+        projectPath: "/repo/beta",
+        isActiveProject: false,
+        sessionCount: 1,
+        errorSessionCount: 0,
+        totalTurns: 1,
+        totalTokens: 50,
+        lastActiveAt: 3000,
+        adapters: ["cursor"],
+      },
+    ]);
+
+    expect(store.listProjects({ sortBy: "path" }).map((p) => p.projectPath)).toEqual(["/repo/alpha", "/repo/beta"]);
+    expect(store.listProjects({ adapter: "antigravity" }).map((p) => p.projectPath)).toEqual(["/repo/alpha"]);
+
+    const health = store.getIndexHealth();
+    expect(health).toEqual({
+      activeProjectPath: "/repo/alpha",
+      totalSessions: 3,
+      sessionsByAdapter: { antigravity: 1, cursor: 2 },
+      sessionsByLifecycle: { completed: 2, in_flight: 1 },
+      activeTurns: 4,
+      embeddedTurns: 2,
+      embeddingCoveragePct: 50,
+      embeddingModels: { m1: 1, m2: 1 },
+      vectorIndexMode: "empty",
+    });
+  });
+
+  it("resolveTimeRange validates object bounds and preserves string parity", () => {
+    expect(resolveTimeRange(undefined)).toBeNull();
+    expect(resolveTimeRange({ start: 1000, end: 2000 })).toEqual({ start: 1000, end: 2000 });
+    expect(resolveTimeRange({ start: 1000, end: null })).toEqual({ start: 1000, end: null });
+    expect(resolveTimeRange({ start: null, end: 2000 })).toEqual({ start: null, end: 2000 });
+    expect(resolveTimeRange("1000..2000")).toEqual(resolveTimeRange({ start: 1000, end: 2000 }));
+    expect(() => resolveTimeRange({ start: null, end: null })).toThrow(/provide start, end, or both/);
+    expect(() => resolveTimeRange({ start: Number.NaN, end: null })).toThrow(/start bound/);
+    expect(() => resolveTimeRange({ start: null, end: 1.5 })).toThrow(/end bound/);
+    expect(() => resolveTimeRange({ start: 3000, end: 1000 })).toThrow(/less than or equal/);
   });
 });
 
