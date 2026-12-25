@@ -1,15 +1,16 @@
 import type { DatabaseSync, StatementSync } from "node:sqlite";
-import type {
-  ArtifactDescriptor,
-  PerToolStat,
-  SessionData,
-  SessionLifecycle,
-  SessionRelationshipNode,
-  SessionRelationshipResult,
-  StepData,
-  ThrashingTool,
-  ToolUsageReport,
-  TurnData,
+import {
+  type ArtifactDescriptor,
+  type PerToolStat,
+  SAFE_SESSION_ID_RE,
+  type SessionData,
+  type SessionLifecycle,
+  type SessionRelationshipNode,
+  type SessionRelationshipResult,
+  type StepData,
+  type ThrashingTool,
+  type ToolUsageReport,
+  type TurnData,
 } from "../adapters/types.js";
 import {
   applySqliteTurnFilters,
@@ -30,6 +31,8 @@ import {
   type HistoryStore,
   type ListSessionsOptions,
   type SearchHistoryFilter,
+  type SessionIdCandidate,
+  type SessionIdResolution,
   type SessionSaveBatchItem,
   type SqliteHistoryStoreOptions,
   type ToolUsageStatsOptions,
@@ -969,41 +972,75 @@ export class SqliteHistoryStore implements HistoryStore {
     }));
   }
 
-  private resolveSessionId(sessionId: string): string | null {
-    if (!sessionId || typeof sessionId !== "string") return null;
-    const trimmed = sessionId.trim();
-    if (!trimmed) return null;
-    const cleanId = trimmed.toLowerCase();
+  resolveSessionIdDetailed(id: string): SessionIdResolution {
+    if (typeof id !== "string") {
+      return { status: "invalid_prefix" };
+    }
+    const trimmed = id.trim();
+    if (!trimmed || !SAFE_SESSION_ID_RE.test(trimmed)) {
+      return { status: "invalid_prefix" };
+    }
+    const lowerId = trimmed.toLowerCase();
 
     const exact = this.db.prepare("SELECT id FROM sessions WHERE id = ?").get(trimmed) as { id: string } | undefined;
-    if (exact?.id) return exact.id;
-
-    const ciExact = this.db
-      .prepare("SELECT id FROM sessions WHERE LOWER(id) = ? ORDER BY last_active_at DESC LIMIT 1")
-      .get(cleanId) as { id: string } | undefined;
-    if (ciExact?.id) return ciExact.id;
-
-    if (cleanId.length >= 6) {
-      const lastCode = cleanId.charCodeAt(cleanId.length - 1);
-      if (lastCode < 0xffff) {
-        const nextPrefix = cleanId.slice(0, -1) + String.fromCharCode(lastCode + 1);
-        const prefixRow = this.db
-          .prepare(
-            "SELECT id FROM sessions WHERE LOWER(id) >= ? AND LOWER(id) < ? ORDER BY last_active_at DESC, created_at DESC LIMIT 1",
-          )
-          .get(cleanId, nextPrefix) as { id: string } | undefined;
-        if (prefixRow?.id) return prefixRow.id;
-      } else {
-        const likeRow = this.db
-          .prepare(
-            "SELECT id FROM sessions WHERE LOWER(id) LIKE ? ESCAPE '\\' ORDER BY last_active_at DESC, created_at DESC LIMIT 1",
-          )
-          .get(`${escapeLikePattern(cleanId)}%`) as { id: string } | undefined;
-        if (likeRow?.id) return likeRow.id;
-      }
+    if (exact?.id) {
+      return { status: "exact", id: exact.id };
     }
 
-    return null;
+    const toCandidates = (
+      rows: Array<{ id: string; title: string; adapter: string; last_active_at: number }>,
+    ): SessionIdCandidate[] =>
+      rows.map((r) => ({
+        id: r.id,
+        title: r.title,
+        adapter: r.adapter,
+        lastActiveAt: r.last_active_at,
+      }));
+
+    const ciRows = this.db
+      .prepare(
+        "SELECT id, title, adapter, last_active_at FROM sessions WHERE LOWER(id) = ? ORDER BY last_active_at DESC, created_at DESC LIMIT 5",
+      )
+      .all(lowerId) as Array<{ id: string; title: string; adapter: string; last_active_at: number }>;
+    if (ciRows.length >= 2) {
+      return { status: "ambiguous", candidates: toCandidates(ciRows) };
+    }
+    if (ciRows.length === 1) {
+      return { status: "exact", id: ciRows[0].id };
+    }
+
+    if (trimmed.length < 6) {
+      return { status: "invalid_prefix" };
+    }
+
+    const lastCode = lowerId.charCodeAt(lowerId.length - 1);
+    const prefixRows = (
+      lastCode < 0xffff
+        ? this.db
+            .prepare(
+              "SELECT id, title, adapter, last_active_at FROM sessions WHERE LOWER(id) >= ? AND LOWER(id) < ? ORDER BY last_active_at DESC, created_at DESC LIMIT 5",
+            )
+            .all(lowerId, lowerId.slice(0, -1) + String.fromCharCode(lastCode + 1))
+        : this.db
+            .prepare(
+              "SELECT id, title, adapter, last_active_at FROM sessions WHERE LOWER(id) LIKE ? ESCAPE '\\' ORDER BY last_active_at DESC, created_at DESC LIMIT 5",
+            )
+            .all(`${escapeLikePattern(lowerId)}%`)
+    ) as Array<{ id: string; title: string; adapter: string; last_active_at: number }>;
+
+    if (prefixRows.length >= 2) {
+      return { status: "ambiguous", candidates: toCandidates(prefixRows) };
+    }
+    if (prefixRows.length === 1) {
+      return { status: "prefix", id: prefixRows[0].id };
+    }
+
+    return { status: "not_found" };
+  }
+
+  private resolveSessionId(sessionId: string): string | null {
+    const res = this.resolveSessionIdDetailed(sessionId);
+    return res.status === "exact" || res.status === "prefix" ? (res.id ?? null) : null;
   }
 
   getTurns(sessionId: string, options: GetTurnsOptions = {}): TurnData[] {

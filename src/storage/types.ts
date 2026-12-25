@@ -71,16 +71,18 @@ export interface ToolUsageStatsOptions {
   timeRange?: string | TimeRangeBounds;
 }
 
-export type SessionIdResolution =
-  | { status: "exact"; sessionId: string }
-  | { status: "prefix"; sessionId: string }
-  | {
-      status: "ambiguous";
-      prefix: string;
-      candidates: Array<{ id: string; title: string; adapter: string; lastActiveAt?: number }>;
-    }
-  | { status: "not_found"; input: string }
-  | { status: "invalid_prefix"; input: string };
+export interface SessionIdCandidate {
+  id: string;
+  title: string;
+  adapter: string;
+  lastActiveAt: number;
+}
+
+export interface SessionIdResolution {
+  status: "exact" | "prefix" | "ambiguous" | "not_found" | "invalid_prefix";
+  id?: string;
+  candidates?: SessionIdCandidate[];
+}
 
 export interface IndexHealth {
   totalSessions: number;
@@ -241,6 +243,7 @@ export interface GetSessionRelationshipOptions {
 export interface HistoryStore {
   saveSession(session: SessionData, turns?: TurnData[], steps?: StepData[]): void;
   saveSessions(items: readonly SessionSaveBatchItem[]): void;
+  resolveSessionIdDetailed(id: string): SessionIdResolution;
   getSession(id: string): SessionData | null;
   listSessions(options?: ListSessionsOptions): SessionData[];
   getTurns(sessionId: string, options?: GetTurnsOptions): TurnData[];

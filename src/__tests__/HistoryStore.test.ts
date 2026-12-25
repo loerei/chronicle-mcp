@@ -2024,6 +2024,87 @@ describe("SqliteHistoryStore Regression Tests & EXPLAIN QUERY PLAN", () => {
       db.close();
     }
   });
+
+  it("resolveSessionIdDetailed enforces exact ordered resolution, ambiguity candidates, and safe getter behavior", () => {
+    const store = createMemoryStore();
+    const save = (id: string, title: string, adapter: string, createdAt: number, lastActiveAt: number) =>
+      store.saveSession(
+        {
+          id,
+          adapter,
+          title,
+          createdAt,
+          lastActiveAt,
+          firstPrompt: "test",
+          artifacts: ["plan.md"],
+        },
+        [{ turnIndex: 1, userPrompt: "hello", assistantResponse: "world", createdAt }],
+        [
+          {
+            stepIndex: 1,
+            turnIndex: 1,
+            stepOrder: 1,
+            category: "user",
+            status: "DONE",
+            content: "hi",
+            createdAt: lastActiveAt,
+          },
+        ],
+      );
+
+    // 6 sessions sharing prefix "sharedpx" (verify LIMIT 5 & ordering last_active_at DESC, created_at DESC)
+    save("sharedpx-1", "Oldest", "antigravity", 1000, 1000);
+    save("sharedpx-2", "Tie Older Created", "cursor", 2000, 5000);
+    save("sharedpx-3", "Tie Newer Created", "antigravity", 3000, 5000);
+    save("sharedpx-4", "Mid", "cursor", 4000, 4000);
+    save("sharedpx-5", "High", "antigravity", 5000, 6000);
+    save("sharedpx-6", "Highest", "cursor", 6000, 7000);
+
+    const amb = store.resolveSessionIdDetailed("sharedpx");
+    expect(amb.status).toBe("ambiguous");
+    expect(amb.id).toBeUndefined();
+    expect(amb.candidates).toHaveLength(5);
+    expect(amb.candidates).toEqual([
+      { id: "sharedpx-6", title: "Highest", adapter: "cursor", lastActiveAt: 7000 },
+      { id: "sharedpx-5", title: "High", adapter: "antigravity", lastActiveAt: 6000 },
+      { id: "sharedpx-3", title: "Tie Newer Created", adapter: "antigravity", lastActiveAt: 5000 },
+      { id: "sharedpx-2", title: "Tie Older Created", adapter: "cursor", lastActiveAt: 5000 },
+      { id: "sharedpx-4", title: "Mid", adapter: "cursor", lastActiveAt: 4000 },
+    ]);
+
+    // Dependent getters return null / empty on ambiguous prefix
+    expect(store.getSession("sharedpx")).toBeNull();
+    expect(store.getTurns("sharedpx")).toEqual([]);
+    expect(store.getSteps("sharedpx")).toEqual([]);
+    expect(store.getStepsForTurns("sharedpx", [1]).get(1)).toEqual([]);
+    expect(store.getSubtreeSessionIds("sharedpx")).toEqual([]);
+    expect(store.getArtifactDescriptors("sharedpx")).toEqual([]);
+
+    // Case-collision: two sessions differing only in ID casing
+    save("AbcDef1", "Upper Case", "antigravity", 1000, 2000);
+    save("abcdef1", "Lower Case", "cursor", 1000, 3000);
+    expect(store.resolveSessionIdDetailed("AbcDef1")).toEqual({ status: "exact", id: "AbcDef1" });
+    expect(store.resolveSessionIdDetailed("abcdef1")).toEqual({ status: "exact", id: "abcdef1" });
+    const caseAmb = store.resolveSessionIdDetailed("ABCDEF1");
+    expect(caseAmb.status).toBe("ambiguous");
+    expect(caseAmb.candidates?.map((c) => c.id)).toEqual(["abcdef1", "AbcDef1"]);
+    expect(store.getSession("ABCDEF1")).toBeNull();
+
+    // Unique >=6-char prefix and case-insensitive single exact match
+    save("UniqueId99", "Unique", "antigravity", 1000, 1000);
+    expect(store.resolveSessionIdDetailed("uniqueid")).toEqual({ status: "prefix", id: "UniqueId99" });
+    expect(store.resolveSessionIdDetailed("uniqueid99")).toEqual({ status: "exact", id: "UniqueId99" });
+
+    // Boundary cases: invalid_prefix vs not_found vs short exact
+    save("s1", "Short", "antigravity", 1000, 1000);
+    expect(store.resolveSessionIdDetailed("")).toEqual({ status: "invalid_prefix" });
+    expect(store.resolveSessionIdDetailed("   ")).toEqual({ status: "invalid_prefix" });
+    expect(store.resolveSessionIdDetailed("abcde")).toEqual({ status: "invalid_prefix" });
+    expect(store.resolveSessionIdDetailed("a".repeat(129))).toEqual({ status: "invalid_prefix" });
+    expect(store.resolveSessionIdDetailed("bad/id!")).toEqual({ status: "invalid_prefix" });
+    expect(store.resolveSessionIdDetailed("deadbeef")).toEqual({ status: "not_found" });
+    expect(store.resolveSessionIdDetailed("s1")).toEqual({ status: "exact", id: "s1" });
+  });
 });
 
 afterAll(() => {
