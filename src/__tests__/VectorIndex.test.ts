@@ -501,6 +501,7 @@ describe("SqliteHistoryStore Lazy Packed VectorIndex", () => {
 
     store.saveSession(
       makeSession("filt-root-b", {
+        adapter: "cursor",
         projectPath: "/srv/beta-repo",
         role: "Reviewer",
         createdAt: 1700000050000,
@@ -518,21 +519,29 @@ describe("SqliteHistoryStore Lazy Packed VectorIndex", () => {
       ],
     );
 
-    const filterCases = [
-      { projectPath: "c:/work/alpharepo" },
-      { scope: "workspace" as const },
-      { filter: { role: "debug" } },
-      { filter: { hasErrors: true } },
-      { filter: { hasErrors: false } },
-      { filter: { onlySubagents: true } },
-      { filter: { timeRange: "1700000015000..1700000025000" } },
-      { filter: { onlyUserPrompts: true } },
+    const filterCases: Array<{
+      opts: Parameters<SqliteHistoryStore["searchTurnsVector"]>[2];
+      expected: string[];
+    }> = [
+      { opts: { projectPath: "c:/work/alpharepo" }, expected: ["filt-root-a", "filt-sub-a"] },
+      { opts: { scope: "workspace" as const }, expected: ["filt-root-b"] },
+      { opts: { filter: { role: "debug" } }, expected: ["filt-sub-a"] },
+      { opts: { filter: { hasErrors: true } }, expected: ["filt-sub-a"] },
+      { opts: { filter: { hasErrors: false } }, expected: ["filt-root-a", "filt-root-b"] },
+      { opts: { filter: { onlySubagents: true } }, expected: ["filt-sub-a"] },
+      { opts: { filter: { timeRange: "1700000015000..1700000025000" } }, expected: ["filt-sub-a"] },
+      { opts: { filter: { onlyUserPrompts: true } }, expected: ["filt-root-a", "filt-sub-a", "filt-root-b"] },
+      { opts: { filter: { adapter: "cursor" } }, expected: ["filt-root-b"] },
+      { opts: { filter: { sessionId: "filt-root-a" } }, expected: ["filt-root-a"] },
+      { opts: { filter: { rootId: "filt-root-a" } }, expected: ["filt-sub-a"] },
+      { opts: { filter: { onlyRoot: true } }, expected: ["filt-root-a", "filt-root-b"] },
     ];
 
-    for (const opts of filterCases) {
+    for (const { opts, expected } of filterCases) {
       const vecIds = new Set(store.searchTurnsVector(query, 10, opts).map((r) => r.sessionId));
       const ftsIds = new Set(store.searchTurnsFTS("sharedtoken", 10, opts).map((r) => r.sessionId));
       expect(vecIds).toEqual(ftsIds);
+      expect(vecIds).toEqual(new Set(expected));
     }
   });
 

@@ -178,6 +178,7 @@ export interface GetStepsOptions {
 }
 
 export interface VectorSearchResult {
+  turnId: number;
   sessionId: string;
   turnIndex: number;
   title: string;
@@ -190,6 +191,7 @@ export interface VectorSearchResult {
 }
 
 export interface FTSSearchResult {
+  turnId: number;
   sessionId: string;
   turnIndex: number;
   title: string;
@@ -199,6 +201,24 @@ export interface FTSSearchResult {
   userPrompt: string;
   assistantSnippet: string;
   createdAt: number;
+}
+
+export interface HydratedTurnRow {
+  turnId: number;
+  sessionId: string;
+  turnIndex: number;
+  userPrompt: string;
+  assistantResponse: string;
+  toolCount: number;
+  errorCount: number;
+  durationMs: number | null;
+  inputTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  adapter: string | null;
+  parentId: string | null;
+  rootId: string | null;
+  lifecycle: string | null;
 }
 
 export type StepCategory = "conversation_steps" | "tool_calls" | "tool_results" | "thinking" | "system_events";
@@ -272,6 +292,7 @@ export interface HistoryStore {
   getArtifactDescriptors(sessionId: string, includeSubtree?: boolean, artifactName?: string): ArtifactDescriptor[];
   getToolUsageStats(options?: ToolUsageStatsOptions): ToolUsageReport;
   getSessionLogStats(): Map<string, { logMtime: number; logSize: number }>;
+  getTurnsByIds(ids: readonly number[]): Map<number, HydratedTurnRow>;
   searchTurnsVector(
     queryVector: VectorInput,
     limit: number,
@@ -279,6 +300,7 @@ export interface HistoryStore {
       projectPath?: string;
       scope?: "workspace" | "all";
       filter?: SearchHistoryFilter;
+      hydrateFullText?: boolean;
     },
   ): VectorSearchResult[];
   searchTurnsFTS(
@@ -288,6 +310,7 @@ export interface HistoryStore {
       projectPath?: string;
       scope?: "workspace" | "all";
       filter?: SearchHistoryFilter;
+      hydrateFullText?: boolean;
     },
   ): FTSSearchResult[];
   getActiveProjectPath(): string | undefined;

@@ -1536,9 +1536,15 @@ describe("SqliteHistoryStore Regression Tests & EXPLAIN QUERY PLAN", () => {
     const hits = store.searchTurnsFTS("chronicle_signal", 10);
     expect(hits.length).toBe(2);
     expect(hits[0]?.turnIndex).toBe(2);
-    expect(hits[0]?.userPrompt.length).toBe(500);
-    expect(hits[0]?.assistantSnippet.length).toBe(200);
+    expect(hits[0]?.userPrompt.length).toBe(longPrompt.length);
+    expect(hits[0]?.assistantSnippet.length).toBe(longAssistant.length);
     expect(hits[0]?.rank).toBeLessThan(hits[1]?.rank ?? 0);
+
+    const rankingHits = store.searchTurnsFTS("chronicle_signal", 10, { hydrateFullText: false });
+    expect(rankingHits.length).toBe(2);
+    expect(rankingHits[0]?.turnIndex).toBe(2);
+    expect(rankingHits[0]?.userPrompt.length).toBe(500);
+    expect(rankingHits[0]?.assistantSnippet.length).toBe(200);
   });
 
   it("normalizes invalid, fractional, and large finite LIMIT/OFFSET/lastTurns bounds across SQLite and MCP ingress", async () => {
@@ -2478,6 +2484,116 @@ describe("SqliteHistoryStore Regression Tests & EXPLAIN QUERY PLAN", () => {
     expect(() => resolveTimeRange({ start: Number.NaN, end: null })).toThrow(/start bound/);
     expect(() => resolveTimeRange({ start: null, end: 1.5 })).toThrow(/end bound/);
     expect(() => resolveTimeRange({ start: 3000, end: 1000 })).toThrow(/less than or equal/);
+  });
+
+  it("supports two-phase full-text search, hydrateFullText toggle, getTurnsByIds, and FTS5 error propagation", () => {
+    const dbPath = path.join(tempDbDir, `two-phase-${Date.now()}.db`);
+    const store = new SqliteHistoryStore(dbPath);
+    const consoleErrSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const rawDb = new DatabaseSync(dbPath);
+    try {
+      const longPrompt = `twophasetoken ${"P".repeat(1100)}`;
+      const longResponse = `answerbody ${"R".repeat(1100)}`;
+      const vec = createDenseVector(1);
+      store.saveSession(
+        {
+          id: "tp-sess",
+          adapter: "antigravity",
+          title: "Two Phase",
+          parentId: null,
+          rootId: "tp-sess",
+          createdAt: 1000,
+          lastActiveAt: 2000,
+          firstPrompt: "tp",
+          lifecycle: { status: "completed", hasTurnCompletion: true },
+        },
+        [
+          {
+            turnIndex: 1,
+            userPrompt: longPrompt,
+            assistantResponse: longResponse,
+            toolCount: 4,
+            errorCount: 1,
+            durationMs: 250,
+            inputTokens: 100,
+            outputTokens: 50,
+            thinkingTokens: 10,
+            turnVector: vec,
+            isUndone: false,
+            createdAt: 1000,
+          },
+          {
+            turnIndex: 2,
+            userPrompt: "twophasetoken undone",
+            assistantResponse: "undone response",
+            isUndone: true,
+            createdAt: 2000,
+          },
+        ],
+      );
+
+      // FTS default (hydrateFullText omitted -> true) returns full untruncated text + turnId
+      const ftsFull = store.searchTurnsFTS("twophasetoken", 5);
+      expect(ftsFull).toHaveLength(1);
+      expect(typeof ftsFull[0].turnId).toBe("number");
+      expect(ftsFull[0].userPrompt.length).toBe(longPrompt.length);
+      expect(ftsFull[0].assistantSnippet.length).toBe(longResponse.length);
+
+      // FTS ranking-only (hydrateFullText: false) retains bounded SUBSTR
+      const ftsCompact = store.searchTurnsFTS("twophasetoken", 5, { hydrateFullText: false });
+      expect(ftsCompact).toHaveLength(1);
+      expect(ftsCompact[0].turnId).toBe(ftsFull[0].turnId);
+      expect(ftsCompact[0].userPrompt.length).toBe(500);
+      expect(ftsCompact[0].assistantSnippet.length).toBe(200);
+
+      // Vector default vs hydrateFullText: false
+      const vecFull = store.searchTurnsVector(vec, 5);
+      expect(vecFull).toHaveLength(1);
+      expect(vecFull[0].turnId).toBe(ftsFull[0].turnId);
+      expect(vecFull[0].userPrompt.length).toBe(longPrompt.length);
+      expect(vecFull[0].assistantSnippet.length).toBe(longResponse.length);
+
+      const vecCompact = store.searchTurnsVector(vec, 5, { hydrateFullText: false });
+      expect(vecCompact).toHaveLength(1);
+      expect(vecCompact[0].turnId).toBe(ftsFull[0].turnId);
+      expect(vecCompact[0].userPrompt.length).toBe(500);
+      expect(vecCompact[0].assistantSnippet.length).toBe(200);
+
+      // getTurnsByIds excludes is_undone = 1 and returns exact camelCase fields
+      const undoneRow = rawDb
+        .prepare("SELECT id FROM transcript_turns WHERE session_id = 'tp-sess' AND is_undone = 1")
+        .get() as { id: number };
+      const hydrated = store.getTurnsByIds([ftsFull[0].turnId, Number(undoneRow.id)]);
+      expect(hydrated.size).toBe(1);
+      expect(hydrated.has(Number(undoneRow.id))).toBe(false);
+      expect(hydrated.get(ftsFull[0].turnId)).toEqual({
+        turnId: ftsFull[0].turnId,
+        sessionId: "tp-sess",
+        turnIndex: 1,
+        userPrompt: longPrompt,
+        assistantResponse: longResponse,
+        toolCount: 4,
+        errorCount: 1,
+        durationMs: 250,
+        inputTokens: 100,
+        outputTokens: 50,
+        thinkingTokens: 10,
+        adapter: "antigravity",
+        parentId: null,
+        rootId: "tp-sess",
+        lifecycle: "completed",
+      });
+      expect(store.getTurnsByIds([]).size).toBe(0);
+
+      // FTS5 query error propagates with zero console.error calls
+      rawDb.exec("DROP TABLE transcript_turns_fts;");
+      expect(() => store.searchTurnsFTS("twophasetoken", 5)).toThrow();
+      expect(consoleErrSpy).not.toHaveBeenCalled();
+    } finally {
+      consoleErrSpy.mockRestore();
+      rawDb.close();
+      store.close();
+    }
   });
 });
 

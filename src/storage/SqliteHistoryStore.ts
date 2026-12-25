@@ -18,6 +18,7 @@ import {
   buildNormalizedPathLikeClause,
   buildStepFilterClauses,
   escapeLikePattern,
+  hasTurnSqlFilters,
   resolveTimeRange,
   sanitizeFts5Query,
 } from "./filters.js";
@@ -30,6 +31,7 @@ import {
   type GetStepsOptions,
   type GetTurnsOptions,
   type HistoryStore,
+  type HydratedTurnRow,
   type IndexHealth,
   type ListProjectsOptions,
   type ListSessionsOptions,
@@ -1907,6 +1909,86 @@ export class SqliteHistoryStore implements HistoryStore {
     return buildToolUsageReport(tools, thrashingTools, totalCalls, totalErrors);
   }
 
+  getTurnsByIds(ids: readonly number[]): Map<number, HydratedTurnRow> {
+    const result = new Map<number, HydratedTurnRow>();
+    if (!ids || ids.length === 0) {
+      return result;
+    }
+    const seen = new Set<number>();
+    const uniqueIds: number[] = [];
+    for (const id of ids) {
+      if (Number.isSafeInteger(id) && !seen.has(id)) {
+        seen.add(id);
+        uniqueIds.push(id);
+      }
+    }
+    if (uniqueIds.length === 0) {
+      return result;
+    }
+
+    const sql = `
+      SELECT
+        t.id AS turn_id,
+        t.session_id,
+        t.turn_index,
+        t.user_prompt,
+        t.assistant_response,
+        t.tool_count,
+        t.error_count,
+        t.duration_ms,
+        t.input_tokens,
+        t.output_tokens,
+        t.thinking_tokens,
+        s.adapter,
+        s.parent_id,
+        s.root_id,
+        s.lifecycle_status
+      FROM transcript_turns t
+      JOIN sessions s ON t.session_id = s.id
+      WHERE t.id IN (SELECT CAST(value AS INTEGER) FROM json_each(?) WHERE type = 'integer')
+        AND t.is_undone = 0
+    `;
+    const rows = this.db.prepare(sql).all(JSON.stringify(uniqueIds)) as Array<{
+      turn_id: number;
+      session_id: string;
+      turn_index: number;
+      user_prompt: string;
+      assistant_response: string | null;
+      tool_count: number | null;
+      error_count: number | null;
+      duration_ms: number | null;
+      input_tokens: number | null;
+      output_tokens: number | null;
+      thinking_tokens: number | null;
+      adapter: string | null;
+      parent_id: string | null;
+      root_id: string | null;
+      lifecycle_status: string | null;
+    }>;
+
+    for (const r of rows) {
+      const turnId = Number(r.turn_id);
+      result.set(turnId, {
+        turnId,
+        sessionId: r.session_id,
+        turnIndex: r.turn_index,
+        userPrompt: r.user_prompt,
+        assistantResponse: r.assistant_response ?? "",
+        toolCount: Number(r.tool_count ?? 0),
+        errorCount: Number(r.error_count ?? 0),
+        durationMs: r.duration_ms === null ? null : Number(r.duration_ms),
+        inputTokens: Number(r.input_tokens ?? 0),
+        outputTokens: Number(r.output_tokens ?? 0),
+        thinkingTokens: Number(r.thinking_tokens ?? 0),
+        adapter: r.adapter ?? null,
+        parentId: r.parent_id ?? null,
+        rootId: r.root_id ?? null,
+        lifecycle: r.lifecycle_status ?? null,
+      });
+    }
+    return result;
+  }
+
   searchTurnsVector(
     queryVector: VectorInput,
     limit: number,
@@ -1914,6 +1996,7 @@ export class SqliteHistoryStore implements HistoryStore {
       projectPath?: string;
       scope?: "workspace" | "all";
       filter?: SearchHistoryFilter;
+      hydrateFullText?: boolean;
     } = {},
   ): VectorSearchResult[] {
     const floatVec = normalizeQueryVector(queryVector);
@@ -1928,12 +2011,7 @@ export class SqliteHistoryStore implements HistoryStore {
     }
 
     const filter = options.filter;
-    const hasSqlFilter =
-      resolvedProjectPath !== undefined ||
-      filter?.role !== undefined ||
-      filter?.hasErrors !== undefined ||
-      filter?.onlySubagents === true ||
-      filter?.timeRange !== undefined;
+    const hasSqlFilter = hasTurnSqlFilters(resolvedProjectPath, filter);
 
     let allowedTurnIds: Set<number> | null = null;
     if (hasSqlFilter) {
@@ -1960,20 +2038,27 @@ export class SqliteHistoryStore implements HistoryStore {
       return [];
     }
 
+    const hydrateFullText = options.hydrateFullText !== false;
+    const hydratedById = hydrateFullText ? this.getTurnsByIds(hits.map((h) => h.turnId)) : null;
+
     const rowById = new Map<
       number,
       {
         id: number;
         session_id: string;
         turn_index: number;
-        user_prompt: string;
-        assistant_snippet: string | null;
+        user_prompt?: string;
+        assistant_snippet?: string | null;
         created_at: number;
         title: string;
         role: string | null;
         project_path: string | null;
       }
     >();
+
+    const textSelect = hydrateFullText
+      ? ""
+      : "SUBSTR(t.user_prompt, 1, 500) AS user_prompt, SUBSTR(t.assistant_response, 1, 200) AS assistant_snippet,";
 
     const BATCH_SIZE = 500;
     for (let i = 0; i < hits.length; i += BATCH_SIZE) {
@@ -1982,8 +2067,7 @@ export class SqliteHistoryStore implements HistoryStore {
       const ids = chunk.map((h) => h.turnId);
       const hydrateSql = `
         SELECT t.id, t.session_id, t.turn_index,
-               SUBSTR(t.user_prompt, 1, 500) AS user_prompt,
-               SUBSTR(t.assistant_response, 1, 200) AS assistant_snippet,
+               ${textSelect}
                t.created_at, s.title, s.role, s.project_path
         FROM transcript_turns t
         JOIN sessions s ON t.session_id = s.id
@@ -1993,8 +2077,8 @@ export class SqliteHistoryStore implements HistoryStore {
         id: number;
         session_id: string;
         turn_index: number;
-        user_prompt: string;
-        assistant_snippet: string | null;
+        user_prompt?: string;
+        assistant_snippet?: string | null;
         created_at: number;
         title: string;
         role: string | null;
@@ -2009,17 +2093,35 @@ export class SqliteHistoryStore implements HistoryStore {
     for (const hit of hits) {
       const row = rowById.get(hit.turnId);
       if (!row) continue;
-      results.push({
-        sessionId: row.session_id,
-        turnIndex: row.turn_index,
-        title: row.title,
-        role: row.role ?? undefined,
-        projectPath: row.project_path,
-        similarity: hit.similarity,
-        userPrompt: row.user_prompt,
-        assistantSnippet: row.assistant_snippet ?? "",
-        createdAt: row.created_at,
-      });
+      if (hydratedById !== null) {
+        const h = hydratedById.get(hit.turnId);
+        if (!h) continue;
+        results.push({
+          turnId: hit.turnId,
+          sessionId: row.session_id,
+          turnIndex: row.turn_index,
+          title: row.title,
+          role: row.role ?? undefined,
+          projectPath: row.project_path,
+          similarity: hit.similarity,
+          userPrompt: h.userPrompt,
+          assistantSnippet: h.assistantResponse,
+          createdAt: row.created_at,
+        });
+      } else {
+        results.push({
+          turnId: hit.turnId,
+          sessionId: row.session_id,
+          turnIndex: row.turn_index,
+          title: row.title,
+          role: row.role ?? undefined,
+          projectPath: row.project_path,
+          similarity: hit.similarity,
+          userPrompt: row.user_prompt ?? "",
+          assistantSnippet: row.assistant_snippet ?? "",
+          createdAt: row.created_at,
+        });
+      }
     }
 
     return results;
@@ -2032,6 +2134,7 @@ export class SqliteHistoryStore implements HistoryStore {
       projectPath?: string;
       scope?: "workspace" | "all";
       filter?: SearchHistoryFilter;
+      hydrateFullText?: boolean;
     } = {},
   ): FTSSearchResult[] {
     const k = normalizePositiveLimit(limit);
@@ -2050,9 +2153,13 @@ export class SqliteHistoryStore implements HistoryStore {
       resolvedProjectPath = this.getActiveProjectPath();
     }
 
+    const hydrateFullText = options.hydrateFullText !== false;
+    const textSelect = hydrateFullText
+      ? ""
+      : "SUBSTR(t.user_prompt, 1, 500) AS user_prompt, SUBSTR(t.assistant_response, 1, 200) AS assistant_snippet,";
+
     let sql = `
-      SELECT f.rowid, SUBSTR(t.user_prompt, 1, 500) AS user_prompt,
-             SUBSTR(t.assistant_response, 1, 200) AS assistant_snippet,
+      SELECT f.rowid, ${textSelect}
              bm25(transcript_turns_fts, 2.0, 1.0) as rank,
              t.session_id, t.turn_index, t.created_at,
              s.title, s.role, s.project_path
@@ -2067,23 +2174,46 @@ export class SqliteHistoryStore implements HistoryStore {
     sql += " ORDER BY rank LIMIT ?";
     params.push(k);
 
-    try {
-      const rows = this.db.prepare(sql).all(...params) as any[];
-      return rows.map((r) => ({
-        sessionId: r.session_id,
-        turnIndex: r.turn_index,
-        title: r.title,
-        role: r.role ?? undefined,
-        projectPath: r.project_path,
-        rank: r.rank,
-        userPrompt: r.user_prompt,
-        assistantSnippet: r.assistant_snippet ?? "",
-        createdAt: r.created_at,
-      }));
-    } catch (e: any) {
-      console.error("[Chronicle DB] FTS query execution fallback:", e?.message || String(e));
+    const rows = this.db.prepare(sql).all(...params) as any[];
+    if (rows.length === 0) {
       return [];
     }
+
+    if (hydrateFullText) {
+      const hydratedById = this.getTurnsByIds(rows.map((r) => Number(r.rowid)));
+      const results: FTSSearchResult[] = [];
+      for (const r of rows) {
+        const turnId = Number(r.rowid);
+        const h = hydratedById.get(turnId);
+        if (!h) continue;
+        results.push({
+          turnId,
+          sessionId: r.session_id,
+          turnIndex: r.turn_index,
+          title: r.title,
+          role: r.role ?? undefined,
+          projectPath: r.project_path,
+          rank: r.rank,
+          userPrompt: h.userPrompt,
+          assistantSnippet: h.assistantResponse,
+          createdAt: r.created_at,
+        });
+      }
+      return results;
+    }
+
+    return rows.map((r) => ({
+      turnId: Number(r.rowid),
+      sessionId: r.session_id,
+      turnIndex: r.turn_index,
+      title: r.title,
+      role: r.role ?? undefined,
+      projectPath: r.project_path,
+      rank: r.rank,
+      userPrompt: r.user_prompt,
+      assistantSnippet: r.assistant_snippet ?? "",
+      createdAt: r.created_at,
+    }));
   }
 
   getActiveProjectPath(): string | undefined {

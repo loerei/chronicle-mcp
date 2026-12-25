@@ -74,6 +74,23 @@ export function buildStepFilterClauses(options: GetStepsOptions, sql: string, pa
   return sql;
 }
 
+export function hasTurnSqlFilters(
+  resolvedProjectPath: string | undefined,
+  filter: SearchHistoryFilter | undefined,
+): boolean {
+  return (
+    resolvedProjectPath !== undefined ||
+    filter?.adapter !== undefined ||
+    filter?.sessionId !== undefined ||
+    filter?.rootId !== undefined ||
+    filter?.onlyRoot === true ||
+    filter?.role !== undefined ||
+    filter?.hasErrors !== undefined ||
+    filter?.onlySubagents === true ||
+    filter?.timeRange !== undefined
+  );
+}
+
 export function applySqliteTurnFilters(
   resolvedProjectPath: string | undefined,
   filter: SearchHistoryFilter | undefined,
@@ -84,6 +101,25 @@ export function applySqliteTurnFilters(
     const { clause, param } = buildNormalizedPathLikeClause("s.project_path", resolvedProjectPath);
     sql += ` AND ${clause}`;
     params.push(param);
+  }
+
+  if (filter?.adapter !== undefined) {
+    sql += " AND s.adapter = ?";
+    params.push(filter.adapter);
+  }
+
+  if (filter?.sessionId !== undefined) {
+    sql += " AND s.id = ?";
+    params.push(filter.sessionId);
+  }
+
+  if (filter?.rootId !== undefined) {
+    sql += " AND s.root_id = ?";
+    params.push(filter.rootId);
+  }
+
+  if (filter?.onlyRoot === true) {
+    sql += " AND s.parent_id IS NULL";
   }
 
   if (filter?.role !== undefined) {
