@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { afterEach, beforeEach, describe, it } from "vitest";
 import { AntigravityAdapter, getAntigravityAdapter, setAntigravityAdapter } from "../adapters/antigravity/index.js";
 import { ADAPTERS, formatSessionLink, getSessionArtifactDir } from "../adapters/index.js";
@@ -12,27 +13,33 @@ import { loadConfig } from "../config.js";
 import { SqliteHistoryStore, setStore } from "../db.js";
 import { type EmbeddingClient, getEmbeddingClient, setEmbeddingClient } from "../embeddings.js";
 import { handleChronicleGuide } from "../guide.js";
-import {
-  createChronicleServer,
-  handleCallToolRequest,
-  handleGetSessionArtifacts,
-  handleGetSessionBenchmarks,
-  handleGetSessionRelationship,
-  handleGetToolUsageStats,
-  handleListSessions,
-  handleOutputWrite,
-  handleQueryTranscript,
-  handleSearchHistory,
-} from "../index.js";
+import { createChronicleServer, handleOutputWrite } from "../index.js";
+import { writeConfinedOutput } from "../output.js";
+import { ErrorEnvelopeSchema } from "../tools/contracts.js";
 import { MockEmbeddingClient } from "./doubles/MockEmbeddingClient.js";
 
-describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
+function firstText(res: Record<string, unknown>): string {
+  const content = res.content as Array<{ type: string; text: string }>;
+  assert.ok(Array.isArray(content) && content.length > 0);
+  return content[0].text;
+}
+
+describe("Chronicle MCP v3 Tool Query Surface", () => {
   let tempDir: string;
   let brainDir: string;
   let store: SqliteHistoryStore;
   let originalEmbeddingClient: EmbeddingClient;
+  let mcpServer: McpServer;
+  let client: Client;
+  let clientTransport: InMemoryTransport;
+  let serverTransport: InMemoryTransport;
+  let adapter: AntigravityAdapter;
 
-  beforeEach(() => {
+  async function callTool(name: string, args: Record<string, unknown> = {}) {
+    return client.callTool({ name, arguments: args });
+  }
+
+  beforeEach(async () => {
     originalEmbeddingClient = getEmbeddingClient();
     setEmbeddingClient(new MockEmbeddingClient());
 
@@ -42,21 +49,35 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
 
     store = new SqliteHistoryStore(":memory:");
     setStore(store);
-    setAntigravityAdapter(new AntigravityAdapter(brainDir));
+    adapter = new AntigravityAdapter(brainDir);
+    setAntigravityAdapter(adapter);
+
+    [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    mcpServer = createChronicleServer(loadConfig([], {}), {
+      store,
+      adapters: [adapter],
+      embeddingClient: new MockEmbeddingClient(),
+      closeStore: () => {},
+    });
+    client = new Client({ name: "mcp-tools-v3-client", version: "1.0.0" });
+    await mcpServer.connect(serverTransport);
+    await client.connect(clientTransport);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await client.close();
+    await mcpServer.close();
+    await clientTransport.close();
+    await serverTransport.close();
     setEmbeddingClient(originalEmbeddingClient);
     setAntigravityAdapter(null);
     store.close();
-    setStore(null as any);
     try {
       fs.rmSync(tempDir, { recursive: true, force: true });
     } catch {}
   });
 
   function populateSampleData() {
-    // 1. Root session
     const rootSession: SessionData = {
       id: "root-sess-1",
       adapter: "antigravity",
@@ -160,7 +181,6 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
       },
     ];
 
-    // 2. Child Subagent Session
     const childSession: SessionData = {
       id: "child-sess-1",
       adapter: "antigravity",
@@ -206,7 +226,6 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
       },
     ];
 
-    // 3. Independent Clean Session
     const cleanSession: SessionData = {
       id: "clean-sess-1",
       adapter: "cursor",
@@ -251,7 +270,6 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
     store.saveSession(childSession, childTurns, childSteps);
     store.saveSession(cleanSession, cleanTurns, cleanSteps);
 
-    // Create artifact files on disk in brainDir
     const rootBrainDir = path.join(brainDir, "root-sess-1");
     fs.mkdirSync(rootBrainDir, { recursive: true });
     fs.writeFileSync(
@@ -269,132 +287,101 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
     );
   }
 
-  it("1. should validate all 9 MCP tool schemas from createChronicleServer", async () => {
-    const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
-    const mcpServer = createChronicleServer(loadConfig([], {}), {
-      store,
-      adapters: [],
-      embeddingClient: new MockEmbeddingClient(),
-      closeStore: () => {},
-    });
-    const client = new Client({ name: "tools-test-client", version: "1.0.0" });
-    await mcpServer.connect(sTrans);
-    await client.connect(cTrans);
-    try {
-      const { tools } = await client.listTools();
-      const toolNames = tools.map((t) => t.name);
+  it("1. validates all 8 v3 MCP tool schemas from createChronicleServer", async () => {
+    const { tools } = await client.listTools();
+    const toolNames = tools.map((t) => t.name).sort();
 
-      assert.strictEqual(tools.length, 9);
-      assert.ok(toolNames.includes("chronicle_guide"));
-      assert.ok(toolNames.includes("list_sessions"));
-      assert.ok(toolNames.includes("get_session_relationship"));
-      assert.ok(toolNames.includes("query_transcript"));
-      assert.ok(toolNames.includes("get_session_artifacts"));
-      assert.ok(toolNames.includes("search_history"));
-      assert.ok(toolNames.includes("get_tool_usage_stats"));
-      assert.ok(toolNames.includes("get_session_benchmarks"));
-      assert.ok(toolNames.includes("sync_history"));
-    } finally {
-      await client.close();
-      await mcpServer.close();
-    }
+    assert.deepStrictEqual(toolNames, [
+      "get_session_benchmarks",
+      "get_tool_usage_stats",
+      "inspect_session",
+      "list_sessions",
+      "query_steps",
+      "query_transcript",
+      "search_history",
+      "sync_history",
+    ]);
   });
 
-  it("2. should list sessions with adapter, parentId, role, hasErrors, and pagination filters", async () => {
+  it("2. lists sessions with adapter, parentId, hasErrors, pagination filters and v3 object envelope", async () => {
     populateSampleData();
 
-    // Filter by adapter
-    const resAntigravity = await handleListSessions({ adapter: "antigravity", format: "json" });
-    const rowsAntigravity = JSON.parse(resAntigravity.content[0].text);
-    assert.strictEqual(rowsAntigravity.length, 2);
+    const resAntigravity = await callTool("list_sessions", { adapter: "antigravity", format: "json" });
+    const rowsAntigravity = JSON.parse(firstText(resAntigravity));
+    assert.strictEqual(rowsAntigravity.totalCount, 2);
+    assert.strictEqual(rowsAntigravity.sessions.length, 2);
 
-    // Filter by parentId='root'
-    const resRoot = await handleListSessions({ parentId: "root", format: "json" });
-    const rowsRoot = JSON.parse(resRoot.content[0].text);
+    const resRoot = await callTool("list_sessions", { parentId: "root", format: "json" });
+    const rowsRoot = JSON.parse(firstText(resRoot)).sessions;
     assert.strictEqual(rowsRoot.length, 2);
-    assert.ok(rowsRoot.some((r: any) => r.id === "root-sess-1"));
-    assert.ok(rowsRoot.some((r: any) => r.id === "clean-sess-1"));
+    assert.ok(rowsRoot.some((r: { id: string }) => r.id === "root-sess-1"));
+    assert.ok(rowsRoot.some((r: { id: string }) => r.id === "clean-sess-1"));
 
-    // Filter by hasErrors=false (error-free sessions)
-    const resClean = await handleListSessions({ hasErrors: false, format: "json" });
-    const rowsClean = JSON.parse(resClean.content[0].text);
+    const resClean = await callTool("list_sessions", { hasErrors: false, format: "json" });
+    const rowsClean = JSON.parse(firstText(resClean)).sessions;
     assert.strictEqual(rowsClean.length, 2);
-    assert.ok(!rowsClean.some((r: any) => r.id === "root-sess-1"));
+    assert.ok(!rowsClean.some((r: { id: string }) => r.id === "root-sess-1"));
 
-    // Filter by hasErrors=true
-    const resError = await handleListSessions({ hasErrors: true, format: "json" });
-    const rowsError = JSON.parse(resError.content[0].text);
+    const resError = await callTool("list_sessions", { hasErrors: true, format: "json" });
+    const rowsError = JSON.parse(firstText(resError)).sessions;
     assert.strictEqual(rowsError.length, 1);
     assert.strictEqual(rowsError[0].id, "root-sess-1");
 
-    // Pagination limit & offset
-    const resPage1 = await handleListSessions({ limit: 1, offset: 0, format: "json" });
-    const rowsPage1 = JSON.parse(resPage1.content[0].text);
-    assert.strictEqual(rowsPage1.length, 1);
+    const resPage1 = await callTool("list_sessions", { limit: 1, offset: 0, format: "json" });
+    const page1 = JSON.parse(firstText(resPage1));
+    assert.strictEqual(page1.sessions.length, 1);
+    assert.strictEqual(page1.hasMore, true);
 
-    const resPage2 = await handleListSessions({ limit: 1, offset: 1, format: "json" });
-    const rowsPage2 = JSON.parse(resPage2.content[0].text);
-    assert.strictEqual(rowsPage2.length, 1);
-    assert.notStrictEqual(rowsPage1[0].id, rowsPage2[0].id);
+    const resPage2 = await callTool("list_sessions", { limit: 1, offset: 1, format: "json" });
+    const page2 = JSON.parse(firstText(resPage2));
+    assert.strictEqual(page2.sessions.length, 1);
+    assert.notStrictEqual(page1.sessions[0].id, page2.sessions[0].id);
   });
 
-  it("3. should get session relationships with recursive tree and ancestry", async () => {
+  it("3. inspects session relationships with recursive tree, ancestry, and disk export", async () => {
     populateSampleData();
 
-    // Default compact format (Markdown Tree)
-    const resRootRelCompact = await handleGetSessionRelationship({
+    const resRootRelCompact = await callTool("inspect_session", {
       sessionId: "root-sess-1",
+      view: "relationship",
       maxDepth: 2,
     });
-    assert.ok(resRootRelCompact.content[0].text.includes("# Session Hierarchy for `root-sess-1`"));
-    assert.ok(resRootRelCompact.content[0].text.includes("[child-se](conversation://child-sess-1)"));
+    assert.ok(firstText(resRootRelCompact).includes("# Session Hierarchy for `root-sess-1`"));
+    assert.ok(firstText(resRootRelCompact).includes("[child-se](conversation://child-sess-1)"));
 
-    // JSON format with full detail
-    const resRootRel = await handleGetSessionRelationship({
+    const resRootRel = await callTool("inspect_session", {
       sessionId: "root-sess-1",
+      view: "relationship",
       maxDepth: 2,
       format: "json",
       detailLevel: "full",
     });
-    const rootRel = JSON.parse(resRootRel.content[0].text);
+    const rootRel = JSON.parse(firstText(resRootRel));
     assert.strictEqual(rootRel.sessionId, "root-sess-1");
     assert.strictEqual(rootRel.children.length, 1);
     assert.strictEqual(rootRel.children[0].id, "child-sess-1");
 
-    // JSON format with compact detail
-    const resCompactJson = await handleGetSessionRelationship({
+    const resCompactJson = await callTool("inspect_session", {
       sessionId: "child-sess-1",
+      view: "relationship",
       format: "json",
       detailLevel: "compact",
     });
-    const compactRel = JSON.parse(resCompactJson.content[0].text);
+    const compactRel = JSON.parse(firstText(resCompactJson));
     assert.strictEqual(compactRel.sessionId, "child-sess-1");
     assert.strictEqual(compactRel.parentId, "root-sess-1");
     assert.deepStrictEqual(compactRel.ancestorIds, ["root-sess-1"]);
 
-    const resChildRel = await handleGetSessionRelationship({
-      sessionId: "child-sess-1",
-      includeAncestors: true,
-      format: "json",
-      detailLevel: "full",
-    });
-    const childRel = JSON.parse(resChildRel.content[0].text);
-    assert.strictEqual(childRel.sessionId, "child-sess-1");
-    assert.strictEqual(childRel.parent?.id, "root-sess-1");
-    assert.strictEqual(childRel.ancestors.length, 1);
-    assert.strictEqual(childRel.ancestors[0].id, "root-sess-1");
-
-    // Output file export
     const tempExportPath = path.join(os.tmpdir(), `test_rel_${Date.now()}.md`);
     try {
-      const resExport = await handleGetSessionRelationship({
+      const resExport = await callTool("inspect_session", {
         sessionId: "child-sess-1",
+        view: "relationship",
         output: tempExportPath,
       });
-      assert.ok(resExport.content[0].text.includes("Exported to ["));
+      assert.ok(firstText(resExport).includes("Exported to ["));
       assert.ok(fs.existsSync(tempExportPath));
-      const savedContent = fs.readFileSync(tempExportPath, "utf-8");
-      assert.ok(savedContent.includes("# Session Hierarchy for `child-sess-1`"));
+      assert.ok(fs.readFileSync(tempExportPath, "utf-8").includes("# Session Hierarchy for `child-sess-1`"));
     } finally {
       if (fs.existsSync(tempExportPath)) {
         fs.unlinkSync(tempExportPath);
@@ -402,272 +389,281 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
     }
   });
 
-  it("4. should slice transcript turns symmetrically with negative indexing and boundaries", async () => {
+  it("4. slices transcript turns symmetrically with negative indexing and boundaries", async () => {
     populateSampleData();
 
-    // 1. Single positive turn
-    const resTurn1 = await handleQueryTranscript({
+    const resTurn1 = await callTool("query_transcript", {
       sessionId: "root-sess-1",
       turnIndex: 1,
       detailLevel: "compact",
     });
-    assert.ok(resTurn1.content[0].text.includes("### [Turn 1]"));
-    assert.ok(!resTurn1.content[0].text.includes("### [Turn 2]"));
+    assert.ok(firstText(resTurn1).includes("### [Turn 1]"));
+    assert.ok(!firstText(resTurn1).includes("### [Turn 2]"));
 
-    // 2. Single negative turn (latest turn = Turn 3)
-    const resTurnLatest = await handleQueryTranscript({
+    const resTurnLatest = await callTool("query_transcript", {
       sessionId: "root-sess-1",
       turnIndex: -1,
       detailLevel: "compact",
     });
-    assert.ok(resTurnLatest.content[0].text.includes("### [Turn 3]"));
-    assert.ok(resTurnLatest.content[0].text.includes("Check for regression"));
-    assert.ok(!resTurnLatest.content[0].text.includes("### [Turn 1]"));
+    assert.ok(firstText(resTurnLatest).includes("### [Turn 3]"));
+    assert.ok(firstText(resTurnLatest).includes("Check for regression"));
+    assert.ok(!firstText(resTurnLatest).includes("### [Turn 1]"));
 
-    // 3. Out-of-bounds negative turn (|-4| > 3 -> empty)
-    const resTurnOob = await handleQueryTranscript({
+    const resTurnOob = await callTool("query_transcript", {
       sessionId: "root-sess-1",
       turnIndex: -4,
     });
-    assert.strictEqual(resTurnOob.content[0].text, "");
+    assert.strictEqual(firstText(resTurnOob), "");
 
-    // 4. turnIndex = 0 -> empty
-    const resTurnZero = await handleQueryTranscript({
+    const resTurnZero = await callTool("query_transcript", {
       sessionId: "root-sess-1",
       turnIndex: 0,
     });
-    assert.strictEqual(resTurnZero.content[0].text, "");
+    assert.ok(!resTurnZero.isError);
+    assert.strictEqual(firstText(resTurnZero), "");
 
-    // 5. lastTurns: 2 -> Turns 2 and 3
-    const resLast2 = await handleQueryTranscript({
+    const resLast2 = await callTool("query_transcript", {
       sessionId: "root-sess-1",
       lastTurns: 2,
     });
-    assert.ok(!resLast2.content[0].text.includes("### [Turn 1]"));
-    assert.ok(resLast2.content[0].text.includes("### [Turn 2]"));
-    assert.ok(resLast2.content[0].text.includes("### [Turn 3]"));
+    assert.ok(!firstText(resLast2).includes("### [Turn 1]"));
+    assert.ok(firstText(resLast2).includes("### [Turn 2]"));
+    assert.ok(firstText(resLast2).includes("### [Turn 3]"));
 
-    // 6. lastTurns <= 0 -> empty
-    const resLastZero = await handleQueryTranscript({
+    // lastTurns: 0 rejected by Zod min(1)
+    const resLastZero = await callTool("query_transcript", {
       sessionId: "root-sess-1",
       lastTurns: 0,
     });
-    assert.strictEqual(resLastZero.content[0].text, "");
+    assert.strictEqual(resLastZero.isError, true);
 
-    // 7. Range slicing with negative startTurn: -2 to -1 (Turns 2 and 3)
-    const resRange = await handleQueryTranscript({
+    const resRange = await callTool("query_transcript", {
       sessionId: "root-sess-1",
       startTurn: -2,
       endTurn: -1,
     });
-    assert.ok(!resRange.content[0].text.includes("### [Turn 1]"));
-    assert.ok(resRange.content[0].text.includes("### [Turn 2]"));
-    assert.ok(resRange.content[0].text.includes("### [Turn 3]"));
+    assert.ok(!firstText(resRange).includes("### [Turn 1]"));
+    assert.ok(firstText(resRange).includes("### [Turn 2]"));
+    assert.ok(firstText(resRange).includes("### [Turn 3]"));
   });
 
-  it("5. should support detailLevel compact vs full vs summary and toolFilter in queryTranscript", async () => {
+  it("5. supports granular detailLevel, flat v3 step filters, and rejects nested toolFilter", async () => {
     populateSampleData();
 
-    // Summary: dialogue only
-    const resSummary = await handleQueryTranscript({
+    // Dialogue only via granular v3 detailLevel
+    const resDialogueOnly = await callTool("query_transcript", {
       sessionId: "root-sess-1",
       turnIndex: 1,
-      detailLevel: "summary",
+      detailLevel: { dialogue: "both", executions: "off" },
     });
-    assert.ok(resSummary.content[0].text.includes("**User**:\nDesign the 2-layer storage model"));
-    assert.ok(resSummary.content[0].text.includes("**Assistant**:\nI have designed the storage engine with SQLite."));
-    assert.ok(!resSummary.content[0].text.includes("Tool Call:"));
+    assert.ok(firstText(resDialogueOnly).includes("**User**:\nDesign the 2-layer storage model"));
+    assert.ok(firstText(resDialogueOnly).includes("**Assistant**:\nI have designed the storage engine with SQLite."));
+    assert.ok(!firstText(resDialogueOnly).includes("Tool Call:"));
 
     // Full: tool call arguments and results
-    const resFull = await handleQueryTranscript({
+    const resFull = await callTool("query_transcript", {
       sessionId: "root-sess-1",
       turnIndex: 1,
       detailLevel: "full",
     });
-    assert.ok(resFull.content[0].text.includes("#### Tool Call: `default_api/write_to_file` (DONE)"));
-    assert.ok(resFull.content[0].text.includes("**File**: `src/db.ts`"));
-    assert.ok(resFull.content[0].text.includes('"TargetFile": "src/db.ts"'));
+    assert.ok(firstText(resFull).includes("#### Tool Call: `default_api/write_to_file` (DONE)"));
+    assert.ok(firstText(resFull).includes("**File**: `src/db.ts`"));
+    assert.ok(firstText(resFull).includes('"TargetFile":"src/db.ts"'));
 
-    // ToolFilter by status=ERROR
-    const resErrorFilter = await handleQueryTranscript({
+    // Flat v3 filter by status=ERROR
+    const resErrorFilter = await callTool("query_transcript", {
       sessionId: "root-sess-1",
       detailLevel: "compact",
+      status: "ERROR",
+    });
+    assert.ok(firstText(resErrorFilter).includes("patchitright/patch_file"));
+    assert.ok(!firstText(resErrorFilter).includes("write_to_file"));
+
+    // Granular detailLevel: dialogue both (full text via maxFieldChars: 0), executions summary
+    const resGranular = await callTool("query_transcript", {
+      sessionId: "root-sess-1",
+      turnIndex: 1,
+      detailLevel: { dialogue: "both", executions: "summary" },
+      maxFieldChars: 0,
+    });
+    assert.ok(firstText(resGranular).includes("**User**:\nDesign the 2-layer storage model"));
+    assert.ok(firstText(resGranular).includes("- [default_api/write_to_file] `src/db.ts` - DONE"));
+    assert.ok(!firstText(resGranular).includes('"TargetFile":"src/db.ts"'));
+
+    // Flat v3 multi-tool filter
+    const resMultiFilter = await callTool("query_transcript", {
+      sessionId: "root-sess-1",
+      detailLevel: "compact",
+      toolName: ["write_to_file", "view_file"],
+    });
+    assert.ok(firstText(resMultiFilter).includes("write_to_file"));
+    assert.ok(firstText(resMultiFilter).includes("view_file"));
+    assert.ok(!firstText(resMultiFilter).includes("run_command"));
+
+    // Legacy nested toolFilter rejected by z.strictObject
+    const legacyToolFilter = await callTool("query_transcript", {
+      sessionId: "root-sess-1",
       toolFilter: { status: "ERROR" },
     });
-    assert.ok(resErrorFilter.content[0].text.includes("patchitright/patch_file"));
-    assert.ok(!resErrorFilter.content[0].text.includes("write_to_file"));
+    assert.strictEqual(legacyToolFilter.isError, true);
 
-    // Granular detailLevel: dialogue full, executions compact
-    const resGranular = await handleQueryTranscript({
+    // Legacy dialogueDetailLevel rejected by z.strictObject
+    const legacyDialogueOverride = await callTool("query_transcript", {
       sessionId: "root-sess-1",
-      turnIndex: 1,
-      detailLevel: { dialogue: "full", executions: "compact" },
-    });
-    assert.ok(resGranular.content[0].text.includes("**User**:\nDesign the 2-layer storage model"));
-    assert.ok(resGranular.content[0].text.includes("**Assistant**:\nI have designed the storage engine with SQLite."));
-    assert.ok(resGranular.content[0].text.includes("- [default_api/write_to_file] `src/db.ts` - DONE"));
-    assert.ok(!resGranular.content[0].text.includes('"TargetFile": "src/db.ts"'));
-
-    // Dedicated override options: dialogueDetailLevel full with base detailLevel compact
-    const resOverride = await handleQueryTranscript({
-      sessionId: "root-sess-1",
-      turnIndex: 1,
-      detailLevel: "compact",
       dialogueDetailLevel: "full",
     });
-    assert.ok(resOverride.content[0].text.includes("**User**:\nDesign the 2-layer storage model"));
-    assert.ok(resOverride.content[0].text.includes("- [default_api/write_to_file] `src/db.ts` - DONE"));
-
-    // Multi-Tool filtering
-    const resMultiFilter = await handleQueryTranscript({
-      sessionId: "root-sess-1",
-      detailLevel: "compact",
-      toolFilter: { name: ["write_to_file", "view_file"] },
-    });
-    assert.ok(resMultiFilter.content[0].text.includes("write_to_file"));
-    assert.ok(resMultiFilter.content[0].text.includes("view_file"));
-    assert.ok(!resMultiFilter.content[0].text.includes("run_command"));
+    assert.strictEqual(legacyDialogueOverride.isError, true);
   });
 
-  it("6. should aggregate subtree turns chronologically with includeSubtree=true", async () => {
+  it("6. aggregates subtree turns chronologically with includeSubtree=true", async () => {
     populateSampleData();
 
-    const resSubtree = await handleQueryTranscript({
+    const resSubtree = await callTool("query_transcript", {
       sessionId: "root-sess-1",
       includeSubtree: true,
       detailLevel: "compact",
     });
-
-    const text = resSubtree.content[0].text;
+    const text = firstText(resSubtree);
     assert.ok(text.includes("### [Turn 1]"));
-    assert.ok(text.includes("### [Turn 2]"));
-    assert.ok(text.includes("### [Turn 3]"));
     assert.ok(text.includes("### [Turn 4]"));
     assert.ok(text.includes("Role: Tester, Session: child-sess-1"));
   });
 
-  it("7. should export transcript directly to disk with error encapsulation", async () => {
+  it("7. exports transcript directly to disk using standardized Exported confirmation", async () => {
     populateSampleData();
 
     const exportPath = path.join(tempDir, "exports", "transcript.md");
-    const resExport = await handleQueryTranscript({
+    const resExport = await callTool("query_transcript", {
       sessionId: "root-sess-1",
       output: exportPath,
     });
-
-    assert.ok(resExport.content[0].text.includes("Transcript successfully exported"));
+    assert.ok(!resExport.isError);
+    assert.ok(firstText(resExport).includes("Exported to [transcript.md]"));
     assert.ok(fs.existsSync(exportPath));
-    const content = fs.readFileSync(exportPath, "utf-8");
-    assert.ok(content.includes("### [Turn 1]"));
+    assert.ok(fs.readFileSync(exportPath, "utf-8").includes("### [Turn 1]"));
   });
 
-  it("8. should retrieve session artifacts safely with subtree discovery and path containment", async () => {
+  it("8. retrieves session artifacts via inspect_session(view='artifacts') with subtree and filter", async () => {
     populateSampleData();
 
-    // 1. Direct artifact retrieval
-    const resDirect = await handleGetSessionArtifacts({ sessionId: "root-sess-1" }, brainDir);
-    assert.ok(resDirect.content[0].text.includes("File: [implementation_plan.md]"));
-    assert.ok(resDirect.content[0].text.includes("Step 1"));
-    assert.ok(!resDirect.content[0].text.includes("walkthrough.md"));
+    const resDirect = await callTool("inspect_session", {
+      sessionId: "root-sess-1",
+      view: "artifacts",
+    });
+    assert.ok(firstText(resDirect).includes("File: [implementation_plan.md]"));
+    assert.ok(firstText(resDirect).includes("Step 1"));
+    assert.ok(!firstText(resDirect).includes("walkthrough.md"));
 
-    // 2. Subtree artifact retrieval
-    const resSubtree = await handleGetSessionArtifacts({ sessionId: "root-sess-1", includeSubtree: true }, brainDir);
-    assert.ok(resSubtree.content[0].text.includes("File: [implementation_plan.md]"));
-    assert.ok(resSubtree.content[0].text.includes("File: [walkthrough.md]"));
+    const resSubtree = await callTool("inspect_session", {
+      sessionId: "root-sess-1",
+      view: "artifacts",
+      includeSubtree: true,
+    });
+    assert.ok(firstText(resSubtree).includes("File: [implementation_plan.md]"));
+    assert.ok(firstText(resSubtree).includes("File: [walkthrough.md]"));
 
-    // 3. Artifact name filter
-    const resFiltered = await handleGetSessionArtifacts(
-      { sessionId: "root-sess-1", includeSubtree: true, artifactName: "walkthrough" },
-      brainDir,
-    );
-    assert.ok(!resFiltered.content[0].text.includes("implementation_plan.md"));
-    assert.ok(resFiltered.content[0].text.includes("File: [walkthrough.md]"));
+    const resFiltered = await callTool("inspect_session", {
+      sessionId: "root-sess-1",
+      view: "artifacts",
+      includeSubtree: true,
+      artifactName: "walkthrough",
+    });
+    assert.ok(!firstText(resFiltered).includes("implementation_plan.md"));
+    assert.ok(firstText(resFiltered).includes("File: [walkthrough.md]"));
   });
 
-  it("9. should compute tool usage analytics and benchmarks", async () => {
+  it("9. computes tool usage analytics (incl. mixed sessionIds warning) and benchmarks", async () => {
     populateSampleData();
 
-    // Tool usage stats
-    const resStats = await handleGetToolUsageStats({ projectPath: "d:/projects/my-app" });
-    const stats = JSON.parse(resStats.content[0].text);
+    const resStats = await callTool("get_tool_usage_stats", {
+      projectPath: "d:/projects/my-app",
+      format: "json",
+    });
+    const stats = JSON.parse(firstText(resStats));
     assert.ok(stats.summary.totalCalls >= 4);
-    assert.ok(stats.tools.some((s: any) => s.toolName === "write_to_file"));
+    assert.ok(stats.tools.some((s: { toolName: string }) => s.toolName === "write_to_file"));
+    assert.strictEqual(stats.missingSessionIds, undefined);
 
-    // Session benchmarks
-    const resBenchmarks = await handleGetSessionBenchmarks({
+    // Mixed valid + nonexistent sessionIds surfaces MISSING_SESSIONS_SKIPPED + missingSessionIds
+    const resMixed = await callTool("get_tool_usage_stats", {
+      sessionIds: ["root-sess-1", "nonexistent-id"],
+      format: "json",
+    });
+    assert.ok(!resMixed.isError);
+    const mixed = JSON.parse(firstText(resMixed));
+    assert.ok(mixed.summary.totalCalls >= 4);
+    assert.deepStrictEqual(mixed.missingSessionIds, ["nonexistent-id"]);
+    assert.ok(
+      mixed.warnings.some((w: { code: string }) => w.code === "MISSING_SESSIONS_SKIPPED"),
+      "Expected MISSING_SESSIONS_SKIPPED warning",
+    );
+
+    // All missing sessionIds returns SESSION_NOT_FOUND
+    const resAllMissing = await callTool("get_tool_usage_stats", {
+      sessionIds: ["nonexistent-id"],
+      format: "json",
+    });
+    assert.strictEqual(resAllMissing.isError, true);
+    const env = ErrorEnvelopeSchema.parse(JSON.parse(firstText(resAllMissing)));
+    assert.strictEqual(env.error.code, "SESSION_NOT_FOUND");
+
+    const resBenchmarks = await callTool("get_session_benchmarks", {
       sessionIds: ["root-sess-1", "child-sess-1"],
       groups: [
         { name: "Root Group", sessionIds: ["root-sess-1"] },
         { name: "Child Group", sessionIds: ["child-sess-1"] },
       ],
     });
-    assert.ok(resBenchmarks.content[0].text.includes("# Session Benchmarking Report"));
-    assert.ok(resBenchmarks.content[0].text.includes("Root Group"));
-    assert.ok(resBenchmarks.content[0].text.includes("Child Group"));
+    assert.ok(firstText(resBenchmarks).includes("# Session Benchmarking Report"));
+    assert.ok(firstText(resBenchmarks).includes("Root Group"));
+    assert.ok(firstText(resBenchmarks).includes("Child Group"));
   });
 
-  it("10. should return version 2.0.0 for chronicle_guide and dispatch via handleCallToolRequest", async () => {
-    // Direct guide call
+  it("10. returns version 2.0.0 for chronicle_guide and rejects unknown MCP tool", async () => {
     const guideRes = handleChronicleGuide();
     const parsedGuide = JSON.parse(guideRes.content[0].text);
     assert.strictEqual(parsedGuide.version, "2.0.0");
-    assert.ok(parsedGuide.content.includes("2-layer turn & step exploration"));
 
-    // Dispatch via handleCallToolRequest
-    const dispatchGuide = await handleCallToolRequest("chronicle_guide", {});
-    const parsedDispatch = JSON.parse(dispatchGuide.content[0].text);
-    assert.strictEqual(parsedDispatch.version, "2.0.0");
-
-    // Invalid tool dispatch
-    await assert.rejects(
-      async () => {
-        await handleCallToolRequest("non_existent_tool", {});
-      },
-      { message: 'Tool "non_existent_tool" not found.' },
-    );
+    const unknownRes = await callTool("non_existent_tool", {});
+    assert.strictEqual(unknownRes.isError, true);
   });
 
-  it("11. should return compact 1-line markdown by default in handleSearchHistory with zero-match text and token savings", async () => {
+  it("11. returns compact 1-line markdown by default in search_history with zero-match text", async () => {
     populateSampleData();
 
-    // 1. Default format: markdown (scope: "all" because sample fixture lives at d:/projects/my-app)
-    const res = await handleSearchHistory({ query: "benchmark", scope: "all" });
-    const text = res.content[0].text;
+    const res = await callTool("search_history", { query: "benchmark" });
+    const text = firstText(res);
     assert.ok(text.startsWith('# Search Results for "benchmark"'));
     assert.ok(text.includes('1. [root-ses:T2] (role:Architect) - "Run benchmark tests"'));
 
-    // 2. Zero-match query in keyword mode
-    const resZero = await handleSearchHistory({ query: "non_existent_keyword_xyz", mode: "keyword" });
-    assert.strictEqual(resZero.content[0].text, 'No matching history turns found for "non_existent_keyword_xyz".');
+    const resZero = await callTool("search_history", { query: "non_existent_keyword_xyz", mode: "keyword" });
+    assert.strictEqual(firstText(resZero), 'No matching history turns found for "non_existent_keyword_xyz".');
   });
 
-  it("12. should support session prefix resolution in queryTranscript and getSession", async () => {
+  it("12. supports session prefix resolution in query_transcript", async () => {
     populateSampleData();
 
-    // Query transcript using prefix "root-ses" (>= 6 chars)
-    const res = await handleQueryTranscript({
+    const res = await callTool("query_transcript", {
       sessionId: "root-ses",
       turnIndex: 1,
       detailLevel: "compact",
     });
-    assert.ok(res.content[0].text.includes("### [Turn 1]"));
-    assert.ok(res.content[0].text.includes("Design the 2-layer storage model"));
+    assert.ok(firstText(res).includes("### [Turn 1]"));
+    assert.ok(firstText(res).includes("Design the 2-layer storage model"));
   });
 
-  it("13. should support JSON format, detailLevel, fields/order projection, and parameter clamping in handleSearchHistory", async () => {
+  it("13. supports JSON format, detailLevel, and strict fields projection in search_history", async () => {
     populateSampleData();
 
-    // 1. format: json, detailLevel: compact
-    const resCompact = await handleSearchHistory({
+    const resCompact = await callTool("search_history", {
       query: "benchmark",
-      scope: "all",
       format: "json",
       detailLevel: "compact",
     });
-    const compactList = JSON.parse(resCompact.content[0].text);
-    assert.ok(Array.isArray(compactList));
-    assert.ok(compactList.length > 0);
-    assert.deepEqual(Object.keys(compactList[0]), [
+    const compactPayload = JSON.parse(firstText(resCompact));
+    assert.ok(Array.isArray(compactPayload.results));
+    assert.ok(compactPayload.results.length > 0);
+    assert.deepEqual(Object.keys(compactPayload.results[0]), [
       "sessionId",
       "turnIndex",
       "score",
@@ -676,111 +672,122 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
       "projectPath",
     ]);
 
-    // 2. Custom fields projection
-    const resProjected = await handleSearchHistory({
+    const resProjected = await callTool("search_history", {
       query: "benchmark",
-      scope: "all",
       format: "json",
-      fields: ["id", "turnIndex", "snippet"],
+      fields: ["sessionId", "turnIndex", "snippet"],
       limit: 1,
     });
-    const projList = JSON.parse(resProjected.content[0].text);
+    const projList = JSON.parse(firstText(resProjected)).results;
     assert.strictEqual(projList.length, 1);
-    assert.deepEqual(Object.keys(projList[0]), ["id", "turnIndex", "snippet"]);
+    assert.deepEqual(Object.keys(projList[0]), ["sessionId", "turnIndex", "snippet"]);
 
-    // 3. Zero match in JSON mode returns []
-    const resZeroJson = await handleSearchHistory({
+    const resZeroJson = await callTool("search_history", {
       query: "non_existent_zero_match",
       mode: "keyword",
       format: "json",
     });
-    assert.strictEqual(resZeroJson.content[0].text, "[]");
+    assert.deepEqual(JSON.parse(firstText(resZeroJson)).results, []);
   });
 
-  it("14. should support output file export with path traversal containment checks and stderr audit warnings", async () => {
+  it("14. enforces output traversal containment in handleOutputWrite, writeConfinedOutput, and MCP seam", async () => {
     populateSampleData();
 
     const validOutputFile = path.join(tempDir, "search_results.md");
-    const resValid = await handleSearchHistory({
+    const resValid = await callTool("search_history", {
       query: "benchmark",
-      scope: "all",
       output: validOutputFile,
     });
     assert.ok(!resValid.isError);
     assert.ok(fs.existsSync(validOutputFile));
-    const written = fs.readFileSync(validOutputFile, "utf-8");
-    assert.ok(written.includes('# Search Results for "benchmark"'));
+    assert.ok(fs.readFileSync(validOutputFile, "utf-8").includes('# Search Results for "benchmark"'));
 
-    // Path containment block using OS-aware absolute path strictly outside authorizedRoots
     const dangerousPath =
       process.platform === "win32" ? "Z:\\unauthorized\\evil.md" : "/etc/chronicle-unauthorized/evil.md";
     const resBlocked = handleOutputWrite("evil payload", dangerousPath);
     assert.strictEqual(resBlocked.isError, true);
-    assert.ok(resBlocked.content[0].text.includes("Access denied"));
+    assert.ok(firstText(resBlocked).includes("Access denied"));
     assert.strictEqual(fs.existsSync(dangerousPath), false);
 
-    // Relative '..' traversal escaping workspace root
+    const confinedBlocked = writeConfinedOutput("evil payload", dangerousPath);
+    assert.strictEqual(confinedBlocked.ok, false);
+    if (!confinedBlocked.ok) {
+      assert.strictEqual(confinedBlocked.code, "PATH_BLOCKED");
+    }
+
+    const mcpBlocked = await callTool("list_sessions", { output: dangerousPath });
+    assert.strictEqual(mcpBlocked.isError, true);
+    assert.strictEqual(ErrorEnvelopeSchema.parse(JSON.parse(firstText(mcpBlocked))).error.code, "PATH_BLOCKED");
+
     const relativeTraversalPath = `${"../".repeat(12)}chronicle-unauthorized/escaped.md`;
     const resRelativeTraversal = handleOutputWrite("traversal payload", relativeTraversalPath);
     assert.strictEqual(resRelativeTraversal.isError, true);
-    assert.ok(resRelativeTraversal.content[0].text.includes("Access denied"));
+    assert.ok(firstText(resRelativeTraversal).includes("Access denied"));
     assert.strictEqual(fs.existsSync(path.resolve(relativeTraversalPath)), false);
 
-    // '..' traversal escaping tempDir root
     const tempTraversalPath = `${tempDir}/${"../".repeat(12)}chronicle-unauthorized/escaped-tmp.md`;
     const resTempTraversal = handleOutputWrite("traversal payload", tempTraversalPath);
     assert.strictEqual(resTempTraversal.isError, true);
-    assert.ok(resTempTraversal.content[0].text.includes("Access denied"));
+    assert.ok(firstText(resTempTraversal).includes("Access denied"));
     assert.strictEqual(fs.existsSync(path.resolve(tempTraversalPath)), false);
 
-    // Null byte path block
     const nullByteRes = handleOutputWrite("null payload", "safe_name\0.md");
     assert.strictEqual(nullByteRes.isError, true);
-    assert.ok(nullByteRes.content[0].text.includes("Invalid or dangerous"));
+    assert.ok(firstText(nullByteRes).includes("Invalid or dangerous"));
+
+    const confinedNull = writeConfinedOutput("null payload", "safe_name\0.md");
+    assert.strictEqual(confinedNull.ok, false);
+    if (!confinedNull.ok) {
+      assert.strictEqual(confinedNull.code, "INVALID_OUTPUT_PATH");
+    }
   });
 
-  it("15. should support list_sessions progressive disclosure with default 1-line markdown, error badges, JSON projection, and disk export", async () => {
+  it("15. supports list_sessions markdown, camelCase JSON projection, and disk export", async () => {
     populateSampleData();
 
-    // 1. Default markdown format
-    const resMd = await handleListSessions({});
-    const mdText = resMd.content[0].text;
+    const resMd = await callTool("list_sessions", {});
+    const mdText = firstText(resMd);
     assert.ok(mdText.startsWith("# Indexed Sessions"));
     assert.ok(mdText.includes('[root-ses] (my-app) - "Root Architecture Session" (3 turns, 4 steps, 1 error)'));
     assert.ok(mdText.includes('[clean-se] (docs) - "Clean Documentation Session" (1 turns, 1 steps)'));
 
-    // 2. JSON compact format by default
-    const resJson = await handleListSessions({ format: "json" });
-    const jsonList = JSON.parse(resJson.content[0].text);
-    assert.strictEqual(jsonList.length, 3);
-    assert.deepEqual(Object.keys(jsonList[0]), ["id", "title", "project_path", "total_turns", "total_steps", "role"]);
+    const resJson = await callTool("list_sessions", { format: "json" });
+    const jsonPayload = JSON.parse(firstText(resJson));
+    assert.strictEqual(jsonPayload.sessions.length, 3);
+    assert.deepEqual(Object.keys(jsonPayload.sessions[0]), [
+      "id",
+      "title",
+      "projectPath",
+      "totalTurns",
+      "totalSteps",
+      "role",
+    ]);
 
-    // 3. Custom fields projection in JSON
-    const resProj = await handleListSessions({ format: "json", fields: ["id", "title", "totalTurns"] });
-    const projList = JSON.parse(resProj.content[0].text);
+    const resProj = await callTool("list_sessions", { format: "json", fields: ["id", "title", "totalTurns"] });
+    const projList = JSON.parse(firstText(resProj)).sessions;
     assert.deepEqual(Object.keys(projList[0]), ["id", "title", "totalTurns"]);
 
-    // 4. Output direct write to disk
     const exportFile = path.join(tempDir, "sessions_export.md");
-    const resDisk = await handleListSessions({ output: exportFile });
+    const resDisk = await callTool("list_sessions", { output: exportFile });
     assert.ok(!resDisk.isError);
     assert.ok(fs.existsSync(exportFile));
     assert.ok(fs.readFileSync(exportFile, "utf-8").includes("# Indexed Sessions"));
 
-    // 5. Empty sessions
-    const resEmptyMd = await handleListSessions({ projectPath: "non_existent_folder_xyz" });
-    assert.strictEqual(resEmptyMd.content[0].text, "No indexed sessions found.");
+    const resEmptyMd = await callTool("list_sessions", { projectPath: "non_existent_folder_xyz" });
+    assert.strictEqual(firstText(resEmptyMd), "No indexed sessions found.");
 
-    const resEmptyJson = await handleListSessions({ projectPath: "non_existent_folder_xyz", format: "json" });
-    assert.strictEqual(resEmptyJson.content[0].text, "[]");
+    const resEmptyJson = await callTool("list_sessions", { projectPath: "non_existent_folder_xyz", format: "json" });
+    const emptyJson = JSON.parse(firstText(resEmptyJson));
+    assert.deepEqual(emptyJson.sessions, []);
+    assert.strictEqual(emptyJson.totalCount, 0);
+    assert.strictEqual(emptyJson.hasMore, false);
   });
 
-  it("16. should support get_tool_usage_stats markdown format, structured empty JSON state, and disk export", async () => {
+  it("16. supports get_tool_usage_stats default markdown, JSON empty state, and disk export", async () => {
     populateSampleData();
 
-    // 1. Markdown table format
-    const resMd = await handleGetToolUsageStats({ projectPath: "d:/projects/my-app", format: "markdown" });
-    const mdText = resMd.content[0].text;
+    const resMd = await callTool("get_tool_usage_stats", { projectPath: "d:/projects/my-app" });
+    const mdText = firstText(resMd);
     assert.ok(mdText.includes("# Tool Usage & Execution Statistics"));
     assert.ok(
       mdText.includes(
@@ -789,27 +796,21 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
     );
     assert.ok(mdText.includes("write_to_file"));
 
-    // 2. Default JSON format
-    const resJson = await handleGetToolUsageStats({ projectPath: "d:/projects/my-app" });
-    const jsonStats = JSON.parse(resJson.content[0].text);
-    assert.ok(jsonStats.summary);
-    assert.ok(jsonStats.tools.length > 0);
+    const resEmptyMd = await callTool("get_tool_usage_stats", { projectPath: "non_existent_path_xyz" });
+    assert.strictEqual(firstText(resEmptyMd), "No tool usage data recorded.");
 
-    // 3. Empty stats in markdown and JSON
-    const resEmptyMd = await handleGetToolUsageStats({ projectPath: "non_existent_path_xyz", format: "markdown" });
-    assert.strictEqual(resEmptyMd.content[0].text, "No tool usage data recorded.");
-
-    const resEmptyJson = await handleGetToolUsageStats({ projectPath: "non_existent_path_xyz", format: "json" });
-    const emptyObj = JSON.parse(resEmptyJson.content[0].text);
-    assert.deepEqual(emptyObj, {
+    const resEmptyJson = await callTool("get_tool_usage_stats", {
+      projectPath: "non_existent_path_xyz",
+      format: "json",
+    });
+    assert.deepEqual(JSON.parse(firstText(resEmptyJson)), {
       summary: { totalTools: 0, totalCalls: 0, totalErrors: 0, overallFailureRate: 0 },
       tools: [],
       thrashingTools: [],
     });
 
-    // 4. Output write to disk
     const exportStatsFile = path.join(tempDir, "stats_export.md");
-    const resDisk = await handleGetToolUsageStats({
+    const resDisk = await callTool("get_tool_usage_stats", {
       projectPath: "d:/projects/my-app",
       format: "markdown",
       output: exportStatsFile,
@@ -819,56 +820,28 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
     assert.ok(fs.readFileSync(exportStatsFile, "utf-8").includes("# Tool Usage & Execution Statistics"));
   });
 
-  it("17. should advertise progressive disclosure parameters across tool definitions and chronicle_guide", async () => {
-    const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
-    const mcpServer = createChronicleServer(loadConfig([], {}), {
-      store,
-      adapters: [],
-      embeddingClient: new MockEmbeddingClient(),
-      closeStore: () => {},
-    });
-    const client = new Client({ name: "tools-pd-client", version: "1.0.0" });
-    await mcpServer.connect(sTrans);
-    await client.connect(cTrans);
-    try {
-      const { tools: defs } = await client.listTools();
-      const searchDef = defs.find((t) => t.name === "search_history");
-      assert.ok(searchDef);
-      assert.ok(searchDef.inputSchema.properties?.format);
-      assert.ok(searchDef.inputSchema.properties?.detailLevel);
-      assert.ok(searchDef.inputSchema.properties?.fields);
-      assert.ok(searchDef.inputSchema.properties?.maxSnippetChars);
-      assert.ok(searchDef.inputSchema.properties?.output);
+  it("17. validates v3 orthogonal parameter schemas across tools", async () => {
+    const { tools: defs } = await client.listTools();
+    const searchDef = defs.find((t) => t.name === "search_history");
+    assert.ok(searchDef?.inputSchema.properties?.format);
+    assert.ok(searchDef?.inputSchema.properties?.detailLevel);
+    assert.ok(searchDef?.inputSchema.properties?.fields);
+    assert.ok(searchDef?.inputSchema.properties?.maxFieldChars);
+    assert.ok(searchDef?.inputSchema.properties?.maxTotalChars);
+    assert.ok(searchDef?.inputSchema.properties?.output);
 
-      const listDef = defs.find((t) => t.name === "list_sessions");
-      assert.ok(listDef);
-      assert.ok(listDef.inputSchema.properties?.format);
-      assert.ok(listDef.inputSchema.properties?.detailLevel);
-      assert.ok(listDef.inputSchema.properties?.fields);
-      assert.ok(listDef.inputSchema.properties?.limit);
-      assert.ok(listDef.inputSchema.properties?.output);
+    const listDef = defs.find((t) => t.name === "list_sessions");
+    assert.ok(listDef?.inputSchema.properties?.format);
+    assert.ok(listDef?.inputSchema.properties?.view);
+    assert.ok(listDef?.inputSchema.properties?.includeHealth);
 
-      const statsDef = defs.find((t) => t.name === "get_tool_usage_stats");
-      assert.ok(statsDef);
-      assert.ok(statsDef.inputSchema.properties?.format);
-      assert.ok(statsDef.inputSchema.properties?.limit);
-      assert.ok(statsDef.inputSchema.properties?.output);
-    } finally {
-      await client.close();
-      await mcpServer.close();
-    }
-
-    // 2. Guide content validation
-    const guideRes = handleChronicleGuide();
-    const parsed = JSON.parse(guideRes.content[0].text);
-    assert.ok(parsed.content.includes("Progressive Disclosure Recipes"));
-    assert.ok(parsed.content.includes("Session ID Prefix Resolution"));
-    assert.ok(parsed.content.includes("Parameter Bounds & Validation"));
-    assert.ok(parsed.content.includes("Empty State Protocols"));
+    const statsDef = defs.find((t) => t.name === "get_tool_usage_stats");
+    assert.ok(statsDef?.inputSchema.properties?.format);
+    assert.ok(statsDef?.inputSchema.properties?.topN);
+    assert.ok(statsDef?.inputSchema.properties?.thrashThreshold);
   });
 
-  it("19. should validate >= 80% token reduction for 20+ realistic search results in compact markdown vs full JSON", async () => {
-    // Generate 25 turns with realistic verbose assistant responses and executions
+  it("19. achieves >= 75% byte reduction for 20 search results in compact markdown vs full JSON", async () => {
     const verboseTurns: TurnData[] = [];
     for (let i = 1; i <= 25; i++) {
       const verboseResponse = `In step ${i}, we analyzed the AST nodes and discovered recurring memory leaks in the parser module. We refactored the TokenStream scanner to allocate buffers using ArrayBuffer views, resulting in an immediate 45% reduction in garbage collector pressure. Comprehensive trace logs confirm all 120 benchmarks pass without anomalies.`;
@@ -886,50 +859,45 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
       });
     }
 
-    const verboseSession: SessionData = {
-      id: "bench-sess-token-probe",
-      adapter: "antigravity",
-      title: "Memory Regression & Token Reduction Benchmark Probe",
-      projectPath: "d:/projects/benchmark-app",
-      createdAt: 10000,
-      lastActiveAt: 35000,
-      firstPrompt: "Investigate memory regression and benchmark execution trace",
-    };
+    store.saveSession(
+      {
+        id: "bench-sess-token-probe",
+        adapter: "antigravity",
+        title: "Memory Regression & Token Reduction Benchmark Probe",
+        projectPath: "d:/projects/benchmark-app",
+        createdAt: 10000,
+        lastActiveAt: 35000,
+        firstPrompt: "Investigate memory regression and benchmark execution trace",
+      },
+      verboseTurns,
+      [],
+    );
 
-    store.saveSession(verboseSession, verboseTurns, []);
-
-    // 1. Query full legacy JSON
-    const fullJsonRes = await handleSearchHistory({
+    const fullJsonRes = await callTool("search_history", {
       query: "benchmark",
       format: "json",
       detailLevel: "full",
       limit: 20,
     });
-    const fullJsonText = fullJsonRes.content[0].text;
-
-    // 2. Query default compact 1-line markdown
-    const compactMdRes = await handleSearchHistory({
+    const compactMdRes = await callTool("search_history", {
       query: "benchmark",
       format: "markdown",
       limit: 20,
     });
-    const compactMdText = compactMdRes.content[0].text;
 
-    // Validate token / size reduction
-    const fullSize = Buffer.byteLength(fullJsonText, "utf-8");
-    const compactSize = Buffer.byteLength(compactMdText, "utf-8");
+    const fullSize = Buffer.byteLength(firstText(fullJsonRes), "utf-8");
+    const compactSize = Buffer.byteLength(firstText(compactMdRes), "utf-8");
     const reductionRate = (fullSize - compactSize) / fullSize;
 
     assert.ok(
       reductionRate >= 0.75,
-      `Expected >= 75% size/token reduction, but got ${(reductionRate * 100).toFixed(1)}% (Full: ${fullSize} bytes, Compact: ${compactSize} bytes)`,
+      `Expected >= 75% size/token reduction, got ${(reductionRate * 100).toFixed(1)}% (Full: ${fullSize} bytes, Compact: ${compactSize} bytes)`,
     );
   });
 
-  it("20. should report session lifecycle health and send_message delivery verification", async () => {
+  it("20. reports session lifecycle health and send_message delivery verification", async () => {
     populateSampleData();
 
-    // 1. Setup child session with interrupted lifecycle and undelivered message
     const childId = "child-sess-1";
     const undeliveredDir = path.join(brainDir, childId, ".system_generated", "messages", "undelivered");
     const messagesDir = path.join(brainDir, childId, ".system_generated", "messages");
@@ -947,7 +915,6 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
       }),
     );
 
-    // Update child session lifecycle in database
     store.saveSession({
       id: childId,
       adapter: "antigravity",
@@ -967,13 +934,13 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
       },
     });
 
-    // 2. Verify handleGetSessionRelationship reports lifecycle and inbox
-    const relRes = await handleGetSessionRelationship({
+    const relRes = await callTool("inspect_session", {
       sessionId: "root-sess-1",
+      view: "relationship",
       format: "json",
       detailLevel: "full",
     });
-    const rel = JSON.parse(relRes.content[0].text);
+    const rel = JSON.parse(firstText(relRes));
     assert.strictEqual(rel.children.length, 1);
     const child = rel.children[0];
     assert.deepStrictEqual(child.lifecycle, {
@@ -985,68 +952,65 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
     assert.strictEqual(child.inbox?.pendingCount, 1);
     assert.strictEqual(child.inbox?.undelivered[0].id, msgUuid);
 
-    // 3. Add send_message step to root-sess-1 turn 2
-    const rootSession = store.getSession("root-sess-1")!;
+    const rootSession = store.getSession("root-sess-1");
+    assert.ok(rootSession);
     const rootTurns = store.getTurns("root-sess-1");
     const existingSteps = store.getSteps("root-sess-1");
-    const sendMsgStep: StepData = {
-      stepIndex: 10,
-      turnIndex: 2,
-      category: "execution",
-      kind: "native",
-      toolName: "send_message",
-      serverName: "default_api",
-      toolArgs: JSON.stringify({ Recipient: childId, Message: "Verify worker state" }),
-      toolResult: `Message sent to ${childId}`,
-      status: "DONE",
-      createdAt: 3500,
-    };
-    store.saveSession(rootSession, rootTurns, [...existingSteps, sendMsgStep]);
+    store.saveSession(rootSession, rootTurns, [
+      ...existingSteps,
+      {
+        stepIndex: 10,
+        turnIndex: 2,
+        category: "execution",
+        kind: "native",
+        toolName: "send_message",
+        serverName: "default_api",
+        toolArgs: JSON.stringify({ Recipient: childId, Message: "Verify worker state" }),
+        toolResult: `Message sent to ${childId}`,
+        status: "DONE",
+        createdAt: 3500,
+      },
+    ]);
 
-    // 4. Query transcript with full detail
-    const transcriptRes = await handleQueryTranscript({
+    const transcriptRes = await callTool("query_transcript", {
       sessionId: "root-sess-1",
       turnIndex: 2,
       detailLevel: "full",
     });
-    const text = transcriptRes.content[0].text;
+    const text = firstText(transcriptRes);
     assert.ok(text.includes("Delivery Verification"));
     assert.ok(text.includes("UNDELIVERED (1 message(s) pending in inbox)"));
     assert.ok(text.includes("**Recipient State**: `INTERRUPTED_MID_TURN`"));
     assert.ok(text.includes("last tool: find_by_name"));
   });
 
-  it("should resolve session links and artifacts through adapter capabilities without brainBaseDir override", async () => {
+  it("resolves session links and artifacts through adapter capabilities", async () => {
     populateSampleData();
 
     const expectedBrainPrefix = `file:///${fs.realpathSync(brainDir).replaceAll("\\", "/")}`;
-    const artifactsRes = await handleGetSessionArtifacts({
+    const artifactsRes = await callTool("inspect_session", {
       sessionId: "root-sess-1",
+      view: "artifacts",
       includeSubtree: true,
     });
-    const artifactsText = artifactsRes.content[0].text;
+    const artifactsText = firstText(artifactsRes);
     assert.ok(artifactsText.includes("File: [implementation_plan.md]"));
     assert.ok(artifactsText.includes("File: [walkthrough.md]"));
     assert.ok(artifactsText.includes(`${expectedBrainPrefix}/root-sess-1/implementation_plan.md`));
     assert.ok(artifactsText.includes(`${expectedBrainPrefix}/child-sess-1/walkthrough.md`));
 
-    // Unindexed / null session fallback via adapter scan + Antigravity fallback
     assert.strictEqual(store.getSession("orphan-unindexed-id"), null);
     assert.strictEqual(
       getSessionArtifactDir("orphan-unindexed-id", undefined),
       path.resolve(brainDir, "orphan-unindexed-id"),
     );
 
-    // Path traversal blocked on adapter seam
     assert.strictEqual(getSessionArtifactDir("../escape", "antigravity"), null);
-
-    // Cursor adapter fallback for formatSessionLink
     assert.strictEqual(
       formatSessionLink("cursor-123", "cursor", "Cursor Title"),
       "[Cursor Title](conversation://cursor-123)",
     );
 
-    // ADAPTERS stays synced with setAntigravityAdapter and null restores default
     const customAdapter = new AntigravityAdapter(brainDir);
     setAntigravityAdapter(customAdapter);
     assert.strictEqual(

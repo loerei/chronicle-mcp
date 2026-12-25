@@ -1,15 +1,21 @@
 import assert from "node:assert";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { ProgressNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
-import { afterEach, beforeEach, describe, it } from "vitest";
-import { ADAPTERS, type DiscoverSessionsOptions, type HistoryAdapter } from "../adapters/index.js";
-import type { SessionData, StepData, TurnData } from "../adapters/types.js";
+import { afterEach, beforeEach, describe, it, vi } from "vitest";
+import type { DiscoverSessionsOptions, HistoryAdapter, SessionData, StepData, TurnData } from "../adapters/types.js";
 import { loadConfig } from "../config.js";
-import { SqliteHistoryStore, setStore } from "../db.js";
-import { type EmbeddingClient, getEmbeddingClient, setEmbeddingClient } from "../embeddings.js";
+import { SqliteHistoryStore } from "../db.js";
+import type { EmbeddingClient } from "../embeddings.js";
 import { createChronicleServer } from "../index.js";
+import type { SyncResult } from "../sync.js";
+import { ErrorEnvelopeSchema, WarningCodeSchema } from "../tools/contracts.js";
+import { createToolContext, createToolWrapper } from "../tools/register.js";
+import { registerChronicleResources } from "../tools/resources.js";
 import { MockEmbeddingClient } from "./doubles/MockEmbeddingClient.js";
 
 function extractFirstText(result: Record<string, unknown>): string {
@@ -22,11 +28,26 @@ function extractFirstText(result: Record<string, unknown>): string {
   return first.text as string;
 }
 
-describe("MCP Protocol Wire Contract (InMemoryTransport)", () => {
+function parseErrorEnvelope(result: Record<string, unknown>) {
+  assert.strictEqual(result.isError, true);
+  const parsed = ErrorEnvelopeSchema.safeParse(JSON.parse(extractFirstText(result)));
+  assert.ok(parsed.success, `Expected valid ErrorEnvelope, got: ${extractFirstText(result)}`);
+  return parsed.data.error;
+}
+
+function tryCreateSymlink(target: string, linkPath: string, type: "file" | "dir" = "file"): boolean {
+  try {
+    fs.symlinkSync(target, linkPath, type);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+describe("MCP Protocol Wire Contract v3 (InMemoryTransport)", () => {
+  let tempDir: string;
+  let brainDir: string;
   let store: SqliteHistoryStore;
-  let originalEmbeddingClient: EmbeddingClient;
-  let originalAdapters: HistoryAdapter[];
-  let origAutoSync: string | undefined;
   let client: Client;
   let mcpServer: McpServer;
   let closeStoreCalls: number;
@@ -34,6 +55,7 @@ describe("MCP Protocol Wire Contract (InMemoryTransport)", () => {
   let serverTransport: InMemoryTransport;
   let stubDiscoverCalls: number;
   let lastDiscoverOptions: DiscoverSessionsOptions | undefined;
+  let stubAdapter: HistoryAdapter;
 
   function seedGoldenFixtures() {
     const rootSession: SessionData = {
@@ -45,7 +67,7 @@ describe("MCP Protocol Wire Contract (InMemoryTransport)", () => {
       createdAt: 1000,
       lastActiveAt: 5000,
       firstPrompt: "Design the storage engine contract",
-      artifacts: ["implementation_plan.md"],
+      artifacts: ["implementation_plan.md", "notes.md"],
       filesTouched: ["src/db.ts", "src/index.ts"],
     };
 
@@ -158,25 +180,44 @@ describe("MCP Protocol Wire Contract (InMemoryTransport)", () => {
 
     store.saveSession(rootSession, rootTurns, rootSteps);
     store.saveSession(childSession, childTurns, childSteps);
+
+    const rootDir = path.join(brainDir, "contract-root-1");
+    fs.mkdirSync(rootDir, { recursive: true });
+    fs.writeFileSync(path.join(rootDir, "implementation_plan.md"), "# Plan\n\nRoot plan body.\n", "utf-8");
+    fs.writeFileSync(path.join(rootDir, "notes.md"), "# Notes\n\nExact notes body.\n", "utf-8");
+    fs.writeFileSync(path.join(rootDir, "my-notes.md"), "# Other Notes\n\nShould never match notes.md.\n", "utf-8");
+    fs.writeFileSync(path.join(rootDir, "huge.md"), "H".repeat(512 * 1024 + 128), "utf-8");
+    fs.writeFileSync(path.join(rootDir, "secret.env"), "TOKEN=do-not-expose", "utf-8");
+    const subDir = path.join(rootDir, "sub");
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.writeFileSync(path.join(subDir, "secret.md"), "# Nested Secret", "utf-8");
+
+    const childDir = path.join(brainDir, "contract-child-1");
+    fs.mkdirSync(childDir, { recursive: true });
+    fs.writeFileSync(path.join(childDir, "walkthrough.md"), "# Walkthrough\n\nChild walkthrough.\n", "utf-8");
   }
 
   beforeEach(async () => {
-    originalEmbeddingClient = getEmbeddingClient();
-    setEmbeddingClient(new MockEmbeddingClient());
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "chronicle-contract-v3-"));
+    brainDir = path.join(tempDir, "brain");
+    fs.mkdirSync(brainDir, { recursive: true });
 
     store = new SqliteHistoryStore(":memory:");
-    setStore(store);
     seedGoldenFixtures();
-
-    origAutoSync = process.env.CHRONICLE_AUTO_SYNC;
-    delete process.env.CHRONICLE_AUTO_SYNC;
     closeStoreCalls = 0;
 
     stubDiscoverCalls = 0;
     lastDiscoverOptions = undefined;
-    originalAdapters = [...ADAPTERS];
-    const stubAdapter: HistoryAdapter = {
-      name: "stub-contract-adapter",
+    stubAdapter = {
+      name: "antigravity",
+      getArtifactBaseDir: () => brainDir,
+      getSessionArtifactDir: (sid: string) => path.join(brainDir, sid),
+      getInbox: (sid: string) =>
+        sid === "contract-child-1"
+          ? { pendingCount: 1, undelivered: [{ id: "msg-1", sender: "contract-root-1", content: "Ping" }] }
+          : { pendingCount: 0, undelivered: [] },
+      checkMessageDelivery: (sid: string) =>
+        sid === "contract-child-1" ? { isDelivered: false, pendingCount: 1 } : { isDelivered: true, pendingCount: 0 },
       async discoverSessions(options?: unknown) {
         stubDiscoverCalls++;
         const opts = options as DiscoverSessionsOptions | undefined;
@@ -211,10 +252,9 @@ describe("MCP Protocol Wire Contract (InMemoryTransport)", () => {
         ];
       },
     };
-    ADAPTERS.splice(0, ADAPTERS.length, stubAdapter);
 
     [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    mcpServer = createChronicleServer(loadConfig([], {}), {
+    mcpServer = createChronicleServer(loadConfig([], { CHRONICLE_DB_PATH: path.join(tempDir, "secret-db.sqlite") }), {
       store,
       adapters: [stubAdapter],
       embeddingClient: new MockEmbeddingClient(),
@@ -232,375 +272,535 @@ describe("MCP Protocol Wire Contract (InMemoryTransport)", () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await client.close();
     await mcpServer.close();
     await clientTransport.close();
     await serverTransport.close();
-
-    ADAPTERS.splice(0, ADAPTERS.length, ...originalAdapters);
-    setEmbeddingClient(originalEmbeddingClient);
     store.close();
-    setStore(null as unknown as SqliteHistoryStore);
-
-    if (origAutoSync !== undefined) {
-      process.env.CHRONICLE_AUTO_SYNC = origAutoSync;
-    } else {
-      delete process.env.CHRONICLE_AUTO_SYNC;
-    }
+    fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it("lists all 9 active default tools with schemas and excludes legacy tools by default", async () => {
+  it("lists all 8 v3 tools, instructions, and 4 MCP resources with strict schemas and annotations", async () => {
+    const instructions = client.getInstructions();
+    assert.ok(instructions && instructions.length > 0);
+    assert.ok(instructions.includes("chronicle://guide/{topic}"));
+    assert.ok(instructions.includes("autoSyncEnabled=true"));
+
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort((a, b) => a.localeCompare(b));
 
     assert.deepStrictEqual(names, [
-      "chronicle_guide",
-      "get_session_artifacts",
       "get_session_benchmarks",
-      "get_session_relationship",
       "get_tool_usage_stats",
+      "inspect_session",
       "list_sessions",
+      "query_steps",
       "query_transcript",
       "search_history",
       "sync_history",
     ]);
 
-    for (const legacyName of ["get_session_details", "get_step_details", "search_steps"]) {
-      assert.strictEqual(names.includes(legacyName), false, `Legacy tool ${legacyName} should be excluded by default`);
+    for (const legacyName of [
+      "chronicle_guide",
+      "get_session_relationship",
+      "get_session_artifacts",
+      "get_session_details",
+      "get_step_details",
+      "search_steps",
+    ]) {
+      assert.strictEqual(names.includes(legacyName), false, `Legacy tool ${legacyName} must be excluded by default`);
     }
 
     for (const tool of tools) {
       assert.strictEqual(tool.inputSchema.type, "object");
       assert.ok(tool.inputSchema.properties, `Tool ${tool.name} must define inputSchema.properties`);
-    }
-
-    const byName = new Map(tools.map((t) => [t.name, t]));
-    assert.ok(byName.get("get_session_relationship")?.inputSchema.required?.includes("sessionId"));
-    assert.ok(byName.get("get_session_artifacts")?.inputSchema.required?.includes("sessionId"));
-    assert.ok(byName.get("search_history")?.inputSchema.required?.includes("query"));
-
-    // Verify official MCP ToolAnnotations on every registered tool
-    for (const tool of tools) {
       assert.ok(tool.annotations, `Tool ${tool.name} must declare ToolAnnotations`);
       assert.strictEqual(tool.annotations.idempotentHint, true);
       assert.strictEqual(tool.annotations.openWorldHint, false);
+      assert.strictEqual(tool.annotations.readOnlyHint, tool.name !== "sync_history");
       if (tool.name === "sync_history") {
-        assert.strictEqual(tool.annotations.readOnlyHint, false);
+        assert.ok(tool.outputSchema, "sync_history must declare outputSchema");
       } else {
-        assert.strictEqual(tool.annotations.readOnlyHint, true);
+        assert.strictEqual(tool.outputSchema, undefined, `${tool.name} must not declare outputSchema`);
       }
+    }
+
+    const { resources } = await client.listResources();
+    assert.ok(resources.some((r) => r.uri === "chronicle://status"));
+    assert.ok(resources.some((r) => r.uri === "chronicle://guide/general"));
+
+    const { resourceTemplates } = await client.listResourceTemplates();
+    const templateUris = resourceTemplates.map((t) => t.uriTemplate).sort();
+    assert.deepStrictEqual(templateUris, [
+      "chronicle://guide/{topic}",
+      "chronicle://sessions/{sessionId}/artifacts/{filename}",
+      "chronicle://sessions/{sessionId}/inbox",
+    ]);
+  });
+
+  it("reads chronicle://guide/{topic}, chronicle://status (without dbPath), inbox, and exact artifact resources", async () => {
+    const guideRes = await client.readResource({ uri: "chronicle://guide/search" });
+    const guideFirst = guideRes.contents[0] as { mimeType?: string; text?: string };
+    assert.strictEqual(guideFirst.mimeType, "text/markdown");
+    assert.ok(guideFirst.text?.includes("## Topic: Historical Search & Turn Slicing"));
+
+    const statusRes = await client.readResource({ uri: "chronicle://status" });
+    const statusText = (statusRes.contents[0] as { text: string }).text;
+    assert.strictEqual(statusText.includes("dbPath"), false, "dbPath key must not appear in chronicle://status");
+    assert.strictEqual(statusText.includes("secret-db.sqlite"), false, "dbPath value must not leak in status");
+    const statusJson = JSON.parse(statusText) as {
+      health: { totalSessions: number };
+      config: Record<string, unknown>;
+      authorizedExportRoots: string[];
+    };
+    assert.strictEqual(statusJson.health.totalSessions, 2);
+    assert.strictEqual("dbPath" in statusJson.config, false);
+    assert.ok(statusJson.authorizedExportRoots.includes(fs.realpathSync(brainDir)));
+
+    const artRes = await client.readResource({ uri: "chronicle://sessions/contract-root-1/artifacts/notes.md" });
+    const artText = (artRes.contents[0] as { text: string }).text;
+    assert.ok(artText.includes("Exact notes body."));
+    assert.strictEqual(artText.includes("Should never match notes.md"), false);
+
+    const inboxRes = await client.readResource({ uri: "chronicle://sessions/contract-child-1/inbox" });
+    const inboxJson = JSON.parse((inboxRes.contents[0] as { text: string }).text) as {
+      supported: boolean;
+      pendingCount: number;
+    };
+    assert.strictEqual(inboxJson.supported, true);
+    assert.strictEqual(inboxJson.pendingCount, 1);
+  });
+
+  it("rejects adversarial resource URIs on both {filename} and {sessionId} and oversized artifacts with structured stderr logging", async () => {
+    const stderrLines: string[] = [];
+    vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+      stderrLines.push(String(chunk));
+      return true;
+    });
+
+    const symlinkPath = path.join(brainDir, "contract-root-1", "evil-link.md");
+    const hasSymlink = tryCreateSymlink(path.join(brainDir, "contract-root-1", "secret.env"), symlinkPath, "file");
+
+    const badArtifactUris = [
+      "chronicle://sessions/contract-root-1/artifacts/%2e%2e%2fsecret.md",
+      "chronicle://sessions/contract-root-1/artifacts/%E0%A4%A",
+      "chronicle://sessions/contract-root-1/artifacts/%ZZ",
+      "chronicle://sessions/contract-root-1/artifacts/notes.md%00.txt",
+      "chronicle://sessions/contract-root-1/artifacts/sub/secret.md",
+      "chronicle://sessions/contract-root-1/artifacts/..%5Csecret.md",
+      "chronicle://sessions/contract-root-1/artifacts/secret.env",
+      "chronicle://sessions/contract-root-1/artifacts/huge.md",
+      ...(hasSymlink ? ["chronicle://sessions/contract-root-1/artifacts/evil-link.md"] : []),
+    ];
+
+    for (const uri of badArtifactUris) {
+      await assert.rejects(async () => client.readResource({ uri }), `Expected rejection for ${uri}`);
+    }
+
+    const badSessionUris = [
+      "chronicle://sessions/%E0%A4%A/artifacts/notes.md",
+      "chronicle://sessions/%ZZ/artifacts/notes.md",
+      "chronicle://sessions/%2e%2e%2f/artifacts/notes.md",
+      "chronicle://sessions/%252e%252e%252f/artifacts/notes.md",
+      "chronicle://sessions/%E0%A4%A/inbox",
+      "chronicle://sessions/%ZZ/inbox",
+      "chronicle://sessions/%2e%2e%2f/inbox",
+      "chronicle://sessions/%252e%252e%252f/inbox",
+    ];
+
+    for (const uri of badSessionUris) {
+      stderrLines.length = 0;
+      let errMsg = "";
+      try {
+        await client.readResource({ uri });
+        assert.fail(`Expected rejection for ${uri}`);
+      } catch (e: unknown) {
+        errMsg = e instanceof Error ? e.message : String(e);
+      }
+      assert.strictEqual(errMsg.includes("stack"), false);
+      const resourceLog = stderrLines
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+        .find((entry) => entry.event === "resource.error");
+      assert.ok(resourceLog, `Expected resource.error stderr log for ${uri}`);
+      assert.strictEqual(resourceLog.level, "error");
+      assert.strictEqual(resourceLog.code, "INVALID_ARGUMENT");
+      assert.ok(resourceLog.cause);
+      assert.ok(typeof resourceLog.stack === "string");
+    }
+
+    // Transport stays responsive after resource errors
+    const { tools } = await client.listTools();
+    assert.strictEqual(tools.length, 8);
+  });
+
+  it("rejects non-string, array, and empty URI template variables with INVALID_ARGUMENT", async () => {
+    const callbacks = new Map<string, (uri: URL, vars: Record<string, unknown>, extra: unknown) => Promise<unknown>>();
+    const fakeServer = {
+      registerResource(
+        name: string,
+        _uriOrTemplate: unknown,
+        _meta: unknown,
+        cb: (uri: URL, vars: Record<string, unknown>, extra: unknown) => Promise<unknown>,
+      ) {
+        callbacks.set(name, cb);
+      },
+    } as unknown as McpServer;
+    const ctx = createToolContext(loadConfig([], {}), { store, adapters: [stubAdapter] });
+    const passWrap = ((_name: string, fn: unknown) => fn) as Parameters<typeof registerChronicleResources>[2];
+    registerChronicleResources(fakeServer, ctx, passWrap);
+
+    const artCb = callbacks.get("session_artifact")!;
+    const inboxCb = callbacks.get("session_inbox")!;
+    const guideCb = callbacks.get("chronicle_guide")!;
+
+    const badCases: Array<[typeof artCb, Record<string, unknown>]> = [
+      [guideCb, { topic: ["search"] }],
+      [guideCb, { topic: "" }],
+      [artCb, { sessionId: ["a", "b"], filename: "notes.md" }],
+      [artCb, { sessionId: "", filename: "notes.md" }],
+      [artCb, { sessionId: "contract-root-1", filename: ["notes.md"] }],
+      [artCb, { sessionId: "contract-root-1", filename: "" }],
+      [inboxCb, { sessionId: ["contract-child-1"] }],
+      [inboxCb, { sessionId: "" }],
+    ];
+
+    for (const [cb, vars] of badCases) {
+      await assert.rejects(
+        async () => cb(new URL("chronicle://test"), vars, {}),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.strictEqual((err as { code?: string }).code, "INVALID_ARGUMENT");
+          return true;
+        },
+      );
     }
   });
 
-  it("executes chronicle_guide and sync_history over JSON-RPC", async () => {
-    const guideRes = await client.callTool({
-      name: "chronicle_guide",
-      arguments: { topic: "search" },
+  it("executes sync_history with force=false default, outputSchema validation, and progress notifications", async () => {
+    const receivedNotifications: Array<{ progressToken: string | number; progress: number; message?: string }> = [];
+    client.setNotificationHandler(ProgressNotificationSchema, (notification) => {
+      receivedNotifications.push(notification.params);
     });
-    assert.ok(!guideRes.isError);
-    const guidePayload = JSON.parse(extractFirstText(guideRes)) as { version: string; content: string };
-    assert.strictEqual(guidePayload.version, "2.0.0");
-    assert.ok(guidePayload.content.includes("## Topic: Historical Search & Turn Slicing"));
 
     const syncRes = await client.callTool({
       name: "sync_history",
       arguments: {},
+      _meta: { progressToken: "tok-1" },
     });
     assert.ok(!syncRes.isError);
-    assert.ok(extractFirstText(syncRes).includes("History synchronization completed successfully."));
     assert.strictEqual(stubDiscoverCalls, 1);
-    assert.strictEqual(lastDiscoverOptions?.force, true);
-    assert.ok(store.getSession("contract-synced-1"), "Stub session should be persisted into in-memory SQLite store");
-
-    const incrementalSyncRes = await client.callTool({
-      name: "sync_history",
-      arguments: { force: false },
-    });
-    assert.ok(!incrementalSyncRes.isError);
-    assert.strictEqual(stubDiscoverCalls, 2);
     assert.strictEqual(lastDiscoverOptions?.force, false);
+    const sc = syncRes.structuredContent as Record<string, unknown>;
+    assert.strictEqual(sc.status, "completed");
+    assert.strictEqual(sc.forceApplied, false);
+    assert.strictEqual(sc.indexedCount, 1);
+    assert.deepStrictEqual(sc.warnings, []);
+    assert.deepStrictEqual(sc, JSON.parse(extractFirstText(syncRes)));
+    assert.ok(receivedNotifications.length >= 2);
   });
 
-  it("executes list_sessions with compact markdown and JSON parity", async () => {
-    const mdRes = await client.callTool({
-      name: "list_sessions",
-      arguments: {},
-    });
-    assert.ok(!mdRes.isError);
-    const mdText = extractFirstText(mdRes);
-    assert.ok(mdText.startsWith("# Indexed Sessions"));
-    assert.ok(mdText.includes("Contract Root Session"));
-    assert.ok(mdText.includes("1 error"));
+  it("emits WarningCodeSchema entries from sync_history for cooldown, cancellation, and partial failure", async () => {
+    const cases: Array<{ res: SyncResult; expectedCode: string }> = [
+      {
+        res: {
+          scannedCount: 0,
+          indexedCount: 0,
+          unchangedCount: 0,
+          failedCount: 0,
+          skippedDueToCooldown: true,
+          cancelled: false,
+        },
+        expectedCode: "SYNC_SKIPPED_COOLDOWN",
+      },
+      {
+        res: {
+          scannedCount: 1,
+          indexedCount: 0,
+          unchangedCount: 0,
+          failedCount: 0,
+          skippedDueToCooldown: false,
+          cancelled: true,
+        },
+        expectedCode: "SYNC_CANCELLED",
+      },
+      {
+        res: {
+          scannedCount: 2,
+          indexedCount: 1,
+          unchangedCount: 0,
+          failedCount: 1,
+          skippedDueToCooldown: false,
+          cancelled: false,
+        },
+        expectedCode: "SYNC_PARTIAL_FAILURE",
+      },
+    ];
 
-    const compactJsonRes = await client.callTool({
+    for (const tc of cases) {
+      const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
+      const s = createChronicleServer(loadConfig([], {}), {
+        store,
+        adapters: [],
+        embeddingClient: new MockEmbeddingClient(),
+        syncRunner: async () => tc.res,
+        closeStore: () => {},
+      });
+      const c = new Client({ name: "sync-warn-client", version: "1.0.0" });
+      await s.connect(sTrans);
+      await c.connect(cTrans);
+      try {
+        const callRes = await c.callTool({ name: "sync_history", arguments: {} });
+        assert.ok(!callRes.isError);
+        const sc = callRes.structuredContent as { warnings: Array<{ code: string; message: string }> };
+        assert.ok(sc.warnings.some((w) => w.code === tc.expectedCode));
+        for (const w of sc.warnings) {
+          assert.ok(WarningCodeSchema.safeParse(w.code).success);
+        }
+      } finally {
+        await c.close();
+        await s.close();
+      }
+    }
+  });
+
+  it("executes list_sessions, search_history, query_steps, inspect_session, query_transcript, stats, and benchmarks with v3 camelCase contracts", async () => {
+    const listCompact = await client.callTool({
       name: "list_sessions",
       arguments: { format: "json", detailLevel: "compact" },
     });
-    assert.ok(!compactJsonRes.isError);
-    const compactRows = JSON.parse(extractFirstText(compactJsonRes)) as Array<Record<string, unknown>>;
-    assert.strictEqual(compactRows.length, 2);
-    assert.deepStrictEqual(Object.keys(compactRows[0]), [
+    const compactEnvelope = JSON.parse(extractFirstText(listCompact)) as {
+      sessions: Array<Record<string, unknown>>;
+      totalCount: number;
+      hasMore: boolean;
+    };
+    assert.strictEqual(compactEnvelope.totalCount, 2);
+    assert.strictEqual(compactEnvelope.hasMore, false);
+    assert.deepStrictEqual(Object.keys(compactEnvelope.sessions[0]), [
       "id",
       "title",
-      "project_path",
-      "total_turns",
-      "total_steps",
+      "projectPath",
+      "totalTurns",
+      "totalSteps",
       "role",
     ]);
 
-    const fullJsonRes = await client.callTool({
+    const listFull = await client.callTool({
       name: "list_sessions",
       arguments: { format: "json", detailLevel: "full" },
     });
-    assert.ok(!fullJsonRes.isError);
-    const fullRows = JSON.parse(extractFirstText(fullJsonRes)) as Array<Record<string, unknown>>;
-    assert.strictEqual(fullRows.length, 2);
-    assert.ok(fullRows[0].created_at !== undefined);
-    assert.ok(fullRows[0].first_prompt !== undefined);
-  });
+    const fullEnvelope = JSON.parse(extractFirstText(listFull)) as { sessions: Array<Record<string, unknown>> };
+    assert.ok("errorCount" in fullEnvelope.sessions[0]);
+    assert.ok("totalTokens" in fullEnvelope.sessions[0]);
+    assert.ok("createdAt" in fullEnvelope.sessions[0]);
 
-  it("executes query_transcript with compact, full, and subtree formatting parity", async () => {
-    const compactRes = await client.callTool({
-      name: "query_transcript",
-      arguments: { sessionId: "contract-root-1", turnIndex: 1, detailLevel: "compact" },
-    });
-    assert.ok(!compactRes.isError);
-    const compactText = extractFirstText(compactRes);
-    assert.ok(compactText.includes("### [Turn 1]"));
-    assert.ok(compactText.includes("- [default_api/write_to_file] `src/db.ts` - DONE"));
-    assert.strictEqual(compactText.includes('"TargetFile": "src/db.ts"'), false);
-
-    const fullRes = await client.callTool({
-      name: "query_transcript",
-      arguments: { sessionId: "contract-root-1", turnIndex: 1, detailLevel: "full" },
-    });
-    assert.ok(!fullRes.isError);
-    const fullText = extractFirstText(fullRes);
-    assert.ok(fullText.includes("#### Tool Call: `default_api/write_to_file` (DONE)"));
-    assert.ok(fullText.includes('"TargetFile": "src/db.ts"'));
-
-    const subtreeRes = await client.callTool({
-      name: "query_transcript",
-      arguments: { sessionId: "contract-root-1", includeSubtree: true, detailLevel: "compact" },
-    });
-    assert.ok(!subtreeRes.isError);
-    const subtreeText = extractFirstText(subtreeRes);
-    assert.ok(subtreeText.includes("Role: Tester, Session: contract-child-1"));
-  });
-
-  it("executes get_session_relationship and get_session_artifacts over JSON-RPC", async () => {
-    const relCompactRes = await client.callTool({
-      name: "get_session_relationship",
-      arguments: { sessionId: "contract-root-1" },
-    });
-    assert.ok(!relCompactRes.isError);
-    const relCompactText = extractFirstText(relCompactRes);
-    assert.ok(relCompactText.includes("# Session Hierarchy for `contract-root-1`"));
-    assert.ok(relCompactText.includes("conversation://contract-child-1"));
-
-    const relFullRes = await client.callTool({
-      name: "get_session_relationship",
-      arguments: { sessionId: "contract-root-1", format: "json", detailLevel: "full" },
-    });
-    assert.ok(!relFullRes.isError);
-    const relFull = JSON.parse(extractFirstText(relFullRes)) as {
-      sessionId: string;
-      children: Array<{ id: string }>;
-    };
-    assert.strictEqual(relFull.sessionId, "contract-root-1");
-    assert.strictEqual(relFull.children.length, 1);
-    assert.strictEqual(relFull.children[0].id, "contract-child-1");
-
-    const artifactsRes = await client.callTool({
-      name: "get_session_artifacts",
-      arguments: { sessionId: "contract-root-1", includeSubtree: true },
-    });
-    assert.ok(!artifactsRes.isError);
-    const artifactsText = extractFirstText(artifactsRes);
-    assert.ok(artifactsText.includes("# Artifacts for Session: contract-root-1"));
-    assert.ok(artifactsText.includes("implementation_plan.md"));
-    assert.ok(artifactsText.includes("walkthrough.md"));
-  });
-
-  it("executes search_history, get_tool_usage_stats, and get_session_benchmarks over JSON-RPC", async () => {
-    const searchMdRes = await client.callTool({
-      name: "search_history",
-      arguments: { query: "storage" },
-    });
-    assert.ok(!searchMdRes.isError);
-    const searchMdText = extractFirstText(searchMdRes);
-    assert.ok(searchMdText.startsWith('# Search Results for "storage"'));
-    assert.ok(searchMdText.includes("Design the storage engine contract"));
-
-    const searchFullRes = await client.callTool({
+    const searchRes = await client.callTool({
       name: "search_history",
       arguments: { query: "storage", format: "json", detailLevel: "full" },
     });
-    assert.ok(!searchFullRes.isError);
-    const searchHits = JSON.parse(extractFirstText(searchFullRes)) as Array<{
-      sessionId: string;
-      matchedUserPrompt?: string;
-    }>;
-    assert.ok(searchHits.length >= 1);
-    assert.strictEqual(searchHits[0].sessionId, "contract-root-1");
-    assert.ok(searchHits[0].matchedUserPrompt !== undefined);
-
-    const statsJsonRes = await client.callTool({
-      name: "get_tool_usage_stats",
-      arguments: { projectPath: "d:/projects/contract-app", format: "json" },
-    });
-    assert.ok(!statsJsonRes.isError);
-    const stats = JSON.parse(extractFirstText(statsJsonRes)) as {
-      summary: { totalCalls: number; totalErrors: number };
+    const searchPayload = JSON.parse(extractFirstText(searchRes)) as {
+      requestedMode: string;
+      effectiveMode: string;
+      results: Array<{ sessionId: string }>;
     };
-    assert.strictEqual(stats.summary.totalCalls, 3);
-    assert.strictEqual(stats.summary.totalErrors, 1);
+    assert.strictEqual(searchPayload.requestedMode, "hybrid");
+    assert.strictEqual(searchPayload.results[0].sessionId, "contract-root-1");
 
-    const statsMdRes = await client.callTool({
-      name: "get_tool_usage_stats",
-      arguments: { projectPath: "d:/projects/contract-app", format: "markdown" },
+    const stepsRes = await client.callTool({
+      name: "query_steps",
+      arguments: { status: "ERROR", format: "json" },
     });
-    assert.ok(!statsMdRes.isError);
-    assert.ok(extractFirstText(statsMdRes).includes("# Tool Usage & Execution Statistics"));
+    const stepsPayload = JSON.parse(extractFirstText(stepsRes)) as {
+      totalCount: number;
+      steps: Array<{ toolName: string }>;
+    };
+    assert.strictEqual(stepsPayload.totalCount, 1);
+    assert.strictEqual(stepsPayload.steps[0].toolName, "patch_file");
+
+    const inspectOverview = await client.callTool({
+      name: "inspect_session",
+      arguments: { sessionId: "contract-root-1" },
+    });
+    assert.ok(!inspectOverview.isError);
+    assert.ok(extractFirstText(inspectOverview).includes("# Session Overview: `contract-root-1`"));
+    assert.ok(extractFirstText(inspectOverview).includes("implementation_plan.md"));
+
+    const inspectArtifacts = await client.callTool({
+      name: "inspect_session",
+      arguments: { sessionId: "contract-root-1", view: "artifacts", includeSubtree: true, artifactName: "plan" },
+    });
+    assert.ok(!inspectArtifacts.isError);
+    assert.ok(extractFirstText(inspectArtifacts).includes("implementation_plan.md"));
+
+    const turnZero = await client.callTool({
+      name: "query_transcript",
+      arguments: { sessionId: "contract-root-1", turnIndex: 0 },
+    });
+    assert.ok(!turnZero.isError);
+    assert.strictEqual(extractFirstText(turnZero), "");
+
+    const statsMd = await client.callTool({
+      name: "get_tool_usage_stats",
+      arguments: { projectPath: "d:/projects/contract-app" },
+    });
+    assert.ok(!statsMd.isError);
+    assert.ok(extractFirstText(statsMd).includes("# Tool Usage & Execution Statistics"));
 
     const benchRes = await client.callTool({
       name: "get_session_benchmarks",
       arguments: { sessionIds: ["contract-root-1", "contract-child-1"] },
     });
     assert.ok(!benchRes.isError);
-    const benchText = extractFirstText(benchRes);
-    assert.ok(benchText.includes("# Session Benchmarking Report"));
-    assert.ok(benchText.includes("Contract Root Session"));
-    assert.ok(benchText.includes("Contract Subagent Runner"));
+    assert.ok(extractFirstText(benchRes).includes("# Session Benchmarking Report"));
   });
 
-  it("delivers notifications/progress over the wire when _meta.progressToken is provided", async () => {
-    const receivedNotifications: Array<{
-      progressToken: string | number;
-      progress: number;
-      total?: number;
-      message?: string;
-    }> = [];
-
-    client.setNotificationHandler(ProgressNotificationSchema, (notification) => {
-      receivedNotifications.push(notification.params);
+  it("maps domain, output, embedding, and RangeError failures through ErrorEnvelopeSchema and logs stderr diagnostics", async () => {
+    const stderrLines: string[] = [];
+    vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+      stderrLines.push(String(chunk));
+      return true;
     });
 
-    const res = await client.callTool({
-      name: "sync_history",
-      arguments: {},
-      _meta: { progressToken: "tok-1" },
-    });
-
-    assert.ok(!res.isError);
-    assert.ok(
-      receivedNotifications.length >= 2,
-      `Expected >= 2 progress notifications, got ${receivedNotifications.length}`,
+    // query_transcript unknown session -> SESSION_NOT_FOUND
+    const unknownTr = parseErrorEnvelope(
+      await client.callTool({ name: "query_transcript", arguments: { sessionId: "non-existent-session-xyz" } }),
     );
-    for (const note of receivedNotifications) {
-      assert.strictEqual(note.progressToken, "tok-1");
+    assert.strictEqual(unknownTr.code, "SESSION_NOT_FOUND");
+
+    // query_transcript blocked output path -> PATH_BLOCKED
+    const outsidePath =
+      process.platform === "win32" ? "Z:\\unauthorized\\escape.md" : "/etc/chronicle-unauthorized/escape.md";
+    const blockedTr = parseErrorEnvelope(
+      await client.callTool({
+        name: "query_transcript",
+        arguments: { sessionId: "contract-root-1", output: outsidePath },
+      }),
+    );
+    assert.strictEqual(blockedTr.code, "PATH_BLOCKED");
+
+    // search_history semantic mode with throwing embeddingClient -> EMBEDDING_UNAVAILABLE + stderr stack/cause
+    const throwingEmbedding: EmbeddingClient = {
+      modelName: "throwing-test",
+      async embed() {
+        throw new Error("Ollama offline");
+      },
+    };
+    const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
+    const embServer = createChronicleServer(loadConfig([], {}), {
+      store,
+      adapters: [stubAdapter],
+      embeddingClient: throwingEmbedding,
+      closeStore: () => {},
+    });
+    const embClient = new Client({ name: "emb-err-client", version: "1.0.0" });
+    await embServer.connect(sTrans);
+    await embClient.connect(cTrans);
+    try {
+      stderrLines.length = 0;
+      const embErr = parseErrorEnvelope(
+        await embClient.callTool({ name: "search_history", arguments: { query: "storage", mode: "semantic" } }),
+      );
+      assert.strictEqual(embErr.code, "EMBEDDING_UNAVAILABLE");
+      const log = stderrLines
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+        .find((entry) => entry.event === "tool.error");
+      assert.ok(log);
+      assert.strictEqual(log.code, "EMBEDDING_UNAVAILABLE");
+      assert.ok(log.cause);
+      assert.ok(typeof log.stack === "string");
+    } finally {
+      await embClient.close();
+      await embServer.close();
     }
 
-    const lastNote = receivedNotifications[receivedNotifications.length - 1];
-    assert.strictEqual(lastNote.progress, 1);
-    assert.strictEqual(lastNote.total, 1);
-    assert.ok(lastNote.message?.includes("Sync completed!"));
-  });
+    // query_transcript with forbidden prototype projection key -> RangeError mapped to INVALID_ARGUMENT
+    const projErr = parseErrorEnvelope(
+      await client.callTool({
+        name: "query_transcript",
+        arguments: { sessionId: "contract-root-1", format: "json", fields: ["__proto__"] },
+      }),
+    );
+    assert.strictEqual(projErr.code, "INVALID_ARGUMENT");
 
-  it("returns structured error envelopes for unknown tools and invalid/missing session IDs without crashing transport", async () => {
-    const unknownRes = await client.callTool({
-      name: "non_existent_tool",
-      arguments: {},
+    // Direct wrapTool check for raw RangeError -> INVALID_ARGUMENT
+    const ctx = createToolContext(loadConfig([], {}), { store, adapters: [stubAdapter] });
+    const wrap = createToolWrapper(ctx);
+    const wrappedRange = wrap("range_probe", async () => {
+      throw new RangeError("bad field projection");
     });
-    assert.strictEqual(unknownRes.isError, true);
-    assert.ok(extractFirstText(unknownRes).includes("not found"));
+    const rangeErr = parseErrorEnvelope(await wrappedRange({}, {}));
+    assert.strictEqual(rangeErr.code, "INVALID_ARGUMENT");
 
-    const missingRelRes = await client.callTool({
-      name: "get_session_relationship",
-      arguments: {},
-    });
-    assert.strictEqual(missingRelRes.isError, true);
-    assert.ok(extractFirstText(missingRelRes).includes("sessionId"));
-
-    const missingArtRes = await client.callTool({
-      name: "get_session_artifacts",
-      arguments: {},
-    });
-    assert.strictEqual(missingArtRes.isError, true);
-    assert.ok(extractFirstText(missingArtRes).includes("sessionId"));
-
-    // Zod bounds validation rejections
-    const badLimitRes = await client.callTool({
+    // Invalid timeRange rejected over MCP wire
+    const badRange = await client.callTool({
       name: "list_sessions",
-      arguments: { limit: 999 },
+      arguments: { timeRange: { start: "2026-02-30" } },
     });
-    assert.strictEqual(badLimitRes.isError, true);
-
-    const badDepthRes = await client.callTool({
-      name: "get_session_relationship",
-      arguments: { sessionId: "contract-root-1", maxDepth: 99 },
-    });
-    assert.strictEqual(badDepthRes.isError, true);
-
-    const emptyBenchRes = await client.callTool({
-      name: "get_session_benchmarks",
-      arguments: { sessionIds: [] },
-    });
-    assert.strictEqual(emptyBenchRes.isError, true);
-
-    const wrongTypeLimitRes = await client.callTool({
-      name: "search_history",
-      arguments: { query: "storage", limit: "five" as unknown as number },
-    });
-    assert.strictEqual(wrongTypeLimitRes.isError, true);
-
-    const unknownRelRes = await client.callTool({
-      name: "get_session_relationship",
-      arguments: { sessionId: "non-existent-session-xyz" },
-    });
-    assert.strictEqual(unknownRelRes.isError, true);
-    assert.ok(extractFirstText(unknownRelRes).includes("not found"));
-
-    const unknownTranscriptRes = await client.callTool({
-      name: "query_transcript",
-      arguments: { sessionId: "non-existent-session-xyz" },
-    });
-    assert.ok(!unknownTranscriptRes.isError);
-    assert.ok(extractFirstText(unknownTranscriptRes).includes("0 indexed turns"));
-
-    // Verify transport remains open and responsive after error envelopes
-    const { tools } = await client.listTools();
-    assert.strictEqual(tools.length, 9);
+    assert.strictEqual(badRange.isError, true);
   });
 
-  it("closes injected store cleanly when server closes", async () => {
-    const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
-    let localCloseCount = 0;
+  it("isolates parallel createChronicleServer instances across store, embeddingClient, adapters, and keeps sync_history when autoSync=true", async () => {
+    const localBrainDir = path.join(tempDir, "local-brain");
+    const localSessDir = path.join(localBrainDir, "local-only-1");
+    fs.mkdirSync(localSessDir, { recursive: true });
+    fs.writeFileSync(path.join(localSessDir, "notes.md"), "Local adapter artifact body.", "utf-8");
+
     const localStore = new SqliteHistoryStore(":memory:");
-    const localServer = createChronicleServer(loadConfig([], {}), {
-      store: localStore,
-      adapters: [],
-      embeddingClient: new MockEmbeddingClient(),
-      closeStore: () => {
-        localCloseCount++;
+    localStore.saveSession(
+      {
+        id: "local-only-1",
+        adapter: "antigravity",
+        title: "Local Isolated Session",
+        projectPath: "d:/projects/local-app",
+        createdAt: 1000,
+        lastActiveAt: 2000,
+        firstPrompt: "localalpha search token",
+        artifacts: ["notes.md"],
       },
-    });
-    const localClient = new Client({ name: "close-test-client", version: "1.0.0" });
-    await localServer.connect(sTrans);
-    await localClient.connect(cTrans);
-    await localClient.close();
-    await localServer.close();
-    assert.strictEqual(localCloseCount >= 1, true);
-    localStore.close();
-  });
+      [
+        {
+          turnIndex: 1,
+          userPrompt: "localalpha search token",
+          assistantResponse: "Local response body.",
+          turnText: "localalpha search token Local response body.",
+          createdAt: 1500,
+        },
+      ],
+      [],
+    );
 
-  it("supports isolated parallel createChronicleServer instances and hides sync_history when autoSync is true", async () => {
+    let embedCalls = 0;
+    const localEmbed: EmbeddingClient = {
+      modelName: "local-mock",
+      async embed(texts: string[]) {
+        embedCalls += texts.length;
+        return texts.map(() => new Float32Array([1, 0, 0, 0]));
+      },
+    };
+
+    const localAdapter: HistoryAdapter = {
+      name: "antigravity",
+      getArtifactBaseDir: () => localBrainDir,
+      getSessionArtifactDir: (sid: string) => path.join(localBrainDir, sid),
+      getInbox: () => ({ pendingCount: 7, undelivered: [{ id: "local-msg", content: "Isolated inbox" }] }),
+      async discoverSessions() {
+        return [];
+      },
+    };
+
     const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
-    const localStore = new SqliteHistoryStore(":memory:");
     const autoSyncServer = createChronicleServer(loadConfig(["--auto-sync"], {}), {
       store: localStore,
-      adapters: [],
-      embeddingClient: new MockEmbeddingClient(),
+      adapters: [localAdapter],
+      embeddingClient: localEmbed,
+      syncRunner: async () => ({
+        scannedCount: 0,
+        indexedCount: 0,
+        unchangedCount: 0,
+        failedCount: 0,
+        skippedDueToCooldown: true,
+        cancelled: false,
+      }),
       closeStore: () => {},
     });
     const localClient = new Client({ name: "autosync-client", version: "1.0.0" });
@@ -611,11 +811,43 @@ describe("MCP Protocol Wire Contract (InMemoryTransport)", () => {
       assert.strictEqual(tools.length, 8);
       assert.strictEqual(
         tools.some((t) => t.name === "sync_history"),
-        false,
+        true,
+        "sync_history must remain registered when autoSync=true",
       );
-      // Original server still exposes 9 tools (no shared mutable state)
-      const outerTools = await client.listTools();
-      assert.strictEqual(outerTools.tools.length, 9);
+
+      // Search executes against localStore using localEmbed and never sees outer contract-root-1
+      const searchRes = await localClient.callTool({
+        name: "search_history",
+        arguments: { query: "localalpha", mode: "hybrid", format: "json" },
+      });
+      const searchText = extractFirstText(searchRes);
+      assert.ok(searchText.includes("local-only-1"));
+      assert.strictEqual(searchText.includes("contract-root-1"), false);
+      assert.ok(embedCalls >= 1, "Injected embeddingClient must be invoked");
+
+      // Custom adapters isolated for status, inbox, and artifacts
+      const statusText = (
+        (await localClient.readResource({ uri: "chronicle://status" })).contents[0] as { text: string }
+      ).text;
+      const statusJson = JSON.parse(statusText) as { authorizedExportRoots: string[] };
+      assert.ok(statusJson.authorizedExportRoots.includes(fs.realpathSync(localBrainDir)));
+      assert.strictEqual(statusJson.authorizedExportRoots.includes(fs.realpathSync(brainDir)), false);
+
+      const inboxText = (
+        (await localClient.readResource({ uri: "chronicle://sessions/local-only-1/inbox" })).contents[0] as {
+          text: string;
+        }
+      ).text;
+      assert.strictEqual(JSON.parse(inboxText).pendingCount, 7);
+
+      const artText = (
+        (await localClient.readResource({ uri: "chronicle://sessions/local-only-1/artifacts/notes.md" }))
+          .contents[0] as {
+          text: string;
+        }
+      ).text;
+      assert.ok(artText.includes("Local adapter artifact body."));
+
       assert.strictEqual(closeStoreCalls, 0);
     } finally {
       await localClient.close();

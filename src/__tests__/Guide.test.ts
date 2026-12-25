@@ -4,7 +4,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { describe, it } from "vitest";
 import { loadConfig } from "../config.js";
 import { type ChronicleGuideArgs, handleChronicleGuide } from "../guide.js";
-import { createChronicleServer, handleCallToolRequest } from "../index.js";
+import { createChronicleServer } from "../index.js";
 
 describe("Dynamic Topic-Based chronicle_guide Test Suite", () => {
   // Helper to extract parsed guide content
@@ -159,10 +159,34 @@ describe("Dynamic Topic-Based chronicle_guide Test Suite", () => {
     assert.ok(res.content.includes("## Topic: General Quickstart & Decision Router"));
   });
 
-  it("TC-GUIDE-16: should dispatch chronicle_guide via handleCallToolRequest with args and schema metadata", async () => {
-    // 1. Schema metadata check via McpServer + InMemoryTransport
+  it("TC-GUIDE-16: registers chronicle://guide/{topic} by default and opt-in chronicle_guide tool with --guide-tool", async () => {
+    // 1. Default config: chronicle_guide tool hidden, chronicle://guide/{topic} resource exposed
+    const [cTransDefault, sTransDefault] = InMemoryTransport.createLinkedPair();
+    const defaultServer = createChronicleServer(loadConfig([], {}), { closeStore: () => {} });
+    const defaultClient = new Client({ name: "guide-default-client", version: "1.0.0" });
+    await defaultServer.connect(sTransDefault);
+    await defaultClient.connect(cTransDefault);
+    try {
+      const { tools } = await defaultClient.listTools();
+      assert.strictEqual(
+        tools.some((d) => d.name === "chronicle_guide"),
+        false,
+      );
+      const { resourceTemplates } = await defaultClient.listResourceTemplates();
+      assert.ok(resourceTemplates.some((t) => t.uriTemplate === "chronicle://guide/{topic}"));
+      const readRes = await defaultClient.readResource({ uri: "chronicle://guide/subagents" });
+      assert.ok(readRes.contents.length > 0);
+      const first = readRes.contents[0] as { text?: string; mimeType?: string };
+      assert.strictEqual(first.mimeType, "text/markdown");
+      assert.ok(first.text?.includes("## Topic: Subagent Swarms & Multi-Agent Timelines"));
+    } finally {
+      await defaultClient.close();
+      await defaultServer.close();
+    }
+
+    // 2. Opt-in --guide-tool flag exposes minimal 1-param chronicle_guide tool
     const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
-    const mcpServer = createChronicleServer(loadConfig([], {}), { closeStore: () => {} });
+    const mcpServer = createChronicleServer(loadConfig(["--guide-tool"], {}), { closeStore: () => {} });
     const client = new Client({ name: "guide-test-client", version: "1.0.0" });
     await mcpServer.connect(sTrans);
     await client.connect(cTrans);
@@ -171,18 +195,18 @@ describe("Dynamic Topic-Based chronicle_guide Test Suite", () => {
       const guideDef = tools.find((d) => d.name === "chronicle_guide");
       assert.ok(guideDef);
       assert.ok(guideDef.inputSchema.properties?.topic);
-      assert.ok(guideDef.inputSchema.properties?.topics);
-      const topicsProp = guideDef.inputSchema.properties?.topics as { items?: { enum?: string[] } } | undefined;
-      assert.ok(Array.isArray(topicsProp?.items?.enum));
-      assert.ok(topicsProp?.items?.enum?.includes("search"));
+      assert.strictEqual(guideDef.inputSchema.properties?.topics, undefined);
+      const topicProp = guideDef.inputSchema.properties?.topic as { enum?: string[] } | undefined;
+      assert.ok(Array.isArray(topicProp?.enum));
+      assert.ok(topicProp?.enum?.includes("search"));
+
+      const res = await client.callTool({ name: "chronicle_guide", arguments: { topic: "subagents" } });
+      const first = (res.content as Array<{ text: string }>)[0];
+      const parsed = JSON.parse(first.text);
+      assert.ok(parsed.content.includes("## Topic: Subagent Swarms & Multi-Agent Timelines"));
     } finally {
       await client.close();
       await mcpServer.close();
     }
-
-    // 2. Dispatcher check
-    const res = await handleCallToolRequest("chronicle_guide", { topic: "subagents" });
-    const parsed = JSON.parse(res.content[0].text);
-    assert.ok(parsed.content.includes("## Topic: Subagent Swarms & Multi-Agent Timelines"));
   });
 });

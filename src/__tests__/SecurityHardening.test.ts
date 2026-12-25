@@ -3,11 +3,13 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getArtifactDirs, type HistoryAdapter } from "../adapters/index.js";
+import { readSessionArtifacts } from "../artifacts.js";
 import type { AppConfig } from "../config.js";
 import { closeStore, SqliteHistoryStore, setStore } from "../db.js";
 import { handleChronicleGuide } from "../guide.js";
-import { handleGetSessionArtifacts, handleOutputWrite, handleQueryTranscript } from "../index.js";
-import { preflightOutputTarget, writeConfinedOutput } from "../output.js";
+import { handleOutputWrite } from "../index.js";
+import { getAuthorizedExportRoots, preflightOutputTarget, writeConfinedOutput } from "../output.js";
 import { wrapMarkdownFence } from "../presentation.js";
 import { queryTranscript } from "../search/transcript.js";
 
@@ -100,11 +102,8 @@ describe("Security Hardening", () => {
         config: cfg,
       });
       expect(direct.isError).toBe(true);
+      expect(direct.errorCode).toBe("PATH_BLOCKED");
       expect(direct.text).toMatch(/Access denied/i);
-
-      const viaHandler = await handleQueryTranscript({ sessionId: "sec-session-1", output: outsidePath }, cfg);
-      expect(viaHandler.isError).toBe(true);
-      expect(viaHandler.content[0].text).toMatch(/Access denied/i);
     });
 
     it("rejects paths targeting unrestricted HOME outside cwd/tmp/exportDir/brain", () => {
@@ -125,8 +124,42 @@ describe("Security Hardening", () => {
 
       const res = handleOutputWrite("bad", targetInDbDir, "overwrite.md", cfg);
       expect(res.isError).toBe(true);
-      expect(res.content[0].text).toMatch(/protected database directory/i);
+      const first = res.content[0] as { type: "text"; text: string };
+      expect(first.text).toMatch(/protected database directory/i);
       expect(fs.existsSync(targetInDbDir)).toBe(false);
+    });
+
+    it("isolates getAuthorizedExportRoots with custom adapters and fails closed on empty array", () => {
+      const customBase = path.join(tempDir, "custom-adapter-brain");
+      fs.mkdirSync(customBase, { recursive: true });
+      const customAdapters: HistoryAdapter[] = [
+        {
+          name: "custom-test",
+          async discoverSessions() {
+            return [];
+          },
+          getArtifactBaseDir() {
+            return customBase;
+          },
+        },
+      ];
+      const cfg = makeConfig({ dbPath: path.join(tempDir, "db", "history.db") });
+      const globalDirs = getArtifactDirs();
+      const expectedCustomReal = fs.realpathSync(customBase);
+
+      const withCustom = getAuthorizedExportRoots(cfg, [], customAdapters);
+      expect(withCustom.some((r) => r.toLowerCase() === expectedCustomReal.toLowerCase())).toBe(true);
+      for (const gd of globalDirs) {
+        if (gd.toLowerCase() !== expectedCustomReal.toLowerCase()) {
+          expect(withCustom.some((r) => r.toLowerCase() === path.resolve(gd).toLowerCase())).toBe(false);
+        }
+      }
+
+      const withEmpty = getAuthorizedExportRoots(cfg, [], []);
+      expect(withEmpty.some((r) => r.toLowerCase() === expectedCustomReal.toLowerCase())).toBe(false);
+      for (const gd of globalDirs) {
+        expect(withEmpty.some((r) => r.toLowerCase() === path.resolve(gd).toLowerCase())).toBe(false);
+      }
     });
 
     it("creates non-existent directory targets with explicit intent and rejects ambiguous extensionless paths", () => {
@@ -561,10 +594,11 @@ describe("Security Hardening", () => {
       fs.mkdirSync(outsideDir, { recursive: true });
       fs.writeFileSync(path.join(outsideDir, "secret.md"), "TOP SECRET", "utf-8");
 
-      const res = await handleGetSessionArtifacts({ sessionId: "../outside" }, brainDir);
+      const res = await readSessionArtifacts({ sessionId: "../outside", brainBaseDir: brainDir }, { store });
       expect(res.isError).toBe(true);
-      expect(res.content[0].text).toMatch(/Invalid sessionId/i);
-      expect(res.content[0].text).not.toContain("TOP SECRET");
+      expect(res.errorCode).toBe("INVALID_ARGUMENT");
+      expect(res.text).toMatch(/Invalid sessionId/i);
+      expect(res.text).not.toContain("TOP SECRET");
     });
 
     it("blocks .md -> secret.env symlinks", async () => {
@@ -579,13 +613,12 @@ describe("Security Hardening", () => {
         return;
       }
 
-      const res = await handleGetSessionArtifacts({ sessionId: "sec-session-1" }, brainDir);
-      const text = res.content[0].text as string;
-      expect(text).toMatch(/Symlink blocked/i);
-      expect(text).not.toContain("API_KEY=supersecret");
+      const res = await readSessionArtifacts({ sessionId: "sec-session-1", brainBaseDir: brainDir }, { store });
+      expect(res.text).toMatch(/Symlink blocked/i);
+      expect(res.text).not.toContain("API_KEY=supersecret");
     });
 
-    it("rejects oversized (>512 KB) artifacts without reading their body", async () => {
+    it("refuses unbounded (>512 KB) artifacts without calling fs.readFileSync", async () => {
       const brainDir = path.join(tempDir, "brain");
       const sessionDir = path.join(brainDir, "sec-session-1");
       fs.mkdirSync(sessionDir, { recursive: true });
@@ -593,10 +626,10 @@ describe("Security Hardening", () => {
       fs.writeFileSync(hugePath, "A".repeat(512 * 1024 + 1024), "utf-8");
 
       const readSpy = vi.spyOn(fs, "readFileSync");
-      const res = await handleGetSessionArtifacts({ sessionId: "sec-session-1" }, brainDir);
-      const text = res.content[0].text as string;
+      const res = await readSessionArtifacts({ sessionId: "sec-session-1", brainBaseDir: brainDir }, { store });
 
-      expect(text).toMatch(/exceeds 512 KB limit/i);
+      expect(res.isError).toBe(true);
+      expect(res.text).toMatch(/exceeds .* inline limit/i);
       const hugeReads = readSpy.mock.calls.filter(([p]) => String(p).endsWith("huge.md"));
       expect(hugeReads).toHaveLength(0);
     });
@@ -609,22 +642,21 @@ describe("Security Hardening", () => {
       const body = "start\n```\nfake close\n````\nend";
       fs.writeFileSync(artPath, body, "utf-8");
 
-      const res = await handleGetSessionArtifacts({ sessionId: "sec-session-1" }, brainDir);
-      const text = res.content[0].text as string;
+      const res = await readSessionArtifacts({ sessionId: "sec-session-1", brainBaseDir: brainDir }, { store });
       // 4 backticks appear inside body, so outer fence must be 5 backticks
-      expect(text).toContain("`````markdown\n" + body + "\n`````");
+      expect(res.text).toContain("`````markdown\n" + body + "\n`````");
     });
 
-    it("rejects missing sessionId and symlinked session directories in get_session_artifacts", async () => {
+    it("rejects missing sessionId and symlinked session directories in readSessionArtifacts", async () => {
       const brainDir = path.join(tempDir, "brain-symdir");
       const outsideDir = path.join(tempDir, "outside-symdir");
       fs.mkdirSync(brainDir, { recursive: true });
       fs.mkdirSync(outsideDir, { recursive: true });
       fs.writeFileSync(path.join(outsideDir, "secret.md"), "# Secret", "utf-8");
 
-      const emptyRes = await handleGetSessionArtifacts({ sessionId: "   " }, brainDir);
+      const emptyRes = await readSessionArtifacts({ sessionId: "   ", brainBaseDir: brainDir }, { store });
       expect(emptyRes.isError).toBe(true);
-      expect(emptyRes.content[0].text).toContain("Missing required parameter 'sessionId'");
+      expect(emptyRes.text).toContain("Missing required parameter 'sessionId'");
 
       const sessionLink = path.join(brainDir, "sec-session-1");
       try {
@@ -633,10 +665,9 @@ describe("Security Hardening", () => {
         return;
       }
 
-      const res = await handleGetSessionArtifacts({ sessionId: "sec-session-1" }, brainDir);
-      const text = res.content[0].text as string;
-      expect(text).not.toContain("# Secret");
-      expect(text).toContain("No markdown artifacts found");
+      const res = await readSessionArtifacts({ sessionId: "sec-session-1", brainBaseDir: brainDir }, { store });
+      expect(res.text).not.toContain("# Secret");
+      expect(res.text).toContain("No markdown artifacts found");
     });
 
     it("handles missing artifact files and non-markdown descriptors safely", async () => {
@@ -669,10 +700,9 @@ describe("Security Hardening", () => {
         [],
       );
 
-      const res = await handleGetSessionArtifacts({ sessionId: "sec-desc-1" }, brainDir);
-      const text = res.content[0].text as string;
-      expect(text).toContain("Artifact file not found on disk");
-      expect(text).toContain("only .md files are allowed");
+      const res = await readSessionArtifacts({ sessionId: "sec-desc-1", brainBaseDir: brainDir }, { store });
+      expect(res.text).toContain("Artifact file not found on disk");
+      expect(res.text).toContain("only .md files are allowed");
     });
 
     it("writes output using defaultFilename when target path ends with a separator", () => {
