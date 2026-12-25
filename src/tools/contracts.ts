@@ -1,13 +1,27 @@
 import { z } from "zod";
 import { SAFE_SESSION_ID_RE, ToolDomainError, type ToolErrorCode, type ToolWarningCode } from "../adapters/types.js";
 import { ALLOWED_EXPORT_EXTENSIONS, type OutputErrorCode, validateOutputFormatExtension } from "../output.js";
+import {
+  BENCHMARK_FIELDS,
+  type BenchmarkField,
+  SEARCH_FIELDS,
+  SESSION_FIELDS,
+  type SearchField,
+  type SessionField,
+  STEP_FIELDS,
+  type StepField,
+} from "../presentation.js";
 import { parseIsoDateBound, resolveTimeRange, type TimeRangeBounds } from "../storage/filters.js";
 
 export {
   ALLOWED_EXPORT_EXTENSIONS,
+  type BenchmarkField,
   type OutputErrorCode,
   resolveTimeRange,
   SAFE_SESSION_ID_RE,
+  type SearchField,
+  type SessionField,
+  type StepField,
   type TimeRangeBounds,
   ToolDomainError,
   type ToolErrorCode,
@@ -139,82 +153,13 @@ export const TranscriptGranularDetailSchema = z
 
 export const TranscriptDetailLevelSchema = z.union([z.enum(["compact", "full"]), TranscriptGranularDetailSchema]);
 
-export const SessionFieldSchema = z.enum([
-  "id",
-  "title",
-  "projectPath",
-  "totalTurns",
-  "totalSteps",
-  "totalTokens",
-  "createdAt",
-  "lastActiveAt",
-  "firstPrompt",
-  "filesTouched",
-  "artifacts",
-  "errorCount",
-  "role",
-  "adapter",
-  "metadata",
-  "lifecycle",
-  "parentId",
-  "rootId",
-  "depth",
-]);
+export const SessionFieldSchema = z.enum(SESSION_FIELDS) satisfies z.ZodType<SessionField, SessionField>;
 
-export const SearchFieldSchema = z.enum([
-  "sessionId",
-  "turnIndex",
-  "score",
-  "title",
-  "role",
-  "projectPath",
-  "matchedUserPrompt",
-  "matchedAssistantSnippet",
-  "snippet",
-  "createdAt",
-  "conversationLink",
-]);
+export const SearchFieldSchema = z.enum(SEARCH_FIELDS) satisfies z.ZodType<SearchField, SearchField>;
 
-export const StepFieldSchema = z.enum([
-  "sessionId",
-  "turnIndex",
-  "stepIndex",
-  "category",
-  "kind",
-  "type",
-  "status",
-  "toolName",
-  "serverName",
-  "filePath",
-  "exitCode",
-  "durationMs",
-  "subagentSessionId",
-  "createdAt",
-  "content",
-  "input",
-  "output",
-  "error",
-]);
+export const StepFieldSchema = z.enum(STEP_FIELDS) satisfies z.ZodType<StepField, StepField>;
 
-export const BenchmarkFieldSchema = z.enum([
-  "sessionId",
-  "title",
-  "adapter",
-  "role",
-  "projectPath",
-  "totalTurns",
-  "totalSteps",
-  "durationMs",
-  "totalTokens",
-  "inputTokens",
-  "outputTokens",
-  "cacheHitTokens",
-  "cacheMissTokens",
-  "costSavingsPercent",
-  "errorCount",
-  "toolCount",
-  "topTools",
-]);
+export const BenchmarkFieldSchema = z.enum(BENCHMARK_FIELDS) satisfies z.ZodType<BenchmarkField, BenchmarkField>;
 
 export const GuideTopicSchema = z.enum([
   "general",
@@ -258,10 +203,6 @@ export type NonNegativeBudget = z.infer<typeof NonNegativeBudgetSchema>;
 export type SimpleDetailLevel = z.infer<typeof SimpleDetailLevelSchema>;
 export type TranscriptGranularDetail = z.infer<typeof TranscriptGranularDetailSchema>;
 export type TranscriptDetailLevelInput = z.infer<typeof TranscriptDetailLevelSchema>;
-export type SessionField = z.infer<typeof SessionFieldSchema>;
-export type SearchField = z.infer<typeof SearchFieldSchema>;
-export type StepField = z.infer<typeof StepFieldSchema>;
-export type BenchmarkField = z.infer<typeof BenchmarkFieldSchema>;
 export type GuideTopic = z.infer<typeof GuideTopicSchema>;
 export type ErrorEnvelope = z.infer<typeof ErrorEnvelopeSchema>;
 
