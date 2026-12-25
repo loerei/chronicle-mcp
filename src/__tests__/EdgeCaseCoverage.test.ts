@@ -249,7 +249,7 @@ describe("Edge-Case Coverage Contracts", () => {
     }
   });
 
-  it("exports linechart_output via get_session_benchmarks over InMemoryTransport", async () => {
+  it("exports chartOutput via get_session_benchmarks over InMemoryTransport and rejects legacy linechart_output", async () => {
     const sqlite = new SqliteHistoryStore(":memory:");
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "chronicle-chart-out-"));
     const chartPath = path.join(tmpDir, "context-chart.html");
@@ -285,12 +285,21 @@ describe("Edge-Case Coverage Contracts", () => {
         name: "get_session_benchmarks",
         arguments: {
           sessionIds: ["bench-edge-1"],
-          linechart_output: chartPath,
+          chartOutput: chartPath,
         },
       });
 
       expect(res.isError).not.toBe(true);
       expect(fs.existsSync(chartPath)).toBe(true);
+
+      const legacyRes = await client.callTool({
+        name: "get_session_benchmarks",
+        arguments: {
+          sessionIds: ["bench-edge-1"],
+          linechart_output: chartPath,
+        },
+      });
+      expect(legacyRes.isError).toBe(true);
     } finally {
       await client.close();
       await mcpServer.close();

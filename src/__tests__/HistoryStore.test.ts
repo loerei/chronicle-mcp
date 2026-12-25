@@ -3,11 +3,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import type { PerToolStat, SessionData, StepData, TurnData } from "../adapters/types.js";
+import { loadConfig } from "../config.js";
 import { type HistoryStore, initDatabaseSchema, SqliteHistoryStore, setStore } from "../db.js";
 import { EMBEDDING_DIMENSION } from "../embeddings.js";
-import { handleListSessions } from "../index.js";
+import { createChronicleServer } from "../index.js";
 import { logger } from "../logger.js";
 import {
   buildNormalizedPathLikeClause,
@@ -1628,15 +1631,46 @@ describe("SqliteHistoryStore Regression Tests & EXPLAIN QUERY PLAN", () => {
     expect(store.listSessions({ offset: Number.POSITIVE_INFINITY })).toHaveLength(2);
     expect(store.getToolUsageStats({ limit: 1e20 }).tools.map((t) => t.toolName)).toEqual(["bounds_tool"]);
 
-    // MCP handleListSessions ingress offset clamping
-    setStore(store);
-    const res1e20 = await handleListSessions({ offset: 1e20, format: "json" });
-    expect(res1e20.isError).not.toBe(true);
-    expect(JSON.parse(res1e20.content[0].text)).toHaveLength(0);
+    // MCP list_sessions ingress offset handling via v3 strict schema
+    const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
+    const mcpServer = createChronicleServer(loadConfig([], {}), {
+      store,
+      adapters: [],
+      closeStore: () => {},
+    });
+    const client = new Client({ name: "hs-bounds-client", version: "1.0.0" });
+    await Promise.all([mcpServer.connect(sTrans), client.connect(cTrans)]);
+    try {
+      const resMaxSafe = await client.callTool({
+        name: "list_sessions",
+        arguments: { offset: Number.MAX_SAFE_INTEGER, format: "json" },
+      });
+      expect(resMaxSafe.isError).not.toBe(true);
+      const parsedMaxSafe = JSON.parse((resMaxSafe.content as Array<{ text: string }>)[0].text) as {
+        sessions: unknown[];
+        totalCount: number;
+        hasMore: boolean;
+      };
+      expect(parsedMaxSafe.sessions).toEqual([]);
+      expect(parsedMaxSafe.hasMore).toBe(false);
+      expect(parsedMaxSafe.totalCount).toBeGreaterThanOrEqual(2);
 
-    const resInf = await handleListSessions({ offset: Number.POSITIVE_INFINITY, format: "json" });
-    expect(resInf.isError).not.toBe(true);
-    expect(JSON.parse(resInf.content[0].text).length).toBeGreaterThanOrEqual(2);
+      // Zod v4 z.number().int() enforces safe integer range (<= MAX_SAFE_INTEGER) and rejects 1e20 / Infinity.
+      const res1e20 = await client.callTool({
+        name: "list_sessions",
+        arguments: { offset: 1e20, format: "json" },
+      });
+      expect(res1e20.isError).toBe(true);
+
+      const resInf = await client.callTool({
+        name: "list_sessions",
+        arguments: { offset: Number.POSITIVE_INFINITY, format: "json" },
+      });
+      expect(resInf.isError).toBe(true);
+    } finally {
+      await client.close();
+      await mcpServer.close();
+    }
   });
 
   it("detects true consecutive ERROR runs in thrashingTools across interleaved agent steps and ignores runs broken by DONE", () => {
