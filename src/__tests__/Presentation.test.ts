@@ -148,7 +148,7 @@ describe("Presentation Layer Tests", () => {
       assert.equal(formatToolUsageStatsMarkdown(null), "No tool usage data recorded.");
       assert.equal(
         formatToolUsageStatsMarkdown({
-          summary: { totalCalls: 0, totalErrors: 0, overallFailureRate: 0 },
+          summary: { totalTools: 0, totalCalls: 0, totalErrors: 0, overallFailureRate: 0 },
           tools: [],
           thrashingTools: [],
         }),
@@ -159,6 +159,7 @@ describe("Presentation Layer Tests", () => {
     it("formats tool statistics table with pipe escaping and thrashing status", () => {
       const mockReport: ToolUsageReport = {
         summary: {
+          totalTools: 2,
           totalCalls: 45,
           totalErrors: 6,
           overallFailureRate: 13.3,
@@ -170,8 +171,11 @@ describe("Presentation Layer Tests", () => {
             totalCalls: 30,
             errorCount: 0,
             successCount: 30,
+            pendingCount: 0,
             failureRate: 0.0,
             avgDurationMs: 45.2,
+            maxDurationMs: 90,
+            distinctSessions: 3,
           },
           {
             serverName: "github|tools",
@@ -179,8 +183,11 @@ describe("Presentation Layer Tests", () => {
             totalCalls: 15,
             errorCount: 6,
             successCount: 9,
+            pendingCount: 0,
             failureRate: 40.0,
             avgDurationMs: 120.8,
+            maxDurationMs: 250,
+            distinctSessions: 2,
           },
         ],
         thrashingTools: [
@@ -210,7 +217,7 @@ describe("Presentation Layer Tests", () => {
 
     it("defensively formats NaN and missing numeric values", () => {
       const mockReport: ToolUsageReport = {
-        summary: { totalCalls: 0, totalErrors: 0, overallFailureRate: 0 },
+        summary: { totalTools: 1, totalCalls: 0, totalErrors: 0, overallFailureRate: 0 },
         tools: [
           {
             serverName: "custom",
@@ -218,8 +225,11 @@ describe("Presentation Layer Tests", () => {
             totalCalls: 0,
             errorCount: 0,
             successCount: 0,
+            pendingCount: 0,
             failureRate: NaN,
             avgDurationMs: NaN,
+            maxDurationMs: null,
+            distinctSessions: 0,
           },
         ],
         thrashingTools: [],

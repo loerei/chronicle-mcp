@@ -802,7 +802,7 @@ describe("Chronicle MCP 2-Layer Tool Query Surface", () => {
     const resEmptyJson = await handleGetToolUsageStats({ projectPath: "non_existent_path_xyz", format: "json" });
     const emptyObj = JSON.parse(resEmptyJson.content[0].text);
     assert.deepEqual(emptyObj, {
-      summary: { totalCalls: 0, totalErrors: 0, overallFailureRate: 0 },
+      summary: { totalTools: 0, totalCalls: 0, totalErrors: 0, overallFailureRate: 0 },
       tools: [],
       thrashingTools: [],
     });

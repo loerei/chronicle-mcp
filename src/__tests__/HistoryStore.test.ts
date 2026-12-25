@@ -1253,6 +1253,7 @@ describe("SqliteHistoryStore Regression Tests & EXPLAIN QUERY PLAN", () => {
     const nullOnly = report.tools.find((t) => t.toolName === "tool_null_only");
     expect(alpha?.avgDurationMs).toBe(150);
     expect(nullOnly?.avgDurationMs).toBe(0);
+    expect(nullOnly?.maxDurationMs).toBeNull();
   });
 
   it("clears prior turns/steps on empty array update and tracks active error_count/total_turns/total_steps invariants", () => {
@@ -2022,12 +2023,15 @@ describe("SqliteHistoryStore Regression Tests & EXPLAIN QUERY PLAN", () => {
       const thrashSql = buildThrashStatsSql("SELECT id FROM sessions ORDER BY last_active_at DESC LIMIT ?");
 
       const assertThrashPlan = () => {
-        const rows = db.prepare(`EXPLAIN QUERY PLAN ${thrashSql}`).all(30) as Array<{ detail: string }>;
+        const rows = db.prepare(`EXPLAIN QUERY PLAN ${thrashSql}`).all(30, 3, 3) as Array<{ detail: string }>;
         const details = rows.map((r) => r.detail);
         expect(details.some((d) => d.includes("USING INDEX idx_steps_exec_err"))).toBe(true);
         expect(details.some((d) => d.includes("SEARCH st USING INDEX idx_steps_session_turn"))).toBe(true);
+        expect(details.some((d) => d.includes("SEARCH sp USING INTEGER PRIMARY KEY"))).toBe(true);
         expect(details.some((d) => /\bSCAN st\b/.test(d))).toBe(false);
-        expect(details.some((d) => d.includes("AUTOMATIC"))).toBe(false);
+        expect(details.some((d) => /\b(st|sp|sessions|transcript_steps|step_payloads)\b.*AUTOMATIC/.test(d))).toBe(
+          false,
+        );
       };
 
       assertThrashPlan();
@@ -2646,6 +2650,397 @@ describe("SqliteHistoryStore Regression Tests & EXPLAIN QUERY PLAN", () => {
     }
     expect(() => store.getSteps("step-range-sess", { startStep: 3, endStep: 1 })).toThrow(RangeError);
     expect(() => store.getStepsForTurns("step-range-sess", [1], { startStep: 3, endStep: 1 })).toThrow(RangeError);
+  });
+
+  it("getToolUsageStats expands PerToolStat, coalesces NULL/'native', validates bounds, scales past 30/1000 sessions, and guarantees deterministic latest errors", () => {
+    const store = createMemoryStore();
+
+    // Validation boundaries
+    expect(store.getToolUsageStats({ sessionIds: [] })).toEqual({
+      summary: { totalTools: 0, totalCalls: 0, totalErrors: 0, overallFailureRate: 0 },
+      tools: [],
+      thrashingTools: [],
+    });
+    for (const bad of [-1, 1.5, Number.NaN]) {
+      expect(() => store.getToolUsageStats({ minCalls: bad })).toThrow(RangeError);
+    }
+    for (const bad of [0, -1, 1.5, Number.NaN]) {
+      expect(() => store.getToolUsageStats({ thrashThreshold: bad })).toThrow(RangeError);
+    }
+
+    // Coalescing NULL + 'native' + discriminating mcp_other + other tool + pending/duration/distinctSessions
+    store.saveSession(
+      { id: "tus-1", adapter: "antigravity", title: "T1", createdAt: 1000, lastActiveAt: 2000, firstPrompt: "t1" },
+      [],
+      [
+        // NULL serverName + 'boom' (2 errors + 1 pending)
+        {
+          stepIndex: 1,
+          turnIndex: 1,
+          stepOrder: 1,
+          category: "execution",
+          status: "ERROR",
+          toolName: "boom",
+          errorMessage: "e1",
+          toolDurationMs: 100,
+          createdAt: 1000,
+        },
+        {
+          stepIndex: 2,
+          turnIndex: 1,
+          stepOrder: 2,
+          category: "execution",
+          status: "ERROR",
+          toolName: "boom",
+          errorMessage: "e2",
+          toolDurationMs: 300,
+          createdAt: 1100,
+        },
+        // literal 'native' + 'boom' (1 error -> makes 3 consecutive errors with NULL!)
+        {
+          stepIndex: 3,
+          turnIndex: 1,
+          stepOrder: 3,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "boom",
+          errorMessage: "e3",
+          toolDurationMs: 200,
+          createdAt: 1200,
+        },
+        {
+          stepIndex: 4,
+          turnIndex: 1,
+          stepOrder: 4,
+          category: "execution",
+          status: "PENDING",
+          serverName: "native",
+          toolName: "boom",
+          createdAt: 1300,
+        },
+        // Distractors that must be excluded by serverName: 'native' + toolName: 'boom'
+        {
+          stepIndex: 5,
+          turnIndex: 1,
+          stepOrder: 5,
+          category: "execution",
+          status: "ERROR",
+          serverName: "mcp_other",
+          toolName: "boom",
+          errorMessage: "other",
+          createdAt: 1400,
+        },
+        {
+          stepIndex: 6,
+          turnIndex: 1,
+          stepOrder: 6,
+          category: "execution",
+          status: "DONE",
+          serverName: "native",
+          toolName: "other",
+          createdAt: 1500,
+        },
+      ],
+    );
+    store.saveSession(
+      { id: "tus-2", adapter: "antigravity", title: "T2", createdAt: 2000, lastActiveAt: 3000, firstPrompt: "t2" },
+      [],
+      [
+        // Small thrashing tool (2 consecutive errors, 2 calls total) to verify minCalls drops it from thrashingTools too
+        {
+          stepIndex: 1,
+          turnIndex: 1,
+          stepOrder: 1,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "tiny_thrash",
+          errorMessage: "tiny1",
+          createdAt: 2000,
+        },
+        {
+          stepIndex: 2,
+          turnIndex: 1,
+          stepOrder: 2,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "tiny_thrash",
+          errorMessage: "tiny2",
+          createdAt: 2100,
+        },
+      ],
+    );
+
+    const nativeBoom = store.getToolUsageStats({
+      sessionIds: ["tus-1"],
+      serverName: "native",
+      toolName: "boom",
+      minCalls: 0,
+      thrashThreshold: 3,
+    });
+    expect(nativeBoom.summary.totalTools).toBe(1);
+    expect(nativeBoom.tools).toHaveLength(1);
+    expect(nativeBoom.tools[0]).toMatchObject({
+      serverName: "native",
+      toolName: "boom",
+      totalCalls: 4,
+      errorCount: 3,
+      successCount: 0,
+      pendingCount: 1,
+      maxDurationMs: 300,
+      distinctSessions: 1,
+    });
+    expect(nativeBoom.thrashingTools).toHaveLength(1);
+    expect(nativeBoom.thrashingTools[0]).toMatchObject({
+      sessionId: "tus-1",
+      serverName: "native",
+      toolName: "boom",
+      consecutiveFailures: 3,
+      sampleError: "e3",
+    });
+
+    // minCalls + onlyThrashing keep summary and thrashingTools aligned
+    const filteredThrash = store.getToolUsageStats({
+      sessionIds: ["tus-1", "tus-2"],
+      thrashThreshold: 2,
+      minCalls: 3,
+      onlyThrashing: true,
+    });
+    expect(filteredThrash.tools.map((t) => t.toolName)).toEqual(["boom"]);
+    expect(filteredThrash.summary).toEqual({
+      totalTools: 1,
+      totalCalls: 4,
+      totalErrors: 3,
+      overallFailureRate: 75,
+    });
+    expect(filteredThrash.thrashingTools.every((t) => t.toolName === "boom")).toBe(true);
+
+    // thrashThreshold: 1 positive case
+    const t1 = store.getToolUsageStats({ sessionIds: ["tus-2"], thrashThreshold: 1 });
+    expect(t1.thrashingTools).toHaveLength(1);
+    expect(t1.thrashingTools[0].consecutiveFailures).toBe(2);
+
+    // >30 subtree sessions with limit omitted vs explicit limit
+    store.saveSession(
+      {
+        id: "sub-root",
+        adapter: "antigravity",
+        title: "Sub Root",
+        createdAt: 1000,
+        lastActiveAt: 1000,
+        firstPrompt: "r",
+      },
+      [],
+      [
+        {
+          stepIndex: 1,
+          turnIndex: 1,
+          stepOrder: 1,
+          category: "execution",
+          status: "DONE",
+          serverName: "srv",
+          toolName: "ping",
+          createdAt: 1000,
+        },
+      ],
+    );
+    for (let i = 1; i <= 35; i++) {
+      store.saveSession(
+        {
+          id: `sub-child-${i}`,
+          adapter: "antigravity",
+          title: `Child ${i}`,
+          parentId: "sub-root",
+          rootId: "sub-root",
+          depth: 1,
+          createdAt: 1000 + i,
+          lastActiveAt: 2000 + i,
+          firstPrompt: "c",
+        },
+        [],
+        [
+          {
+            stepIndex: 1,
+            turnIndex: 1,
+            stepOrder: 1,
+            category: "execution",
+            status: "DONE",
+            serverName: "srv",
+            toolName: "ping",
+            createdAt: 2000 + i,
+          },
+        ],
+      );
+    }
+    const subtreeStats = store.getToolUsageStats({ sessionIds: ["sub-root"], includeSubtree: true });
+    expect(subtreeStats.tools[0].distinctSessions).toBe(36);
+    expect(subtreeStats.tools[0].totalCalls).toBe(36);
+
+    const cappedSubtree = store.getToolUsageStats({ sessionIds: ["sub-root"], includeSubtree: true, limit: 5 });
+    expect(cappedSubtree.tools[0].distinctSessions).toBe(5);
+    expect(cappedSubtree.tools[0].totalCalls).toBe(5);
+
+    // >1,000 explicit sessionIds via json_each(?)
+    const hugeIds = Array.from({ length: 1200 }, (_, i) => `absent-${i}`);
+    hugeIds.push("tus-1");
+    const hugeRes = store.getToolUsageStats({ sessionIds: hugeIds, serverName: "native", toolName: "boom" });
+    expect(hugeRes.summary.totalTools).toBe(1);
+    expect(hugeRes.tools[0].totalCalls).toBe(4);
+
+    // Multi-run latest-error determinism (>500 chars untruncated), NULL/empty error run, and non-ERROR grp isolation
+    const longLatestError = `A_latest_error:${"L".repeat(600)}`;
+    store.saveSession(
+      { id: "det-sess", adapter: "antigravity", title: "Det", createdAt: 1000, lastActiveAt: 5000, firstPrompt: "d" },
+      [],
+      [
+        // Run 1: earlier qualifying run with lexicographically larger error "Z_old_error"
+        {
+          stepIndex: 1,
+          turnIndex: 1,
+          stepOrder: 1,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "flaky",
+          errorMessage: "Z_old_error",
+          createdAt: 1000,
+        },
+        {
+          stepIndex: 2,
+          turnIndex: 1,
+          stepOrder: 2,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "flaky",
+          errorMessage: "Z_old_error",
+          createdAt: 1100,
+        },
+        {
+          stepIndex: 3,
+          turnIndex: 1,
+          stepOrder: 3,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "flaky",
+          errorMessage: "Z_old_error",
+          createdAt: 1200,
+        },
+        // Breaker DONE step
+        {
+          stepIndex: 4,
+          turnIndex: 1,
+          stepOrder: 4,
+          category: "execution",
+          status: "DONE",
+          serverName: "native",
+          toolName: "flaky",
+          errorMessage: "DO_NOT_LEAK",
+          createdAt: 1300,
+        },
+        // Run 2: later qualifying run with lexicographically smaller >500 char error
+        {
+          stepIndex: 5,
+          turnIndex: 1,
+          stepOrder: 5,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "flaky",
+          errorMessage: "mid_err",
+          createdAt: 1400,
+        },
+        {
+          stepIndex: 6,
+          turnIndex: 1,
+          stepOrder: 6,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "flaky",
+          errorMessage: longLatestError,
+          createdAt: 1500,
+        },
+        {
+          stepIndex: 7,
+          turnIndex: 1,
+          stepOrder: 7,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "flaky",
+          errorMessage: "",
+          createdAt: 1600,
+        },
+
+        // Tool with all NULL/empty ERROR messages + DONE step carrying errorMessage (must NOT leak!)
+        {
+          stepIndex: 10,
+          turnIndex: 1,
+          stepOrder: 10,
+          category: "execution",
+          status: "DONE",
+          serverName: "native",
+          toolName: "silent_fail",
+          errorMessage: "NON_ERROR_LEAK_1",
+          createdAt: 2000,
+        },
+        {
+          stepIndex: 11,
+          turnIndex: 1,
+          stepOrder: 11,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "silent_fail",
+          createdAt: 2100,
+        },
+        {
+          stepIndex: 12,
+          turnIndex: 1,
+          stepOrder: 12,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "silent_fail",
+          errorMessage: "",
+          createdAt: 2200,
+        },
+        {
+          stepIndex: 13,
+          turnIndex: 1,
+          stepOrder: 13,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "silent_fail",
+          createdAt: 2300,
+        },
+        {
+          stepIndex: 14,
+          turnIndex: 1,
+          stepOrder: 14,
+          category: "execution",
+          status: "PENDING",
+          serverName: "native",
+          toolName: "silent_fail",
+          errorMessage: "NON_ERROR_LEAK_2",
+          createdAt: 2400,
+        },
+      ],
+    );
+
+    const det = store.getToolUsageStats({ sessionIds: ["det-sess"] });
+    const flaky = det.thrashingTools.find((t) => t.toolName === "flaky");
+    const silent = det.thrashingTools.find((t) => t.toolName === "silent_fail");
+    expect(flaky?.sampleError).toBe(longLatestError);
+    expect(flaky?.sampleError?.length).toBeGreaterThan(500);
+    expect(silent).toBeDefined();
+    expect(silent?.consecutiveFailures).toBe(3);
+    expect(silent?.sampleError).toBeUndefined();
   });
 });
 

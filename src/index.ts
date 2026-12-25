@@ -1459,7 +1459,7 @@ export async function handleGetToolUsageStats(args: any, config: AppConfig = get
       stats && stats.summary
         ? stats
         : {
-            summary: { totalCalls: 0, totalErrors: 0, overallFailureRate: 0 },
+            summary: { totalTools: 0, totalCalls: 0, totalErrors: 0, overallFailureRate: 0 },
             tools: [],
             thrashingTools: [],
           };

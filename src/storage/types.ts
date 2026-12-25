@@ -75,7 +75,7 @@ export interface ToolUsageStatsOptions {
   thrashThreshold?: number;
   onlyThrashing?: boolean;
   topN?: number;
-  sortBy?: "calls" | "errors" | "failureRate" | "avgDurationMs";
+  sortBy?: "calls" | "errors" | "failureRate" | "avgDuration" | "maxDuration";
   maxDurationMs?: number | null;
   limit?: number;
   projectPath?: string;

@@ -456,7 +456,18 @@ export function buildListSessionsSql(
   return { sql, params };
 }
 
-export function buildToolUsageStatsSql(sessionSubquery: string): string {
+const TOOL_USAGE_SORT_MAP: Record<
+  "calls" | "errors" | "failureRate" | "avgDuration" | "maxDuration",
+  (a: PerToolStat, b: PerToolStat) => number
+> = {
+  calls: (a, b) => b.totalCalls - a.totalCalls || a.toolName.localeCompare(b.toolName),
+  errors: (a, b) => b.errorCount - a.errorCount || b.totalCalls - a.totalCalls,
+  failureRate: (a, b) => b.failureRate - a.failureRate || b.totalCalls - a.totalCalls,
+  avgDuration: (a, b) => b.avgDurationMs - a.avgDurationMs || b.totalCalls - a.totalCalls,
+  maxDuration: (a, b) => (b.maxDurationMs ?? -1) - (a.maxDurationMs ?? -1) || b.totalCalls - a.totalCalls,
+};
+
+export function buildToolUsageStatsSql(sessionSubquery: string, toolFilterSql = ""): string {
   return `
       SELECT
         COALESCE(st.server_name, 'native') AS server_name,
@@ -464,22 +475,25 @@ export function buildToolUsageStatsSql(sessionSubquery: string): string {
         COUNT(*) AS total_calls,
         SUM(CASE WHEN st.status = 'ERROR' THEN 1 ELSE 0 END) AS error_count,
         SUM(CASE WHEN st.status = 'DONE' THEN 1 ELSE 0 END) AS success_count,
+        SUM(CASE WHEN st.status = 'PENDING' THEN 1 ELSE 0 END) AS pending_count,
         CASE
           WHEN COUNT(*) > 0 THEN ROUND(SUM(CASE WHEN st.status = 'ERROR' THEN 1 ELSE 0 END) * 100.0 / COUNT(*), 1)
           ELSE 0.0
         END AS failure_rate,
-        ROUND(COALESCE(AVG(st.tool_duration_ms), 0), 1) AS avg_duration_ms
+        ROUND(COALESCE(AVG(st.tool_duration_ms), 0), 1) AS avg_duration_ms,
+        MAX(st.tool_duration_ms) AS max_duration_ms,
+        COUNT(DISTINCT st.session_id) AS distinct_sessions
       FROM transcript_steps st INDEXED BY idx_steps_exec_stats
       WHERE st.session_id IN (${sessionSubquery})
         AND st.category = 'execution'
         AND st.is_undone = 0
-        AND st.tool_name IS NOT NULL
-      GROUP BY server_name, tool_name
+        AND st.tool_name IS NOT NULL${toolFilterSql}
+      GROUP BY COALESCE(st.server_name, 'native'), COALESCE(st.tool_name, 'unknown')
       ORDER BY total_calls DESC
     `;
 }
 
-export function buildThrashStatsSql(sessionSubquery: string): string {
+export function buildThrashStatsSql(sessionSubquery: string, toolFilterSql = ""): string {
   return `
     WITH target_sessions AS MATERIALIZED (
       ${sessionSubquery}
@@ -495,15 +509,16 @@ export function buildThrashStatsSql(sessionSubquery: string): string {
         AND st.category = 'execution'
         AND st.status = 'ERROR'
         AND st.is_undone = 0
-        AND st.tool_name IS NOT NULL
+        AND st.tool_name IS NOT NULL${toolFilterSql}
       GROUP BY st.session_id, st.turn_index, COALESCE(st.server_name, 'native'), st.tool_name
-      HAVING COUNT(*) >= 3
+      HAVING COUNT(*) >= ?
     ),
     ordered_exec AS (
       SELECT
         st.id,
         st.session_id,
         st.turn_index,
+        st.step_order,
         COALESCE(st.server_name, 'native') AS server_name,
         st.tool_name,
         st.status,
@@ -524,30 +539,67 @@ export function buildThrashStatsSql(sessionSubquery: string): string {
         AND st.is_undone = 0
         AND st.tool_name IS NOT NULL
     ),
-    error_runs AS (
+    qualifying_runs AS (
       SELECT
         o.session_id,
         o.turn_index,
         o.server_name,
         o.tool_name,
-        COUNT(*) AS run_len,
-        SUBSTR(MAX(sp.error_message), 1, 500) AS sample_error
+        o.grp,
+        COUNT(*) AS run_len
       FROM ordered_exec o
-      LEFT JOIN step_payloads sp ON sp.step_id = o.id
       WHERE o.status = 'ERROR'
       GROUP BY o.session_id, o.turn_index, o.server_name, o.tool_name, o.grp
-      HAVING COUNT(*) >= 3
+      HAVING COUNT(*) >= ?
+    ),
+    latest_errors AS (
+      SELECT
+        o.session_id,
+        o.turn_index,
+        o.server_name,
+        o.tool_name,
+        sp.error_message,
+        ROW_NUMBER() OVER (
+          PARTITION BY o.session_id, o.turn_index, o.server_name, o.tool_name
+          ORDER BY o.step_order DESC, o.id DESC
+        ) AS rn
+      FROM ordered_exec o
+      INNER JOIN qualifying_runs q
+        ON q.session_id = o.session_id
+       AND q.turn_index = o.turn_index
+       AND q.server_name = o.server_name
+       AND q.tool_name = o.tool_name
+       AND q.grp = o.grp
+      CROSS JOIN step_payloads sp ON sp.step_id = o.id
+      WHERE o.status = 'ERROR'
+        AND sp.error_message IS NOT NULL
+        AND sp.error_message != ''
+    ),
+    run_summary AS (
+      SELECT
+        session_id,
+        turn_index,
+        server_name,
+        tool_name,
+        MAX(run_len) AS consecutive_failures
+      FROM qualifying_runs
+      GROUP BY session_id, turn_index, server_name, tool_name
     )
     SELECT
-      session_id,
-      turn_index,
-      tool_name,
-      server_name,
-      MAX(run_len) AS consecutive_failures,
-      MAX(sample_error) AS sample_error
-    FROM error_runs
-    GROUP BY session_id, turn_index, server_name, tool_name
-    ORDER BY consecutive_failures DESC
+      r.session_id,
+      r.turn_index,
+      r.tool_name,
+      r.server_name,
+      r.consecutive_failures,
+      le.error_message AS sample_error
+    FROM run_summary r
+    LEFT JOIN latest_errors le
+      ON le.session_id = r.session_id
+     AND le.turn_index = r.turn_index
+     AND le.server_name = r.server_name
+     AND le.tool_name = r.tool_name
+     AND le.rn = 1
+    ORDER BY r.consecutive_failures DESC
   `;
 }
 
@@ -592,6 +644,7 @@ export function buildToolUsageReport(
 
   return {
     summary: {
+      totalTools: tools.length,
       totalCalls,
       totalErrors,
       overallFailureRate,
@@ -2175,9 +2228,54 @@ export class SqliteHistoryStore implements HistoryStore {
   }
 
   getToolUsageStats(options: ToolUsageStatsOptions = {}): ToolUsageReport {
+    if (options.minCalls !== undefined && (!Number.isSafeInteger(options.minCalls) || options.minCalls < 0)) {
+      throw new RangeError(`Invalid minCalls: expected non-negative safe integer, got ${String(options.minCalls)}`);
+    }
+
+    const thrashThreshold = options.thrashThreshold ?? 3;
+    if (!Number.isSafeInteger(thrashThreshold) || thrashThreshold < 1) {
+      throw new RangeError(`Invalid thrashThreshold: expected positive safe integer, got ${String(thrashThreshold)}`);
+    }
+
+    const sortBy = options.sortBy ?? "calls";
+    if (!Object.hasOwn(TOOL_USAGE_SORT_MAP, sortBy)) {
+      throw new RangeError(`Unsupported getToolUsageStats sortBy: ${String(sortBy)}`);
+    }
+
+    if (options.sessionIds !== undefined && options.sessionIds.length === 0) {
+      return buildToolUsageReport([], [], 0, 0);
+    }
+
     let sessionSubquery = `SELECT id FROM sessions`;
     const subWhere: string[] = [];
-    const subParams: any[] = [];
+    const subParams: SQLInputValue[] = [];
+
+    if (options.sessionIds !== undefined) {
+      const dedupedIds = normalizeSessionIds(options.sessionIds);
+      if (dedupedIds.length === 0) {
+        return buildToolUsageReport([], [], 0, 0);
+      }
+      let targetIds = dedupedIds;
+      if (options.includeSubtree) {
+        const expanded = new Set<string>();
+        for (const id of dedupedIds) {
+          for (const subId of this.getSubtreeSessionIds(id)) {
+            expanded.add(subId);
+          }
+        }
+        targetIds = Array.from(expanded);
+        if (targetIds.length === 0) {
+          return buildToolUsageReport([], [], 0, 0);
+        }
+      }
+      subWhere.push("id IN (SELECT value FROM json_each(?) WHERE type = 'text')");
+      subParams.push(JSON.stringify(targetIds));
+    }
+
+    if (options.adapter !== undefined) {
+      subWhere.push("adapter = ?");
+      subParams.push(options.adapter);
+    }
 
     let resolvedProjectPath = options.projectPath;
     if (resolvedProjectPath === undefined && options.scope === "workspace") {
@@ -2208,40 +2306,54 @@ export class SqliteHistoryStore implements HistoryStore {
       sessionSubquery += " WHERE " + subWhere.join(" AND ");
     }
 
-    sessionSubquery += " ORDER BY last_active_at DESC";
-
     const sessionLimit =
       typeof options.limit === "number" && Number.isFinite(options.limit)
         ? Math.min(Math.max(1, Math.floor(options.limit)), Number.MAX_SAFE_INTEGER)
-        : 30;
+        : options.sessionIds === undefined
+          ? 30
+          : undefined;
 
-    sessionSubquery += " LIMIT ?";
-    subParams.push(sessionLimit);
+    if (sessionLimit !== undefined) {
+      sessionSubquery += " ORDER BY last_active_at DESC";
+      sessionSubquery += " LIMIT ?";
+      subParams.push(sessionLimit);
+    }
 
-    const statsSql = buildToolUsageStatsSql(sessionSubquery);
+    let toolFilterSql = "";
+    const toolFilterParams: SQLInputValue[] = [];
+    if (options.serverName !== undefined) {
+      if (options.serverName === "native") {
+        toolFilterSql += " AND (st.server_name IS NULL OR st.server_name = 'native')";
+      } else {
+        toolFilterSql += " AND st.server_name = ?";
+        toolFilterParams.push(options.serverName);
+      }
+    }
+    if (options.toolName !== undefined) {
+      toolFilterSql += " AND st.tool_name = ?";
+      toolFilterParams.push(options.toolName);
+    }
 
-    const rows = this.db.prepare(statsSql).all(...subParams) as any[];
+    const statsSql = buildToolUsageStatsSql(sessionSubquery, toolFilterSql);
+    const rows = this.db.prepare(statsSql).all(...subParams, ...toolFilterParams) as any[];
 
-    const thrashSql = buildThrashStatsSql(sessionSubquery);
+    const thrashSql = buildThrashStatsSql(sessionSubquery, toolFilterSql);
+    const thrashRows = this.db
+      .prepare(thrashSql)
+      .all(...subParams, ...toolFilterParams, thrashThreshold, thrashThreshold) as any[];
 
-    const thrashRows = this.db.prepare(thrashSql).all(...subParams) as any[];
-
-    let totalCalls = 0;
-    let totalErrors = 0;
-
-    const tools: PerToolStat[] = rows.map((r) => {
-      totalCalls += Number(r.total_calls || 0);
-      totalErrors += Number(r.error_count || 0);
-      return {
-        serverName: r.server_name,
-        toolName: r.tool_name,
-        totalCalls: Number(r.total_calls || 0),
-        errorCount: Number(r.error_count || 0),
-        successCount: Number(r.success_count || 0),
-        failureRate: Number(r.failure_rate || 0),
-        avgDurationMs: Number(r.avg_duration_ms || 0),
-      };
-    });
+    const allTools: PerToolStat[] = rows.map((r) => ({
+      serverName: r.server_name,
+      toolName: r.tool_name,
+      totalCalls: Number(r.total_calls || 0),
+      errorCount: Number(r.error_count || 0),
+      successCount: Number(r.success_count || 0),
+      pendingCount: Number(r.pending_count || 0),
+      failureRate: Number(r.failure_rate || 0),
+      avgDurationMs: Number(r.avg_duration_ms || 0),
+      maxDurationMs: r.max_duration_ms === null || r.max_duration_ms === undefined ? null : Number(r.max_duration_ms),
+      distinctSessions: Number(r.distinct_sessions || 0),
+    }));
 
     const thrashingTools: ThrashingTool[] = thrashRows.map((r) => ({
       sessionId: r.session_id,
@@ -2252,7 +2364,28 @@ export class SqliteHistoryStore implements HistoryStore {
       sampleError: r.sample_error ?? undefined,
     }));
 
-    return buildToolUsageReport(tools, thrashingTools, totalCalls, totalErrors);
+    const allThrashingKeys = new Set(thrashingTools.map((t) => `${t.serverName}::${t.toolName}`));
+    let filteredTools = allTools;
+    if (options.minCalls !== undefined && options.minCalls > 0) {
+      const minCalls = options.minCalls;
+      filteredTools = filteredTools.filter((t) => t.totalCalls >= minCalls);
+    }
+    if (options.onlyThrashing === true) {
+      filteredTools = filteredTools.filter((t) => allThrashingKeys.has(`${t.serverName}::${t.toolName}`));
+    }
+    filteredTools.sort(TOOL_USAGE_SORT_MAP[sortBy]);
+
+    let totalCalls = 0;
+    let totalErrors = 0;
+    const includedToolKeys = new Set<string>();
+    for (const t of filteredTools) {
+      totalCalls += t.totalCalls;
+      totalErrors += t.errorCount;
+      includedToolKeys.add(`${t.serverName}::${t.toolName}`);
+    }
+    const filteredThrashingTools = thrashingTools.filter((t) => includedToolKeys.has(`${t.serverName}::${t.toolName}`));
+
+    return buildToolUsageReport(filteredTools, filteredThrashingTools, totalCalls, totalErrors);
   }
 
   getTurnsByIds(ids: readonly number[]): Map<number, HydratedTurnRow> {

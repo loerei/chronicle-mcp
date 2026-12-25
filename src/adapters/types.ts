@@ -325,8 +325,11 @@ export interface PerToolStat {
   totalCalls: number;
   errorCount: number;
   successCount: number;
+  pendingCount: number;
   failureRate: number;
   avgDurationMs: number;
+  maxDurationMs: number | null;
+  distinctSessions: number;
 }
 
 export interface ThrashingTool {
@@ -340,6 +343,7 @@ export interface ThrashingTool {
 
 export interface ToolUsageReport {
   summary: {
+    totalTools: number;
     totalCalls: number;
     totalErrors: number;
     overallFailureRate: number;
