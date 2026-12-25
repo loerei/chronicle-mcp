@@ -1,11 +1,97 @@
 import type { StepData } from "../adapters/types.js";
+import { sliceSafeUtf16 } from "../presentation.js";
 import {
   analyzeSteps,
   isCheckpointStep,
   isConversationalStep,
   isPlannerResponseStep,
-  sumTokens,
+  type StepAnalysis,
 } from "./benchmarks.js";
+
+export interface GenerateContextChartOptions {
+  precomputedAnalysis?: StepAnalysis;
+  includeChartPayloads?: boolean;
+  maxLabelChars?: number | null;
+  maxTooltipChars?: number | null;
+}
+
+const DEFAULT_MAX_LABEL_CHARS = 150;
+const DEFAULT_MAX_TOOLTIP_CHARS = 8000;
+const MAX_DATE_EPOCH_MS = 8_640_000_000_000_000;
+
+function validateChartCharLimit(value: number | null | undefined, name: string): number | null {
+  if (value === undefined) {
+    return name === "maxLabelChars" ? DEFAULT_MAX_LABEL_CHARS : DEFAULT_MAX_TOOLTIP_CHARS;
+  }
+  if (value === null) {
+    return null;
+  }
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError(`${name} must be a non-negative safe integer or null, got ${String(value)}.`);
+  }
+  return value;
+}
+
+function truncateChartText(raw: string, maxChars: number | null): string {
+  if (maxChars === 0 || maxChars === null) {
+    return raw;
+  }
+  return sliceSafeUtf16(raw, maxChars);
+}
+
+function safePrettyJson(val: unknown): string {
+  if (typeof val === "string") return val;
+  try {
+    return JSON.stringify(val, null, 2);
+  } catch {
+    return String(val);
+  }
+}
+
+function formatStepFullContent(step: StepData, includePayloads: boolean, maxTooltipChars: number | null): string {
+  if (!step) return "";
+  const parts: string[] = [];
+
+  if (step.category === "execution" || step.category === undefined) {
+    if (step.toolName) {
+      parts.push(`Tool: ${step.toolName}${step.serverName ? ` (${step.serverName})` : ""}`);
+    }
+    if (step.filePath) {
+      parts.push(`File: ${step.filePath}`);
+    }
+    if (step.status) {
+      parts.push(
+        `Status: ${step.status}${step.exitCode !== undefined && step.exitCode !== null ? ` (exit: ${step.exitCode})` : ""}`,
+      );
+    }
+    if (step.toolDurationMs) {
+      parts.push(`Duration: ${step.toolDurationMs}ms`);
+    }
+    if (step.errorMessage) {
+      parts.push(`Error: ${step.errorMessage}`);
+    }
+    if (includePayloads && step.toolArgs) {
+      parts.push(`\n--- Tool Arguments ---\n${safePrettyJson(step.toolArgs)}`);
+    }
+    if (includePayloads && step.toolResult) {
+      parts.push(`\n--- Tool Result ---\n${safePrettyJson(step.toolResult)}`);
+    }
+  } else if (step.status) {
+    parts.push(`Status: ${step.status}`);
+  }
+  if (includePayloads && (step.category === "agent" || step.category === undefined) && step.thinking) {
+    parts.push(`\n--- Thinking ---\n${step.thinking}`);
+  }
+  if (includePayloads && step.category !== "execution" && step.content) {
+    parts.push(`\n--- Content ---\n${step.content}`);
+  }
+
+  const combined = parts.join("\n").trim();
+  if (combined) {
+    return truncateChartText(combined, maxTooltipChars);
+  }
+  return "";
+}
 
 export interface StepContextPoint {
   stepIndex: number;
@@ -35,16 +121,20 @@ export function generateInteractiveContextChartHtml(
   sessionId: string,
   sessionTitle: string,
   steps: StepData[],
+  options?: GenerateContextChartOptions,
 ): string {
+  const effectiveMaxLabelChars = validateChartCharLimit(options?.maxLabelChars, "maxLabelChars");
+  const effectiveMaxTooltipChars = validateChartCharLimit(options?.maxTooltipChars, "maxTooltipChars");
+  const includeChartPayloads = options?.includeChartPayloads === true;
+
   if (!steps || steps.length === 0) {
     return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">${CHART_CSP_META}<title>Context Window Timeline - ${escapeHtml(sessionId)}</title></head><body><h1>No steps recorded for session: ${escapeHtml(sessionId)}</h1></body></html>`;
   }
 
-  const analysis = analyzeSteps(steps);
+  const analysis = options?.precomputedAnalysis ?? analyzeSteps(steps);
   const { stepContextTokens, stepThinkingTokens } = analysis;
 
   const points: StepContextPoint[] = [];
-  let activeStartIndex = 0;
   let currentContextSize = 0;
   let runningOutputTokens = 0;
   let checkpointCount = 0;
@@ -59,8 +149,10 @@ export function generateInteractiveContextChartHtml(
     const isPlannerResponse = isPlannerResponseStep(step);
 
     if (isCheckpoint) {
-      activeStartIndex = i;
+      currentContextSize = tokens;
       checkpointCount++;
+    } else {
+      currentContextSize += tokens;
     }
     if (isConversational) {
       conversationalCount++;
@@ -69,7 +161,6 @@ export function generateInteractiveContextChartHtml(
       runningOutputTokens += tokens + (stepThinkingTokens[i] || 0);
     }
 
-    currentContextSize = sumTokens(stepContextTokens, activeStartIndex, i + 1);
     if (currentContextSize > peakContextSize) {
       peakContextSize = currentContextSize;
     }
@@ -82,8 +173,7 @@ export function generateInteractiveContextChartHtml(
           : step.category === "execution"
             ? step.toolResult || step.toolArgs || ""
             : step.content || step.thinking || step.toolResult || step.toolArgs || "";
-    const previewStr = contentRaw
-      .slice(0, 150)
+    const previewStr = truncateChartText(contentRaw, effectiveMaxLabelChars)
       .replaceAll("<", "&lt;")
       .replaceAll(">", "&gt;")
       .replaceAll('"', "&quot;");
@@ -133,52 +223,9 @@ export function generateInteractiveContextChartHtml(
     return paddingTop + innerHeight - (val / maxVal) * innerHeight;
   }
 
-  function formatStepFullContent(step: StepData): string {
-    if (!step) return "";
-    const parts: string[] = [];
-
-    if (step.category === "execution" || step.category === undefined) {
-      if (step.toolName) {
-        parts.push(`Tool: ${step.toolName}${step.serverName ? ` (${step.serverName})` : ""}`);
-      }
-      if (step.filePath) {
-        parts.push(`File: ${step.filePath}`);
-      }
-      if (step.status) {
-        parts.push(
-          `Status: ${step.status}${step.exitCode !== undefined && step.exitCode !== null ? ` (exit: ${step.exitCode})` : ""}`,
-        );
-      }
-      if (step.toolDurationMs) {
-        parts.push(`Duration: ${step.toolDurationMs}ms`);
-      }
-      if (step.errorMessage) {
-        parts.push(`Error: ${step.errorMessage}`);
-      }
-      if (step.toolArgs) {
-        const argsStr = typeof step.toolArgs === "string" ? step.toolArgs : JSON.stringify(step.toolArgs, null, 2);
-        parts.push(`\n--- Tool Arguments ---\n${argsStr}`);
-      }
-      if (step.toolResult) {
-        const resStr = typeof step.toolResult === "string" ? step.toolResult : JSON.stringify(step.toolResult, null, 2);
-        parts.push(`\n--- Tool Result ---\n${resStr}`);
-      }
-    } else if (step.status) {
-      parts.push(`Status: ${step.status}`);
-    }
-    if ((step.category === "agent" || step.category === undefined) && step.thinking) {
-      parts.push(`\n--- Thinking ---\n${step.thinking}`);
-    }
-    if (step.category !== "execution" && step.content) {
-      parts.push(`\n--- Content ---\n${step.content}`);
-    }
-
-    const combined = parts.join("\n").trim();
-    if (combined) {
-      return combined.slice(0, 8000);
-    }
-    return "";
-  }
+  const dateFormatter = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "medium" });
+  const formatChartTimestamp = (ts: number | undefined): string =>
+    ts === undefined || !Number.isFinite(ts) || Math.abs(ts) > MAX_DATE_EPOCH_MS ? "N/A" : dateFormatter.format(ts);
 
   const pointsDataJson = JSON.stringify(
     points.map((p, idx) => ({
@@ -194,8 +241,8 @@ export function generateInteractiveContextChartHtml(
       isCkpt: p.isCheckpoint,
       isConv: p.isConversational,
       preview: p.contentPreview,
-      fullContent: formatStepFullContent(steps[idx]),
-      createdAt: p.createdAt ? new Date(p.createdAt).toLocaleString() : "N/A",
+      fullContent: formatStepFullContent(steps[idx], includeChartPayloads, effectiveMaxTooltipChars),
+      createdAt: formatChartTimestamp(p.createdAt),
     })),
   );
   const pointsDataB64 = Buffer.from(pointsDataJson, "utf-8").toString("base64");

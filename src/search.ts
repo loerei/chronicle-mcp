@@ -12,7 +12,11 @@ export {
   type StepAnalysis,
   simulateCaching,
 } from "./search/benchmarks.js";
-export { generateInteractiveContextChartHtml, type StepContextPoint } from "./search/chart.js";
+export {
+  type GenerateContextChartOptions,
+  generateInteractiveContextChartHtml,
+  type StepContextPoint,
+} from "./search/chart.js";
 export {
   dotProduct,
   type FormatPayloadOptions,

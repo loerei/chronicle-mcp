@@ -1514,4 +1514,193 @@ describe("Benchmarking Logic", () => {
     expect(resp.metrics[0].undoneStepCount).toBe(1);
     expect(received).toEqual([{ sessionId: sid, stepCount: 1, hasAnalysis: true }]);
   });
+
+  it("supports O(1) checkpoint reset, precomputedAnalysis reuse, payload toggle, circular toolArgs, safe UTF-16 truncation, unlimited 0/null, and safe timestamps in chart HTML", async () => {
+    const benchmarksMod = await import("../search/benchmarks.js");
+    const { generateInteractiveContextChartHtml } = await import("../search/chart.js");
+
+    const decodePoints = (html: string) => {
+      const m = html.match(/const pointsDataB64 = "([^"]+)";/);
+      assert.ok(m, "pointsDataB64 must be embedded in chart HTML");
+      return JSON.parse(Buffer.from(m[1], "base64").toString("utf8")) as Array<{
+        context: number;
+        preview: string;
+        fullContent: string;
+        createdAt: string;
+        stepIndex: number;
+      }>;
+    };
+
+    // 1. Exact O(1) checkpoint reset + precomputedAnalysis reuse (zero duplicate analyzeSteps)
+    const ckptSteps: StepData[] = [
+      {
+        stepIndex: 0,
+        turnIndex: 1,
+        category: "user",
+        status: "DONE",
+        content: "A".repeat(400),
+        createdAt: 1700000000000,
+      },
+      {
+        stepIndex: 1,
+        turnIndex: 1,
+        category: "system",
+        type: "CHECKPOINT",
+        status: "DONE",
+        content: "C".repeat(400),
+        createdAt: 1700000060000,
+      },
+      {
+        stepIndex: 2,
+        turnIndex: 1,
+        category: "user",
+        status: "DONE",
+        content: "D".repeat(200),
+        createdAt: Number.POSITIVE_INFINITY,
+      },
+      { stepIndex: 3, turnIndex: 1, category: "agent", status: "DONE", content: "E".repeat(100), createdAt: 1e16 },
+    ];
+    const precomputed = benchmarksMod.analyzeSteps(ckptSteps);
+    const analyzeSpy = vi.spyOn(benchmarksMod, "analyzeSteps");
+    const ckptHtml = generateInteractiveContextChartHtml("ckpt-sess", "Ckpt Test", ckptSteps, {
+      precomputedAnalysis: precomputed,
+    });
+    expect(analyzeSpy).not.toHaveBeenCalled();
+    const ckptPoints = decodePoints(ckptHtml);
+    expect(ckptPoints[1].context).toBe(precomputed.stepContextTokens[1]);
+    expect(ckptPoints[1].context).toBeGreaterThan(0);
+    expect(ckptPoints[2].context).toBe(precomputed.stepContextTokens[1] + precomputed.stepContextTokens[2]);
+    // Time-of-day present for finite timestamp; N/A for Infinity / out-of-range
+    expect(ckptPoints[0].createdAt).toContain(":");
+    expect(ckptPoints[2].createdAt).toBe("N/A");
+    expect(ckptPoints[3].createdAt).toBe("N/A");
+
+    // 2. Payload toggle (default false retains metadata only; true includes body blocks) + circular toolArgs
+    const circular: Record<string, unknown> = { name: "circ" };
+    circular.self = circular;
+    const toggleStep: StepData = {
+      stepIndex: 0,
+      turnIndex: 1,
+      category: undefined,
+      status: "ERROR",
+      toolName: "demo_tool",
+      serverName: "srv",
+      filePath: "src/foo.ts",
+      toolDurationMs: 42,
+      errorMessage: "boom",
+      toolArgs: '{"argKey":"argVal"}',
+      toolResult: "result-secret-body",
+      thinking: "thinking-secret-body",
+      content: "content-secret-body",
+      createdAt: 1700000000000,
+    };
+    const defaultPts = decodePoints(generateInteractiveContextChartHtml("t1", "T", [toggleStep]));
+    expect(defaultPts[0].fullContent).toContain("Tool: demo_tool (srv)");
+    expect(defaultPts[0].fullContent).toContain("File: src/foo.ts");
+    expect(defaultPts[0].fullContent).toContain("Status: ERROR");
+    expect(defaultPts[0].fullContent).toContain("Duration: 42ms");
+    expect(defaultPts[0].fullContent).toContain("Error: boom");
+    expect(defaultPts[0].fullContent).not.toContain("argVal");
+    expect(defaultPts[0].fullContent).not.toContain("result-secret-body");
+    expect(defaultPts[0].fullContent).not.toContain("thinking-secret-body");
+    expect(defaultPts[0].fullContent).not.toContain("content-secret-body");
+
+    const fullPts = decodePoints(
+      generateInteractiveContextChartHtml("t1", "T", [toggleStep], { includeChartPayloads: true }),
+    );
+    expect(fullPts[0].fullContent).toContain("argVal");
+    expect(fullPts[0].fullContent).toContain("result-secret-body");
+    expect(fullPts[0].fullContent).toContain("thinking-secret-body");
+    expect(fullPts[0].fullContent).toContain("content-secret-body");
+
+    const circStep: StepData = {
+      ...toggleStep,
+      toolArgs: circular as unknown as string,
+    };
+    expect(() =>
+      generateInteractiveContextChartHtml("t-circ", "Circ", [circStep], { includeChartPayloads: true }),
+    ).not.toThrow();
+
+    // 3. Unlimited 0/null bypass preserves full text (>150 / >8000 chars); invalid limits throw RangeError
+    const longText = "L".repeat(8500);
+    const longStep: StepData = {
+      stepIndex: 0,
+      turnIndex: 1,
+      category: "user",
+      status: "DONE",
+      content: longText,
+      createdAt: 1700000000000,
+    };
+    for (const unlimited of [0, null] as const) {
+      const pts = decodePoints(
+        generateInteractiveContextChartHtml("t-unlim", "Unlim", [longStep], {
+          includeChartPayloads: true,
+          maxLabelChars: unlimited,
+          maxTooltipChars: unlimited,
+        }),
+      );
+      expect(pts[0].preview).toBe(longText);
+      expect(pts[0].fullContent).toContain(longText);
+    }
+    expect(() => generateInteractiveContextChartHtml("t-bad", "Bad", [longStep], { maxLabelChars: -1 })).toThrow(
+      RangeError,
+    );
+    expect(() => generateInteractiveContextChartHtml("t-bad", "Bad", [longStep], { maxTooltipChars: 1.5 })).toThrow(
+      RangeError,
+    );
+
+    // 4. Non-BMP emoji boundary leaves zero lone trailing UTF-16 high surrogates
+    const emojiStep: StepData = {
+      stepIndex: 0,
+      turnIndex: 1,
+      category: "user",
+      status: "DONE",
+      content: "😀".repeat(20),
+      createdAt: 1700000000000,
+    };
+    const emojiPts = decodePoints(
+      generateInteractiveContextChartHtml("t-emoji", "Emoji", [emojiStep], {
+        includeChartPayloads: true,
+        maxLabelChars: 5,
+        maxTooltipChars: 21,
+      }),
+    );
+    const loneHighSurrogateRe = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])/;
+    expect(loneHighSurrogateRe.test(emojiPts[0].preview)).toBe(false);
+    expect(loneHighSurrogateRe.test(emojiPts[0].fullContent)).toBe(false);
+
+    // 5. Undone rows excluded from pointsDataB64 when driven via onSessionSteps
+    const undoneSid = "bench-chart-undone-excl";
+    sqliteStore.saveSession(
+      { id: undoneSid, adapter: "antigravity", title: "Chart Undone", createdAt: 1000, firstPrompt: "hi" },
+      [{ turnIndex: 1, userPrompt: "hi", assistantResponse: "ok", createdAt: 1000 }],
+      [
+        { stepIndex: 10, turnIndex: 1, category: "user", status: "DONE", content: "active", createdAt: 1000 },
+        {
+          stepIndex: 20,
+          turnIndex: 1,
+          category: "user",
+          status: "DONE",
+          content: "undone",
+          isUndone: true,
+          createdAt: 1100,
+        },
+      ],
+    );
+    let chartFromHook = "";
+    const hookResp = await computeSessionBenchmarks(
+      {
+        sessionIds: [undoneSid],
+        onSessionSteps: (sid, steps, analysis) => {
+          chartFromHook = generateInteractiveContextChartHtml(sid, "Hook Chart", steps, {
+            precomputedAnalysis: analysis,
+          });
+        },
+      },
+      { store: sqliteStore },
+    );
+    expect(hookResp.metrics[0].undoneStepCount).toBe(1);
+    const hookPts = decodePoints(chartFromHook);
+    expect(hookPts.map((p) => p.stepIndex)).toEqual([10]);
+  });
 });
