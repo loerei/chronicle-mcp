@@ -1,3 +1,5 @@
+import { readPackageVersion } from "./config.js";
+
 export interface ChronicleGuideArgs {
   topic?: string | string[];
   topics?: string | string[];
@@ -20,7 +22,7 @@ export const CANONICAL_TOPICS: ChronicleGuideTopic[] = [
 ];
 
 const DISCOVERABILITY_FOOTER =
-  "---\n*Topic Catalog: `general` (Router & Overview) | `search` (Search & Slicing) | `artifacts` (Plans & Direct Export) | `subagents` (Swarm Topology) | `benchmarks` (Token Metrics & Charts) | `debug_errors` (Failures & Thrashing) | `all` (Full Manual)*";
+  "---\n*Topics: `general` | `search` | `artifacts` | `subagents` | `benchmarks` | `debug_errors` | `all` — Resources: `chronicle://guide/{topic}`, `chronicle://status`, `chronicle://sessions/{sessionId}/artifacts/{filename}`, `chronicle://sessions/{sessionId}/inbox`*";
 
 export function normalizeTopics(args?: ChronicleGuideArgs): NormalizedTopicResult {
   const rawTokens: string[] = [];
@@ -44,7 +46,6 @@ export function normalizeTopics(args?: ChronicleGuideArgs): NormalizedTopicResul
 
   const sanitizedTokens = rawTokens.map((t) => t.trim().toLowerCase()).filter((t) => t.length > 0);
 
-  // Expand "all" keyword
   const expandedTokens: string[] = [];
   for (const token of sanitizedTokens) {
     if (token === "all") {
@@ -82,191 +83,174 @@ export function normalizeTopics(args?: ChronicleGuideArgs): NormalizedTopicResul
 }
 
 export function renderGeneralGuide(): string {
-  return `## Topic: General Quickstart & Decision Router
+  const version = readPackageVersion();
+  return `## Topic: General Quickstart & Tool Surface
 
-### chronicle-mcp (v2.0.0)
+### chronicle-mcp (v${version})
 
-Local conversation history, 2-layer turn & step exploration, progressive disclosure, hybrid vector/keyword search, prompt benchmarking, and subagent hierarchy companion.
+Local conversation history, execution steps, subagent hierarchies, artifacts, and token benchmarks across Antigravity and Cursor workspaces. Pure-retriever v3 surface: 8 tools, \`ServerOptions.instructions\`, and 4 MCP resources.
 
-### Tool & Parameter Decision Router
+### Four Orthogonal Retrieval Axes
 
-\`\`\`mermaid
-flowchart TD
-    Task["Need Session History, Tool Logs, or Subagent Context"] --> Choice{"What is the query objective?"}
-    
-    Choice -->|"Search past solutions / code / error codes"| SearchHist["1. Call search_history(query, mode='hybrid', scope='workspace'|'all')"]
-    SearchHist --> ViewSess["2. Call query_transcript(sessionId, turnIndex=..., detailLevel='compact')"]
-    
-    Choice -->|"Explore recent sessions or filter by role/errors"| ListSess["Call list_sessions(scope='workspace', limit=10)"]
-    
-    Choice -->|"Read dialogue / recent session conversation"| ReadDialogue["Call query_transcript(sessionId, lastTurns=5, detailLevel='compact')"]
-    
-    Choice -->|"Inspect detailed tool calls / errors / thinking"| DeepInspect["Call query_transcript(sessionId, turnIndex=-1, detailLevel='full', include=['executions', 'thinking'])"]
-    
-    Choice -->|"Export full session transcript to Markdown/JSON"| ExportTranscript["Call query_transcript(sessionId, detailLevel='full', output='<path.md>')"]
-    
-    Choice -->|"Trace subagent tree & hierarchy"| RelTree["Call get_session_relationship(sessionId, maxDepth=3)"]
-    
-    Choice -->|"Aggregate subagent execution history"| SubtreeHistory["Call query_transcript(sessionId, includeSubtree=true, detailLevel='compact')"]
-    
-    Choice -->|"Retrieve plans / walkthrough artifacts"| GetArtifacts["Call get_session_artifacts(sessionId, includeSubtree=true)"]
-    
-    Choice -->|"Analyze tool call counts, failures & thrashing"| ToolStats["Call get_tool_usage_stats(limit=30, scope='workspace'|'all', format='markdown')"]
-    
-    Choice -->|"Compare token benchmarks & context sizes"| Benchmarks["Call get_session_benchmarks(sessionIds=['...'])"]
-\`\`\`
-
-### 2-Layer Progressive Disclosure Recipes
-1. **Search Past Solutions & Discover Sessions**:
-   - Call \`search_history(query='...')\` $\\rightarrow$ returns compact 1-line markdown by default (saving 80–90% tokens).
-   - Use session prefix (e.g. \`[105081dd:T2]\` $\\rightarrow$ \`sessionId='105081dd'\`) to query transcript.
-2. **Explore Session Metadata**:
-   - Call \`list_sessions(scope='workspace', limit=10)\` $\\rightarrow$ returns compact 1-line numbered markdown list with turns, steps, and error badges (\`, 1 error\`).
-3. **Read High-Level Dialogue**:
-   - Call \`query_transcript(sessionId, lastTurns=5, detailLevel='compact')\` (saves ~80% tokens compared to full dumps).
-   - To recover verbatim dialogue while keeping 1-line execution summaries, use granular detail: \`detailLevel: { dialogue: "full", executions: "compact" }\` or override \`dialogueDetailLevel: "full"\`.
-4. **Deep-Dive Specific Turn or Errors**:
-   - Call \`query_transcript(sessionId, turnIndex=-1, detailLevel='full')\` to examine full arguments, results, thinking, and file modifications.
-5. **Debug Subagent Swarms**:
-   - Call \`get_session_relationship(sessionId, maxDepth=3)\` to map child/parent links (default: compact Markdown tree; \`format='json'\` with \`detailLevel='compact'|'full'\`, \`output='<path>'\`).
-   - Call \`query_transcript(sessionId, includeSubtree=true, detailLevel='compact')\` to see full chronological timeline across all subagents.
-6. **Analyze Tool Usage & Thrashing**:
-   - Call \`get_tool_usage_stats(format='markdown')\` to view formatted execution counts, failure rates, and detected loop thrashing.
-7. **Inspect Artifacts**:
-   - Call \`get_session_artifacts(sessionId, includeSubtree=true)\` to retrieve plans, walkthroughs, and designs produced by the session and its subagents.
-8. **Export Full Transcript to Disk**:
-   - Call \`query_transcript(sessionId, detailLevel='full', output='<path>/transcript.md')\` to stream unabridged dialogue and executions directly to a Markdown or JSON file with zero token consumption.
-
-### Session ID Prefix Resolution
-- **Prefix Lookup**: All tools accepting \`sessionId\` (\`query_transcript\`, \`get_session_relationship\`, \`get_session_artifacts\`) support short hex prefixes (minimum 6 characters, e.g. \`105081dd\`).
-- The server automatically resolves the prefix to the canonical full UUID.
-
-### Parameter Bounds & Validation
-- \`limit\`: Clamped between 1 and 100 across all tools (defaults: 5 for \`search_history\`, 10 for \`list_sessions\`, 30 for \`get_tool_usage_stats\`).
-- \`maxSnippetChars\`: Clamped between 20 and 500 characters (default: 120) for markdown titles and assistant snippets.
-- \`format\`: \`"markdown"\` / \`"compact"\` (default compact hierarchy or 1-line presentation) or \`"json"\` (structured data).
-- \`detailLevel\`: In JSON mode, \`"compact"\` (default essential projection) or \`"full"\` (unabridged fields).
-- \`fields\` / \`order\`: Optional array or comma-separated string to project specific keys (e.g. \`fields: ["id", "title"]\`).
-- \`output\`: Direct file export path (\`.md\` or \`.json\`) to write large payloads directly to disk without context token consumption.
-
-### Empty State Protocols
-- **Markdown Mode**: Returns human-readable empty messages (e.g. \`"No matching history turns found for \\"<query>\\"."\`, \`"No indexed sessions found."\`, \`"No tool usage data recorded."\`).
-- **JSON Mode**: Returns empty arrays \`[]\` or structured zero-count stats object \`{ summary: { totalCalls: 0, totalErrors: 0, overallFailureRate: 0 }, tools: [], thrashingTools: [] }\`.
-
-### Tool Matrix
-
-| Tool Name | Call this tool when... | DO NOT call when... |
+| Axis | Parameters | Contract |
 | :--- | :--- | :--- |
-| \`search_history\` | Zero-copy turn-level hybrid (FTS5 + Vector BLOB RRF), semantic, or keyword search across sessions (default: compact markdown). | Searching within an already known single session turn (use \`query_transcript\`). |
-| \`list_sessions\` | Finding sessions by \`scope\`, \`adapter\`, \`parentId\` ('root'|'<id>'), \`role\`, \`hasErrors\`, or \`sortBy='active'\` (default: compact markdown). | Reading transcript dialogue or steps (use \`query_transcript\`). |
-| \`query_transcript\` | Reading dialogue, turn slicing (\`turnIndex\`, \`lastTurns\`, \`startTurn\`/\`endTurn\`), \`detailLevel\` ('compact'|'full'|'summary' or granular \`{ dialogue, executions }\`), \`toolFilter\`, \`includeSubtree\`, or exporting full transcript directly to disk via \`output\`. | Searching across all sessions with natural language query (use \`search_history\`). |
-| \`get_session_relationship\` | Exploring parent, ancestors, child subagents hierarchy (default: compact Markdown tree; \`format='json'\` with \`detailLevel='compact'|'full'\`, \`output='<path>'\`). | Querying step content or tool execution results (use \`query_transcript\`). |
-| \`get_tool_usage_stats\` | Retrieving per-tool execution counts, failure rates, average durations, and thrash loops across sessions (\`format='markdown'\` or \`'json'\`). | Inspecting individual tool arguments or results (use \`query_transcript\`). |
-| \`get_session_artifacts\` | Retrieving generated markdown artifacts (walkthroughs, implementation plans, notes) with optional subtree discovery. | Reading raw step logs or tool execution details (use \`query_transcript\`). |
-| \`get_session_benchmarks\` | Comparing token usage, duration, cache hit rates, and peak context size across sessions. | Retrieving actual conversation text or code artifacts. |
-| \`sync_history\` | Force-syncing latest un-indexed session logs from adapters. | Auto-sync is active. |
-| \`chronicle_guide\` | Reviewing usage patterns, decision tree, progressive disclosure recipes, and parameter rules. | Querying actual session data. |
+| **Select** | Flat predicates, \`scope: "all" \\| "workspace"\` (default \`"all"\`), \`timeRange: { start?, end? }\`, \`groupBy\` (\`query_steps\`) | Strict ISO-8601 dates (\`YYYY-MM-DD\`) or datetimes with \`Z\`/offset. Unknown keys and invalid cross-field combinations are rejected. |
+| **Slice** | \`offset\` (\`>= 0\`), \`limit\` (\`>= 1\`, no artificial 100 cap), \`turnIndex\` / \`startTurn\`-\`endTurn\` / \`lastTurns\`, \`startStep\`-\`endStep\`, \`startLine\`-\`endLine\`, literal \`matchText\` | Case-insensitive literal substring matching only (no RegExp). Responses report \`totalCount\` / \`hasMore\` or continuation hints. |
+| **Include / Project** | \`fields\` (\`camelCase\` enum array), \`detailLevel\` (\`"compact" \\| "full"\` preset, or \`{ dialogue?, executions?, thinking?, system? }\` on \`query_transcript\`), \`headingsOnly\`, \`includePayloads\`, \`includeHealth\`, \`includeSubtree\` | Independent toggles; no implicit \`executions -> thinking\` coupling. All JSON keys use \`camelCase\`. |
+| **Budget** | \`maxFieldChars\` (\`>= 0 \\| null\`), \`maxTotalChars\` (\`>= 0 \\| null\`), \`output\` | \`0\` or \`null\` disables inline truncation. Omitting uses each tool's documented compact default. \`output\` writes full payload to disk, bypassing inline limits. |
 
-### Critical Directives
-* **NEVER** use file reading tools on raw log files (\`transcript.jsonl\`, \`state.vscdb\`). ALWAYS use \`chronicle-mcp\` tools.
-* **ALWAYS** delegate file writing to server via \`output\` parameter when processing large log outputs.`;
+### 8 Tools
+
+| Tool | Grain / Use When | Do Not Use When |
+| :--- | :--- | :--- |
+| \`list_sessions\` | Browse or filter sessions (\`view: "sessions"\`, default \`limit: 10\`) or aggregated projects (\`view: "projects"\`). Supports \`sessionIds\`, \`rootId\`, \`parentId\`, \`lifecycleStatus\`, \`filePath\`, \`hasErrors\`, \`includeHealth\`. | Searching turn content (\`search_history\`) or reading dialogue (\`query_transcript\`). |
+| \`search_history\` | Search turns across sessions (\`mode: "hybrid" \\| "semantic" \\| "keyword"\`, default \`"hybrid"\`, \`limit: 5\`). Supports \`expandTop\`, \`expandDetail\`, \`rootId\`, \`onlyRoot\`, \`onlyUserPrompts\` (keyword only). | Searching execution step rows (\`query_steps\`) or reading a known session (\`query_transcript\`). |
+| \`query_steps\` | Filter execution/transcript step rows (\`toolName\`, \`serverName\`, \`status\`, \`kind\`, \`filePath\`, \`exitCode\`, \`nonZeroExitOnly\`, \`minDurationMs\`, \`subagentSessionId\`) and optional \`groupBy\`. Default \`limit: 50\`, \`includePayloads: false\`. | Reading conversational turn narrative (\`query_transcript\`). |
+| \`inspect_session\` | Single-session inspection: \`view: "overview"\` (default metadata + artifact list without bodies), \`"relationship"\` (subagent tree), \`"artifacts"\` (markdown reads with \`headingsOnly\`, \`startLine\`/\`endLine\`, \`matchText\`), or \`"delivery"\` (inbox verification). | Comparing multiple sessions (\`get_session_benchmarks\`) or reading turn transcripts (\`query_transcript\`). |
+| \`query_transcript\` | Read turns and steps from a session or subtree (\`includeSubtree: true\`). Supports \`order: "chronological" \\| "reverse_chronological"\`, \`turnIndex\`, \`startTurn\`/\`endTurn\`, \`lastTurns\`, \`startStep\`/\`endStep\`, \`matchText\`, \`omitEmptyTurns\`, \`includeUndone\`. | Searching across all sessions (\`search_history\`). |
+| \`get_tool_usage_stats\` | Per-tool call counts, failure rates, duration stats, and \`## Thrashing Loops\` markdown table. Default \`format: "markdown"\`, \`limit: 30\`. Supports \`topN\`, \`minCalls\`, \`thrashThreshold\`, \`onlyThrashing\`, \`sortBy\`. | Inspecting individual step rows (\`query_steps\`). |
+| \`get_session_benchmarks\` | Compare duration, tool calls, token provenance, cache efficiency, and errors across sessions or \`groups\`. Supports \`includeSubtree\`, \`includeToolBreakdown\`, \`topTools\`, \`chartOutput\`, \`includeChartPayloads\`. | Reading conversation text (\`query_transcript\`). |
+| \`sync_history\` | Always registered (even when \`autoSyncEnabled=true\`). Incremental sync by default (\`force: false\`). Sole tool with \`outputSchema\` / \`structuredContent\`. | Routine reads when \`autoSyncEnabled=true\`. |
+
+Opt-in fallback: start server with \`--guide-tool\` (or \`CHRONICLE_ENABLE_GUIDE_TOOL=true\`) to expose \`chronicle_guide({ topic? })\` on tool-only hosts.
+
+### 4 MCP Resources
+
+| URI | MIME | Purpose |
+| :--- | :--- | :--- |
+| \`chronicle://guide/{topic}\` | \`text/markdown\` | Workflow guides (\`general\`, \`search\`, \`artifacts\`, \`subagents\`, \`benchmarks\`, \`debug_errors\`, \`all\`). |
+| \`chronicle://status\` | \`application/json\` | Index health, non-sensitive config, and \`authorizedExportRoots\` (omits \`dbPath\`). |
+| \`chronicle://sessions/{sessionId}/artifacts/{filename}\` | \`text/markdown\` | Exact top-level \`.md\` artifact read (\`<= 512 KB\`). Rejects traversal, symlinks, and non-\`.md\` files. |
+| \`chronicle://sessions/{sessionId}/inbox\` | \`application/json\` | Undelivered inbox messages (\`supported: false\` when adapter lacks inbox support). |
+
+### Multi-Tool Workflows
+
+1. **Locate and read past work**: \`search_history(query="...")\` -> note \`[prefix:T<n>]\` -> \`query_transcript(sessionId="<prefix>", turnIndex=<n>, detailLevel="compact")\`.
+2. **Orient in a session**: \`inspect_session(sessionId="<id>")\` (overview lists artifact names, byte sizes, and line counts without dumping bodies) -> drill into \`view="relationship"\`, \`view="artifacts"\`, or \`query_transcript\`.
+3. **Debug failures**: \`get_tool_usage_stats(onlyThrashing=true)\` -> \`query_steps(status="ERROR", toolName="...")\` -> \`query_transcript(sessionId="<id>", turnIndex=<n>, detailLevel={ executions: "error", dialogue: "user" })\`.
+4. **Trace subagents**: \`inspect_session(sessionId="<root>", view="relationship", maxDepth=3)\` -> \`query_transcript(sessionId="<root>", includeSubtree=true, detailLevel="compact")\`.
+5. **Export large payloads**: pass \`output="<workspace>/.scratch/out.md"\` (or \`.json\`) on any of the 7 read tools.
+
+### Defaults & Recovery Rules
+
+- **Format**: \`"markdown"\` (default) or \`"json"\` on all 7 read tools. JSON keys are always \`camelCase\`.
+- **Session IDs**: Accept full IDs or unique prefixes (\`>= 6\` chars matching \`[a-zA-Z0-9_-]{1,128}\`).
+- **Errors**: Returned as structured JSON \`{ error: { code, message, recovery?, details? } }\`:
+  - \`AMBIGUOUS_SESSION_ID\`: Supply a longer prefix or full ID from the listed candidates.
+  - \`SESSION_NOT_FOUND\`: Verify ID via \`list_sessions\` or run \`sync_history\`.
+  - \`INVALID_ARGUMENT\` / \`INVALID_TIME_RANGE\`: Fix unknown keys, invalid bounds, or non-ISO dates (remove legacy aliases).
+  - \`PATH_BLOCKED\` / \`INVALID_OUTPUT_PATH\`: Write inside an authorized root reported by \`chronicle://status\` or \`sync_history.authorizedExportRoots\`, with an extension matching \`format\`.
+  - \`EMBEDDING_UNAVAILABLE\`: Use \`mode: "keyword"\` (or allow \`hybrid\` fallback, which emits \`Warning [EMBEDDING_FALLBACK_TO_KEYWORD]\`).
+- **Never** read raw \`transcript.jsonl\` or \`state.vscdb\` files directly.`;
 }
 
 export function renderSearchGuide(): string {
-  return `## Topic: Historical Search & Turn Slicing
+  return `## Topic: Search, Steps & Transcript Slicing
 
-### Precision Search Recipes
-1. **Find Past Solution by Natural Language**:
+### Search Workflow
+1. **Cross-session turn search (\`search_history\`)**:
    \`\`\`json
    {
-     "query": "how did we resolve SonarCloud duplication in schema",
-     "scope": "workspace",
+     "query": "sqlite schema validation",
      "mode": "hybrid",
-     "limit": 5
+     "scope": "workspace",
+     "limit": 5,
+     "expandTop": 1
    }
    \`\`\`
-   - Returns 1-line compact hits: \`1. [105081dd:T12] (workspace) - "Extracted conversationStepParams schema..."\`
-2. **Inspect Discovered Turn Dialogue**:
+   - Modes: \`"hybrid"\` (default; keyword + semantic), \`"keyword"\` (exact identifiers/error codes; supports \`onlyUserPrompts: true\`), \`"semantic"\` (conceptual similarity).
+   - If embeddings fail in \`hybrid\` mode, the server falls back to keyword search and emits \`Warning [EMBEDDING_FALLBACK_TO_KEYWORD]\`.
+   - Use \`maxFieldChars: 0\` (or \`null\`) to fetch untruncated \`userPrompt\` and \`assistantResponse\` text for winning rows.
+   - Use \`detailLevel: "full"\` or explicit \`fields\` array (e.g. \`["sessionId", "turnIndex", "score", "snippet"]\`) in JSON mode.
+2. **Cross-session step search (\`query_steps\`)**:
+   \`\`\`json
+   {
+     "status": "ERROR",
+     "serverName": "patchitright",
+     "filePath": "src/index.ts",
+     "groupBy": "tool",
+     "includePayloads": false
+   }
+   \`\`\`
+   - Payloads are omitted by default (\`includePayloads: false\`). Set \`includePayloads: true\` only when inspecting \`input\`/\`output\`/\`error\` bodies.
+   - \`groupBy\`: \`"none"\` (default), \`"file"\`, \`"tool"\`, \`"session"\`, or \`"status"\`.
+   - Filter by \`exitCode\`, \`nonZeroExitOnly\`, \`minDurationMs\`, \`subagentSessionId\`, \`kind\`, \`category\`, \`includeUndone\`, and \`timeRange: { start, end }\`.
+3. **Read and slice a session (\`query_transcript\`)**:
    \`\`\`json
    {
      "sessionId": "105081dd",
-     "turnIndex": 12,
-     "detailLevel": "compact"
+     "startTurn": 5,
+     "endTurn": 10,
+     "startStep": 0,
+     "endStep": 20,
+     "detailLevel": {
+       "dialogue": "both",
+       "executions": "error",
+       "thinking": false,
+       "system": false
+     },
+     "matchText": "SQLITE_BUSY",
+     "omitEmptyTurns": true,
+     "order": "chronological"
    }
    \`\`\`
-3. **Export Full Transcript to Disk (Zero Context Tokens)**:
+   - Turn slicing: \`turnIndex\` (supports negative indices like \`-1\`), \`startTurn\`/\`endTurn\` (non-zero ints), or \`lastTurns\`.
+   - Step slicing: \`stepIndex\` or \`startStep\`/\`endStep\` (0-indexed).
+   - \`detailLevel\`: \`"compact"\` (default), \`"full"\`, or granular \`{ dialogue?: "off"|"user"|"assistant"|"both", executions?: "off"|"summary"|"args"|"result"|"error"|"both", thinking?: boolean, system?: boolean }\`. At least one component must stay enabled.
+   - \`order\`: \`"chronological"\` (default) or \`"reverse_chronological"\`.
+   - \`matchText\`: case-insensitive literal substring filter inside selected turns (no RegExp).
+4. **Export full transcript to disk**:
    \`\`\`json
    {
      "sessionId": "105081dd",
      "detailLevel": "full",
-     "output": "C:/path/to/transcript.md",
+     "output": "<workspace>/.scratch/full_transcript.md",
      "includeSubtree": true
    }
    \`\`\`
-   - Writes unabridged session conversation, tool calls, and subagent timeline directly to disk.
 
-### Search Modes
-- \`mode: "hybrid"\` (Default): Combines FTS5 full-text keyword ranking with vector BLOB cosine similarity using Reciprocal Rank Fusion (RRF). Best for natural language questions and multi-term topics.
-- \`mode: "keyword"\`: Pure FTS5 exact token matching. Best for exact function names, error codes, identifiers, or exact filepaths (e.g. \`"searchHistory"\`, \`"SQLITE_BUSY"\`).
-- \`mode: "semantic"\`: Pure embedding vector similarity. Best for conceptual similarity where exact keywords may differ.
-
-### Slicing & Detail Level Control
-- **Negative Turn Slicing**:
-  - \`turnIndex: -1\`: Slices the very latest conversation turn.
-  - \`turnIndex: -2\`: Slices the penultimate turn.
-- **Turn Ranges**:
-  - \`startTurn: 5, endTurn: 10\`: Slices turns 5 through 10 (inclusive).
-  - \`lastTurns: 3\`: Slices the last 3 conversation turns.
-- **Detail Levels in \`query_transcript\`**:
-  - \`detailLevel: "compact"\` (Default): Shows turn sequence, truncated prompt/response preview, and 1-line execution summaries. Consumes minimal context (~80% token savings).
-  - \`detailLevel: "summary"\`: High-level conversational dialogue only (omits execution steps).
-  - \`detailLevel: "full"\`: Unabridged dialogue, tool arguments, execution outputs, thinking blocks, and delivery verifications. Use for deep debugging of specific steps.
-  - **Granular Detail Object**: Configure per-category detail level independently:
-    \`\`\`json
-    {
-      "detailLevel": {
-        "dialogue": "full",
-        "executions": "compact"
-      },
-      "lastTurns": 3
-    }
-    \`\`\`
-  - **Explicit Category Overrides**: Alternatively, specify top-level overrides such as \`dialogueDetailLevel: "full"\` alongside base \`detailLevel: "compact"\`.
-- **Direct File Export with \`output\`**:
-  - \`output: "<path>.md"\` or \`output: "<path>.json"\`: Writes transcript directly to disk without context token consumption. Set \`includeSubtree: true\` to aggregate all descendant subagents.
-
-### Field Projection & JSON Mode
-When structured JSON output is required:
-\`\`\`json
-{
-  "format": "json",
-  "detailLevel": "compact",
-  "fields": ["id", "title", "totalTurns", "errorCount"]
-}
-\`\`\``;
+### Recovery & Budget Hints
+- Inline budgets (\`maxFieldChars\`, \`maxTotalChars\`) accept \`0\` or \`null\` for unlimited output. When truncated, responses include omitted counts and a continuation hint.
+- Unknown \`sessionId\` returns \`SESSION_NOT_FOUND\`; colliding prefixes return \`AMBIGUOUS_SESSION_ID\` with up to 5 candidates.
+- \`onlyUserPrompts: true\` requires \`mode: "keyword"\`. \`onlyRoot\` and \`onlySubagents\` are mutually exclusive.`;
 }
 
 export function renderArtifactsGuide(): string {
   return `## Topic: Artifact Discovery & Direct Disk Export
 
-### Artifact Retrieval Recipes
-1. **List Artifacts in Root Session**:
+### Artifact Retrieval Workflow (\`inspect_session\`)
+1. **Metadata overview (default, no bodies)**:
    \`\`\`json
    {
      "sessionId": "105081dd"
    }
    \`\`\`
-2. **Retrieve Artifacts Across Full Subagent Swarm**:
+   - Lists discovered markdown artifacts (merged from index and live disk) with status, byte size, and line count.
+2. **Read headings or sliced lines (safe for \`>512 KB\` files)**:
    \`\`\`json
    {
      "sessionId": "105081dd",
-     "includeSubtree": true,
-     "artifactName": "PRD"
+     "view": "artifacts",
+     "artifactName": "PRD",
+     "headingsOnly": true,
+     "includeSubtree": true
    }
    \`\`\`
+   \`\`\`json
+   {
+     "sessionId": "105081dd",
+     "view": "artifacts",
+     "artifactName": "implementation_plan.md",
+     "startLine": 1,
+     "endLine": 120,
+     "matchText": "Acceptance Criteria"
+   }
+   \`\`\`
+   - Files larger than \`512 KB\` refuse unbounded inline reads and \`chronicle://sessions/{sessionId}/artifacts/{filename}\` reads. Pass \`startLine\`/\`endLine\`, \`headingsOnly: true\`, \`matchText\`, \`maxTotalChars\`, or \`output\`.
+3. **Single-file MCP resource**:
+   - \`chronicle://sessions/{sessionId}/artifacts/{filename}\` reads exact top-level \`.md\` files up to \`512 KB\`.
 
-### Direct Disk Export & Path Traversal Security
-When exporting large markdown summaries, full benchmark dumps, or multi-turn transcripts, use the \`output\` parameter:
+### Direct Disk Export & Path Security
 \`\`\`json
 {
   "sessionId": "105081dd",
@@ -274,24 +258,40 @@ When exporting large markdown summaries, full benchmark dumps, or multi-turn tra
   "output": "<workspace>/.scratch/full_transcript.md"
 }
 \`\`\`
-- **Zero Context Pollution**: Writes output directly to disk and returns a markdown link.
-- **Path Security**: Validates symlink-safe containment (\`fs.realpathSync\`) within narrowed authorized roots (workspace root, OS temp directory, and explicitly configured export/brain directories; unrestricted Home/AppData roots and Chronicle's database directory are excluded). Traversal and symlink escape attempts outside authorized roots are rejected.
-- **Supported Tools**: Direct disk export via \`output\` is supported on \`query_transcript\` (for session/subagent transcripts), \`get_session_relationship\` (for subagent hierarchy trees), and \`get_session_benchmarks\` (for benchmark summaries).`;
+- **All 7 read tools support \`output\`**: \`list_sessions\`, \`search_history\`, \`query_steps\`, \`inspect_session\`, \`query_transcript\`, \`get_tool_usage_stats\`, and \`get_session_benchmarks\`.
+- **Extension alignment**: \`format: "markdown"\` requires \`.md\` or \`.txt\`; \`format: "json"\` requires \`.json\`; HTML charts require \`.html\` or \`.htm\`. Trailing path separator or existing directory writes a default filename inside that directory.
+- **Containment**: Enforces symlink-safe containment (\`fs.realpathSync\`) within authorized roots (workspace \`cwd\`, OS temp dir, \`CHRONICLE_EXPORT_DIR\`, and adapter brain dirs), excluding Chronicle's DB directory. Inspect authorized roots via \`chronicle://status\` or \`sync_history.authorizedExportRoots\`.
+- **Artifact guards**: Enforces \`SAFE_SESSION_ID_RE\`, rejects symlinks on session dir/intermediate segments/target files, and allows top-level \`.md\` files only.`;
 }
 
 export function renderSubagentsGuide(): string {
-  return `## Topic: Subagent Swarms & Multi-Agent Timelines
+  return `## Topic: Subagent Swarms & Delivery Inspection
 
-### Swarm Tracing Recipes
-1. **Inspect Swarm Hierarchy & Topology**:
+### Swarm Tracing Workflow
+1. **Inspect relationship tree (\`inspect_session\`, \`view: "relationship"\`)**:
    \`\`\`json
    {
      "sessionId": "105081dd",
-     "maxDepth": 3
+     "view": "relationship",
+     "maxDepth": 3,
+     "includeAncestors": true,
+     "includeMandate": false,
+     "format": "markdown"
    }
    \`\`\`
-   - Returns root ID, parent ID, subagent roles, conversation IDs, and deduplicated child hierarchy (use \`includeMandate: true\` if initial prompt mandate is needed).
-2. **Aggregated Multi-Agent Chronological Timeline**:
+   - Set \`format: "json"\` with \`detailLevel: "compact"\` (IDs only) or \`detailLevel: "full"\` (full node metadata, lifecycle, and optional inbox).
+2. **Check inbox delivery (\`inspect_session\`, \`view: "delivery"\`)**:
+   \`\`\`json
+   {
+     "sessionId": "105081dd",
+     "view": "delivery",
+     "messageId": "msg-123",
+     "senderId": "root-id"
+   }
+   \`\`\`
+   - Adapters without inbox support emit \`Warning [DELIVERY_UNVERIFIED]\` and \`supported: false\` (never fabricated \`isDelivered: true\`).
+   - Resource equivalent: \`chronicle://sessions/{sessionId}/inbox\`.
+3. **Read merged multi-agent timeline (\`query_transcript\`)**:
    \`\`\`json
    {
      "sessionId": "105081dd",
@@ -299,89 +299,104 @@ export function renderSubagentsGuide(): string {
      "detailLevel": "compact"
    }
    \`\`\`
-   - Merges turns from parent and all child subagents chronologically with sender attribution tags (\`[Parent]\`, \`[Subagent: Reviewer #1]\`).
+4. **Filter sessions by hierarchy (\`list_sessions\`)**:
+   - Filter by \`rootId\`, \`parentId\` (ID or \`"root"\`), or \`onlySubagents: true\`.
 
-### Subagent Hierarchy Topology
-- **Parent ID**: Identifies the direct delegating session.
-- **Root ID**: Identifies the top-level root session of the entire swarm.
-- **Depth Level**: 0 for root, 1 for direct child subagents, 2 for nested subagents.
-- **Initial Prompt & Final Output**: Captures delegation intent and final outcome without loading intermediate step logs.`;
+### Lifecycle States
+- \`completed\`, \`interrupted_mid_turn\`, \`in_flight\`, \`orphaned\` (filterable via \`list_sessions.lifecycleStatus\`).`;
 }
 
 export function renderBenchmarksGuide(): string {
   return `## Topic: Performance & Token Benchmarking
 
-### Multi-Variant A/B/C Benchmarking Recipes
-1. **Compare Specific Sessions**:
-   \`\`\`json
-   {
-     "sessionIds": ["faf17406", "a65e04da", "f4c86ed6"]
-   }
-   \`\`\`
-2. **Grouped A/B/C Multi-Variant Comparison**:
-   \`\`\`json
-   {
-     "sessionIds": ["faf17406", "a65e04da", "f4c86ed6"],
-     "groups": [
-       { "name": "Variant A (MCP v2.0)", "sessionIds": ["faf17406"] },
-       { "name": "Variant B (Custom Scripts)", "sessionIds": ["a65e04da"] },
-       { "name": "Variant C (Markdown Only)", "sessionIds": ["f4c86ed6"] }
-     ],
-     "linechart_output": "C:/path/to/benchmark_chart.html"
-   }
-   \`\`\`
+### Multi-Session & Grouped Comparison (\`get_session_benchmarks\`)
+\`\`\`json
+{
+  "sessionIds": ["faf17406", "a65e04da", "f4c86ed6"],
+  "groups": [
+    { "name": "Variant A", "sessionIds": ["faf17406"] },
+    { "name": "Variant B", "sessionIds": ["a65e04da"] }
+  ],
+  "includeSubtree": true,
+  "includeToolBreakdown": true,
+  "topTools": 5,
+  "format": "markdown",
+  "chartOutput": "<workspace>/.scratch/benchmark_chart.html",
+  "includeChartPayloads": false
+}
+\`\`\`
+- \`chartOutput\` validates target extension (\`.html\`, \`.htm\`, extensionless base path, or directory ending with separator) and export root containment before writing. Write failures return \`isError: true\`.
+- \`includeChartPayloads\` defaults to \`false\` (metadata/previews only) to keep HTML charts small.
+- \`missingSessionIds\` reports unresolved IDs explicitly with \`Warning [MISSING_SESSIONS_SKIPPED]\`.
+- Mixed exact and estimated token provenance emits \`Warning [MIXED_TOKEN_SOURCES]\`.
+- Use \`fields\` array (e.g. \`["sessionId", "durationMs", "totalTokens", "costSavingsPercent", "errorCount"]\`) for JSON projection.
 
 ### Metrics Dictionary
-- **Steps**: Total planner and execution steps taken by the agent.
-- **Tool Calls**: Count of discrete tool executions.
-- **Duration (s)**: Wall-clock execution time in seconds.
-- **Cumulative Input Tokens**: Sum of all prompt input tokens across every turn.
-- **Cache Hit %**: Prompt prefix caching efficiency (higher is better).
-- **Cost Saved %**: Estimated dollar savings from prompt caching.
-- **Peak Context Window**: Maximum token size reached by conversation context.
-- **Output Tokens**: Total tokens generated in responses and tool calls.`;
+- **totalTurns / totalSteps / toolCount / errorCount**: Conversation and execution counts.
+- **durationMs**: Wall-clock execution duration in milliseconds.
+- **totalTokens / inputTokens / outputTokens**: Token usage (exact server values when recorded, BPE estimate fallback).
+- **cacheHitTokens / cacheMissTokens / costSavingsPercent**: Prompt prefix caching metrics.
+- **cacheWriteTokens / thinkingTokens / undoneStepCount / checkpointStepIndices**: Extended step telemetry when available.
+- **tokenSource**: Provenance indicator distinguishing exact vs estimated metrics.`;
 }
 
 export function renderDebugErrorsGuide(): string {
   return `## Topic: Error Diagnosis & Thrashing Detection
 
-### Tool Error Diagnosis Recipes
-1. **Global Tool Health & Thrashing Audit**:
+### Tool Error Diagnosis Workflow
+1. **Audit tool health & thrashing loops (\`get_tool_usage_stats\`)**:
    \`\`\`json
    {
      "format": "markdown",
-     "limit": 30
+     "limit": 30,
+     "topN": 10,
+     "thrashThreshold": 3,
+     "onlyThrashing": false,
+     "sortBy": "errors"
    }
    \`\`\`
-   - Tool: \`get_tool_usage_stats\`
-   - Renders failure rates, error counts, average duration, and identifies active loop thrashing.
-2. **Filter Sessions with Errors**:
+   - Defaults to \`format: "markdown"\` and renders both the aggregate table and \`## Thrashing Loops\` (showing session ID, turn index, consecutive failures, and latest untruncated sample error subject to \`maxFieldChars\`).
+   - Supports \`sessionIds\`, \`includeSubtree\`, \`adapter\`, \`serverName\`, \`toolName\`, \`minCalls\`, \`timeRange\`, and \`output\`.
+2. **Filter sessions with errors (\`list_sessions\`)**:
    \`\`\`json
    {
      "scope": "workspace",
      "hasErrors": true,
+     "lifecycleStatus": "interrupted_mid_turn",
      "limit": 10
    }
    \`\`\`
-   - Tool: \`list_sessions\`
-3. **Deep-Dive Failed Step Executions**:
+3. **Query failed step rows (\`query_steps\`)**:
+   \`\`\`json
+   {
+     "status": "ERROR",
+     "nonZeroExitOnly": true,
+     "includePayloads": true,
+     "maxFieldChars": 500
+   }
+   \`\`\`
+   - Use \`serverName: "native"\` to match native tool steps (including \`NULL\` server names).
+4. **Inspect full failure context (\`query_transcript\`)**:
    \`\`\`json
    {
      "sessionId": "105081dd",
-     "toolFilter": { "status": "ERROR" },
-     "include": ["executions"]
+     "status": "ERROR",
+     "detailLevel": {
+       "dialogue": "user",
+       "executions": "error",
+       "thinking": false,
+       "system": false
+     }
    }
    \`\`\`
-   - Tool: \`query_transcript\`
-   - Returns only the failed tool executions and error stack traces.
 
-### Thrashing Loop Detection
-- **Composite Key**: Monitored via \`\${serverName}::\${toolName}\`.
-- **Thrashing Threshold**: $\\ge 3$ consecutive errors or repeated identical failures trigger thrashing alerts in \`get_tool_usage_stats\`.
-- **Structured Stderr Observability**: Unhandled tool exceptions log structured JSON error records with stack traces to \`process.stderr\`.`;
+### Error & Recovery Reference
+- **Composite key**: Thrashing loops group by \`\${serverName}::\${toolName}\` with configurable \`thrashThreshold\` (default \`3\`).
+- **Sync recovery**: Run \`sync_history({ force: false })\` for incremental catch-up or \`sync_history({ force: true })\` to bypass stat caching. Inspect \`sync_history.warnings\` (\`SYNC_SKIPPED_COOLDOWN\`, \`SYNC_CANCELLED\`, \`SYNC_PARTIAL_FAILURE\`).
+- **Observability**: Unhandled tool and resource exceptions log structured JSON records with redacted paths to \`process.stderr\`.`;
 }
 
-export function handleChronicleGuide(args?: ChronicleGuideArgs): any {
+export function handleChronicleGuide(args?: ChronicleGuideArgs): { content: Array<{ type: "text"; text: string }> } {
   const { validTopics, invalidTopics } = normalizeTopics(args);
 
   const topicRenderers: Record<ChronicleGuideTopic, () => string> = {
@@ -396,7 +411,6 @@ export function handleChronicleGuide(args?: ChronicleGuideArgs): any {
   const renderedSections = validTopics.map((topic) => topicRenderers[topic]());
   let fullContent = renderedSections.join("\n\n---\n\n");
 
-  // Prepend diagnostic note banner if invalid topics were supplied
   if (invalidTopics.length > 0) {
     const invalidList = invalidTopics.join(", ");
     const isSingleGeneralDefault =
@@ -410,11 +424,10 @@ export function handleChronicleGuide(args?: ChronicleGuideArgs): any {
     }
   }
 
-  // Append discoverability footer
   fullContent = `${fullContent}\n\n${DISCOVERABILITY_FOOTER}`;
 
   const guideResponse = {
-    version: "2.0.0",
+    version: readPackageVersion(),
     content: fullContent,
   };
 
