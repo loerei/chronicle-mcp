@@ -8,7 +8,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { ProgressNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
 import type { DiscoverSessionsOptions, HistoryAdapter, SessionData, StepData, TurnData } from "../adapters/types.js";
-import { loadConfig } from "../config.js";
+import { loadConfig, readPackageVersion } from "../config.js";
 import { SqliteHistoryStore } from "../db.js";
 import type { EmbeddingClient } from "../embeddings.js";
 import { createChronicleServer } from "../index.js";
@@ -284,10 +284,33 @@ describe("MCP Protocol Wire Contract v3 (InMemoryTransport)", () => {
   it("lists all 8 v3 tools, instructions, and 4 MCP resources with strict schemas and annotations", async () => {
     const instructions = client.getInstructions();
     assert.ok(instructions && instructions.length > 0);
+    assert.ok(
+      Buffer.byteLength(instructions, "utf-8") <= 600,
+      `Expected concise instructions <= 600 B, got ${Buffer.byteLength(instructions, "utf-8")} B`,
+    );
     assert.ok(instructions.includes("chronicle://guide/{topic}"));
     assert.ok(instructions.includes("autoSyncEnabled=true"));
 
     const { tools } = await client.listTools();
+    const rawToolsJson = JSON.stringify(tools);
+    const toolsBytes = Buffer.byteLength(rawToolsJson, "utf-8");
+    const baselineBytes = 16_090;
+    const maxBytes = 16_500;
+    console.info(
+      `[tools/list budget] measured=${toolsBytes} B, limit=${maxBytes} B, v2_baseline=${baselineBytes} B, pre_strip=17933 B`,
+    );
+    assert.strictEqual(
+      rawToolsJson.includes("9007199254740991"),
+      false,
+      "Serialized tools/list must not include Zod safe-int sentinel bounds",
+    );
+    assert.strictEqual(
+      rawToolsJson.includes('"$schema"'),
+      false,
+      'Serialized tools/list must not include "$schema" URIs',
+    );
+    assert.ok(toolsBytes <= maxBytes, `Expected tools/list serialized byte size <= ${maxBytes} B, got ${toolsBytes} B`);
+
     const names = tools.map((t) => t.name).sort((a, b) => a.localeCompare(b));
 
     assert.deepStrictEqual(names, [
@@ -314,6 +337,11 @@ describe("MCP Protocol Wire Contract v3 (InMemoryTransport)", () => {
 
     for (const tool of tools) {
       assert.strictEqual(tool.inputSchema.type, "object");
+      assert.strictEqual(
+        tool.inputSchema.additionalProperties,
+        false,
+        `Tool ${tool.name} inputSchema must set additionalProperties: false`,
+      );
       assert.ok(tool.inputSchema.properties, `Tool ${tool.name} must define inputSchema.properties`);
       assert.ok(tool.annotations, `Tool ${tool.name} must declare ToolAnnotations`);
       assert.strictEqual(tool.annotations.idempotentHint, true);
@@ -340,10 +368,16 @@ describe("MCP Protocol Wire Contract v3 (InMemoryTransport)", () => {
   });
 
   it("reads chronicle://guide/{topic}, chronicle://status (without dbPath), inbox, and exact artifact resources", async () => {
+    const expectedVersion = readPackageVersion();
+    const guideGeneralRes = await client.readResource({ uri: "chronicle://guide/general" });
+    const guideGeneralFirst = guideGeneralRes.contents[0] as { mimeType?: string; text?: string };
+    assert.strictEqual(guideGeneralFirst.mimeType, "text/markdown");
+    assert.ok(guideGeneralFirst.text?.includes(`### chronicle-mcp (v${expectedVersion})`));
+
     const guideRes = await client.readResource({ uri: "chronicle://guide/search" });
     const guideFirst = guideRes.contents[0] as { mimeType?: string; text?: string };
     assert.strictEqual(guideFirst.mimeType, "text/markdown");
-    assert.ok(guideFirst.text?.includes("## Topic: Historical Search & Turn Slicing"));
+    assert.ok(guideFirst.text?.includes("## Topic: Search, Steps & Transcript Slicing"));
 
     const statusRes = await client.readResource({ uri: "chronicle://status" });
     const statusText = (statusRes.contents[0] as { text: string }).text;
@@ -854,5 +888,345 @@ describe("MCP Protocol Wire Contract v3 (InMemoryTransport)", () => {
       await autoSyncServer.close();
       localStore.close();
     }
+  });
+
+  it("matches dynamic package.json version on both chronicle://guide/{topic} and opt-in chronicle_guide tool", async () => {
+    const expectedVersion = readPackageVersion();
+    const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
+    const guideServer = createChronicleServer(loadConfig(["--guide-tool"], {}), {
+      store,
+      adapters: [stubAdapter],
+      embeddingClient: new MockEmbeddingClient(),
+      closeStore: () => {},
+    });
+    const guideClient = new Client({ name: "guide-version-client", version: "1.0.0" });
+    await guideServer.connect(sTrans);
+    await guideClient.connect(cTrans);
+    try {
+      const resourceRes = await guideClient.readResource({ uri: "chronicle://guide/general" });
+      const resourceText = (resourceRes.contents[0] as { text: string }).text;
+      assert.ok(resourceText.includes(`### chronicle-mcp (v${expectedVersion})`));
+
+      const toolRes = await guideClient.callTool({ name: "chronicle_guide", arguments: { topic: "general" } });
+      assert.ok(!toolRes.isError);
+      const parsed = JSON.parse(extractFirstText(toolRes)) as { version: string; content: string };
+      assert.strictEqual(parsed.version, expectedVersion);
+      assert.ok(parsed.content.includes(`### chronicle-mcp (v${expectedVersion})`));
+    } finally {
+      await guideClient.close();
+      await guideServer.close();
+    }
+  });
+
+  it("rejects legacy aliases, invalid cross-field flags, and unknown keys end-to-end", async () => {
+    const rejectedCalls: Array<{ name: string; args: Record<string, unknown>; label: string }> = [
+      { name: "list_sessions", args: { order: ["id"] }, label: "order alias on list_sessions" },
+      {
+        name: "search_history",
+        args: { query: "storage", order: ["sessionId"] },
+        label: "order alias on search_history",
+      },
+      {
+        name: "query_transcript",
+        args: { sessionId: "contract-root-1", order: ["turnIndex"] },
+        label: "array order alias on query_transcript",
+      },
+      {
+        name: "query_transcript",
+        args: { sessionId: "contract-root-1", dialogueDetailLevel: "full" },
+        label: "dialogueDetailLevel alias",
+      },
+      {
+        name: "get_session_benchmarks",
+        args: { sessionIds: ["contract-root-1"], linechart_output: "out.html" },
+        label: "linechart_output alias",
+      },
+      {
+        name: "search_history",
+        args: { query: "storage", filter: { hasErrors: true } },
+        label: "nested filter on search_history",
+      },
+      {
+        name: "query_transcript",
+        args: { sessionId: "contract-root-1", toolFilter: { status: "ERROR" } },
+        label: "nested toolFilter on query_transcript",
+      },
+      {
+        name: "search_history",
+        args: { query: "storage", mode: "hybrid", onlyUserPrompts: true },
+        label: "onlyUserPrompts in hybrid mode",
+      },
+      {
+        name: "search_history",
+        args: { query: "storage", mode: "semantic", onlyUserPrompts: true },
+        label: "onlyUserPrompts in semantic mode",
+      },
+      {
+        name: "search_history",
+        args: { query: "storage", onlyRoot: true, onlySubagents: true },
+        label: "conflicting onlyRoot + onlySubagents",
+      },
+      { name: "list_sessions", args: { unknownFlag: true }, label: "unknown key on list_sessions" },
+      { name: "list_sessions", args: { offset: 1e20 }, label: "unsafe integer offset (>MAX_SAFE_INTEGER)" },
+      { name: "query_steps", args: { unknownFlag: true }, label: "unknown key on query_steps" },
+      {
+        name: "inspect_session",
+        args: { sessionId: "contract-root-1", unknownFlag: true },
+        label: "unknown key on inspect_session",
+      },
+      { name: "get_tool_usage_stats", args: { unknownFlag: true }, label: "unknown key on get_tool_usage_stats" },
+    ];
+
+    for (const tc of rejectedCalls) {
+      const res = await client.callTool({ name: tc.name, arguments: tc.args });
+      assert.strictEqual(res.isError, true, `Expected rejection for ${tc.label}`);
+    }
+  });
+
+  it("enforces pure-retriever end-to-end contracts across all 8 tools", async () => {
+    // Seed ambiguous prefix sessions, long prompt (>500 chars), multi-line >512 KB artifact, and thrashing loop
+    const longPrompt = `LONGPROMPT_START_${"P".repeat(620)}_LONGPROMPT_END`;
+    const longResponse = `LONGRESP_START_${"R".repeat(320)}_LONGRESP_END`;
+    store.saveSession(
+      {
+        id: "ambig01-alpha",
+        adapter: "antigravity",
+        title: "Ambiguous Alpha",
+        projectPath: "d:/projects/pure-v3",
+        createdAt: 10000,
+        lastActiveAt: 12000,
+        firstPrompt: longPrompt,
+      },
+      [
+        {
+          turnIndex: 1,
+          userPrompt: longPrompt,
+          assistantResponse: longResponse,
+          turnText: `${longPrompt} ${longResponse}`,
+          inputTokens: 300,
+          outputTokens: 150,
+          toolCount: 3,
+          errorCount: 3,
+          createdAt: 11000,
+        },
+      ],
+      [
+        {
+          stepIndex: 0,
+          turnIndex: 1,
+          stepOrder: 1,
+          category: "execution",
+          kind: "mcp",
+          toolName: "flaky_tool",
+          serverName: "srv_a",
+          toolArgs: '{"attempt":1}',
+          status: "ERROR",
+          errorMessage: "NEEDLE_ERR_1 first failure",
+          toolDurationMs: 20,
+          createdAt: 11100,
+        },
+        {
+          stepIndex: 1,
+          turnIndex: 1,
+          stepOrder: 2,
+          category: "execution",
+          kind: "mcp",
+          toolName: "flaky_tool",
+          serverName: "srv_a",
+          toolArgs: '{"attempt":2}',
+          status: "ERROR",
+          errorMessage: "NEEDLE_ERR_2 second failure",
+          toolDurationMs: 25,
+          createdAt: 11200,
+        },
+        {
+          stepIndex: 2,
+          turnIndex: 1,
+          stepOrder: 3,
+          category: "execution",
+          kind: "mcp",
+          toolName: "flaky_tool",
+          serverName: "srv_a",
+          toolArgs: '{"attempt":3}',
+          status: "ERROR",
+          errorMessage: "NEEDLE_ERR_3 latest failure",
+          toolDurationMs: 30,
+          createdAt: 11300,
+        },
+      ],
+    );
+    store.saveSession(
+      {
+        id: "ambig01-beta",
+        adapter: "antigravity",
+        title: "Ambiguous Beta",
+        projectPath: "d:/projects/pure-v3",
+        createdAt: 10001,
+        lastActiveAt: 12001,
+        firstPrompt: "Beta prompt",
+      },
+      [
+        {
+          turnIndex: 1,
+          userPrompt: "Beta prompt",
+          assistantResponse: "Beta response",
+          turnText: "Beta prompt Beta response",
+          createdAt: 11001,
+        },
+      ],
+      [],
+    );
+
+    // Write >512 KB line-delimited markdown artifact for contract-root-1
+    const bigLines: string[] = [];
+    for (let i = 1; i <= 6000; i++) {
+      bigLines.push(`Line ${i}: ${"x".repeat(90)}`);
+    }
+    fs.writeFileSync(path.join(brainDir, "contract-root-1", "big_lines.md"), bigLines.join("\n"), "utf-8");
+
+    // 1. AMBIGUOUS_SESSION_ID & SESSION_NOT_FOUND
+    const ambigErr = parseErrorEnvelope(
+      await client.callTool({ name: "inspect_session", arguments: { sessionId: "ambig01" } }),
+    );
+    assert.strictEqual(ambigErr.code, "AMBIGUOUS_SESSION_ID");
+    assert.ok(ambigErr.message.includes("ambig01-alpha"));
+    assert.ok(ambigErr.message.includes("ambig01-beta"));
+
+    const notFoundErr = parseErrorEnvelope(
+      await client.callTool({ name: "inspect_session", arguments: { sessionId: "does-not-exist-999" } }),
+    );
+    assert.strictEqual(notFoundErr.code, "SESSION_NOT_FOUND");
+
+    // 2. maxFieldChars=0 unlimited retrieval in search_history & query_transcript
+    const searchUnlimited = await client.callTool({
+      name: "search_history",
+      arguments: {
+        query: "LONGPROMPT_START",
+        mode: "keyword",
+        maxFieldChars: 0,
+        format: "json",
+        detailLevel: "full",
+      },
+    });
+    assert.ok(!searchUnlimited.isError);
+    const searchHits = JSON.parse(extractFirstText(searchUnlimited)) as {
+      results: Array<{ matchedUserPrompt: string; matchedAssistantSnippet: string }>;
+    };
+    assert.strictEqual(searchHits.results.length, 1);
+    assert.ok(searchHits.results[0].matchedUserPrompt.includes("_LONGPROMPT_END"));
+    assert.ok(searchHits.results[0].matchedAssistantSnippet.includes("_LONGRESP_END"));
+
+    const trUnlimited = await client.callTool({
+      name: "query_transcript",
+      arguments: {
+        sessionId: "ambig01-alpha",
+        turnIndex: 1,
+        detailLevel: { dialogue: "both", executions: "error", thinking: false, system: false },
+        maxFieldChars: 0,
+      },
+    });
+    const trUnlimitedText = extractFirstText(trUnlimited);
+    assert.ok(trUnlimitedText.includes("_LONGPROMPT_END"));
+    assert.ok(trUnlimitedText.includes("_LONGRESP_END"));
+
+    // 3. maxTotalChars continuation hint
+    const budgetedList = await client.callTool({
+      name: "list_sessions",
+      arguments: { limit: 10, maxTotalChars: 80 },
+    });
+    const budgetedText = extractFirstText(budgetedList);
+    assert.ok(budgetedText.includes("truncated") || budgetedText.includes("omitted"));
+
+    // 4. query_steps + groupBy
+    const groupedSteps = await client.callTool({
+      name: "query_steps",
+      arguments: { sessionIds: ["ambig01-alpha"], groupBy: "tool", format: "json" },
+    });
+    const groupedPayload = JSON.parse(extractFirstText(groupedSteps)) as {
+      groups?: Array<{ key: string; count: number }>;
+    };
+    assert.ok(Array.isArray(groupedPayload.groups));
+    assert.ok(groupedPayload.groups.some((g) => g.key === "srv_a::flaky_tool" && g.count === 3));
+
+    // 5. inspect_session all 4 views including >512 KB artifact line slicing
+    for (const view of ["overview", "relationship", "artifacts", "delivery"] as const) {
+      const viewRes = await client.callTool({
+        name: "inspect_session",
+        arguments: {
+          sessionId: "contract-root-1",
+          view,
+          ...(view === "artifacts" ? { artifactName: "big_lines.md", startLine: 5, endLine: 7 } : {}),
+        },
+      });
+      assert.ok(!viewRes.isError, `inspect_session view=${view} should succeed`);
+      const text = extractFirstText(viewRes);
+      if (view === "artifacts") {
+        assert.ok(text.includes("Line 5:"));
+        assert.ok(text.includes("Line 7:"));
+        assert.strictEqual(text.includes("Line 20:"), false);
+      }
+    }
+
+    // 6. query_transcript dialogue/executions/startStep/endStep/matchText
+    const slicedTr = await client.callTool({
+      name: "query_transcript",
+      arguments: {
+        sessionId: "ambig01-alpha",
+        turnIndex: 1,
+        startStep: 1,
+        endStep: 2,
+        matchText: "needle_err_2",
+        detailLevel: { dialogue: "off", executions: "error", thinking: false, system: false },
+      },
+    });
+    assert.ok(!slicedTr.isError);
+    const slicedText = extractFirstText(slicedTr);
+    assert.ok(slicedText.includes("NEEDLE_ERR_2"));
+    assert.strictEqual(slicedText.includes("NEEDLE_ERR_1"), false);
+    assert.strictEqual(slicedText.includes("LONGPROMPT_START"), false);
+
+    // 7. get_tool_usage_stats markdown ## Thrashing Loops + topN
+    const statsRes = await client.callTool({
+      name: "get_tool_usage_stats",
+      arguments: { sessionIds: ["ambig01-alpha"], thrashThreshold: 3, topN: 1, format: "markdown" },
+    });
+    assert.ok(!statsRes.isError);
+    const statsText = extractFirstText(statsRes);
+    assert.ok(statsText.includes("## Thrashing Loops"));
+    assert.ok(statsText.includes("flaky_tool"));
+    assert.ok(statsText.includes("NEEDLE_ERR_3"));
+
+    // 8. get_session_benchmarks JSON / includeSubtree / tokenSource / chartOutput failure
+    const benchJsonRes = await client.callTool({
+      name: "get_session_benchmarks",
+      arguments: {
+        sessionIds: ["contract-root-1", "missing-bench-id"],
+        includeSubtree: true,
+        format: "json",
+      },
+    });
+    assert.ok(!benchJsonRes.isError);
+    const benchPayload = JSON.parse(extractFirstText(benchJsonRes)) as {
+      metrics: Array<{ sessionId: string; tokenSource?: string }>;
+      missingSessionIds: string[];
+      warnings: Array<{ code: string }>;
+    };
+    assert.ok(benchPayload.metrics.length >= 1);
+    assert.ok("tokenSource" in benchPayload.metrics[0]);
+    assert.deepStrictEqual(benchPayload.missingSessionIds, ["missing-bench-id"]);
+    assert.ok(benchPayload.warnings.some((w) => w.code === "MISSING_SESSIONS_SKIPPED"));
+
+    const blockedChartPath =
+      process.platform === "win32" ? "Z:\\unauthorized\\chart.html" : "/etc/chronicle-unauthorized/chart.html";
+    const chartErr = parseErrorEnvelope(
+      await client.callTool({
+        name: "get_session_benchmarks",
+        arguments: {
+          sessionIds: ["contract-root-1"],
+          chartOutput: blockedChartPath,
+        },
+      }),
+    );
+    assert.strictEqual(chartErr.code, "PATH_BLOCKED");
   });
 });

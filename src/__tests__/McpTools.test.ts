@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, it } from "vitest";
 import { AntigravityAdapter, getAntigravityAdapter, setAntigravityAdapter } from "../adapters/antigravity/index.js";
 import { ADAPTERS, formatSessionLink, getSessionArtifactDir } from "../adapters/index.js";
 import type { SessionData, StepData, TurnData } from "../adapters/types.js";
-import { loadConfig } from "../config.js";
+import { loadConfig, readPackageVersion } from "../config.js";
 import { SqliteHistoryStore, setStore } from "../db.js";
 import { type EmbeddingClient, getEmbeddingClient, setEmbeddingClient } from "../embeddings.js";
 import { handleChronicleGuide } from "../guide.js";
@@ -619,10 +619,13 @@ describe("Chronicle MCP v3 Tool Query Surface", () => {
     assert.ok(firstText(resBenchmarks).includes("Child Group"));
   });
 
-  it("10. returns version 2.0.0 for chronicle_guide and rejects unknown MCP tool", async () => {
+  it("10. returns dynamic package version for chronicle_guide and rejects unknown MCP tool", async () => {
     const guideRes = handleChronicleGuide();
     const parsedGuide = JSON.parse(guideRes.content[0].text);
-    assert.strictEqual(parsedGuide.version, "2.0.0");
+    assert.strictEqual(parsedGuide.version, readPackageVersion());
+    assert.ok(parsedGuide.content.includes("### Four Orthogonal Retrieval Axes"));
+    assert.ok(parsedGuide.content.includes("### 8 Tools"));
+    assert.ok(parsedGuide.content.includes("### 4 MCP Resources"));
 
     const unknownRes = await callTool("non_existent_tool", {});
     assert.strictEqual(unknownRes.isError, true);

@@ -1,6 +1,7 @@
 import assert from "node:assert";
 import { afterEach, beforeEach, describe, it } from "vitest";
 import type { SessionData, StepData, TurnData } from "../adapters/types.js";
+import { readPackageVersion } from "../config.js";
 import { SqliteHistoryStore, setStore } from "../db.js";
 import { EMBEDDING_DIMENSION } from "../embeddings.js";
 import { handleChronicleGuide } from "../guide.js";
@@ -250,12 +251,13 @@ describe("Chronicle Search Engine Tests", () => {
     );
   });
 
-  it("should return valid chronicle_guide documentation structure", () => {
+  it("should return valid v3 chronicle_guide documentation structure", () => {
     const guideRes = handleChronicleGuide();
     assert.ok(guideRes.content && guideRes.content.length > 0);
     const parsed = JSON.parse(guideRes.content[0].text);
-    assert.strictEqual(parsed.version, "2.0.0");
-    assert.ok(parsed.content.includes("2-layer turn & step exploration"));
-    assert.ok(parsed.content.includes("flowchart TD"));
+    assert.strictEqual(parsed.version, readPackageVersion());
+    assert.ok(parsed.content.includes("### Four Orthogonal Retrieval Axes"));
+    assert.ok(parsed.content.includes("### 8 Tools"));
+    assert.ok(parsed.content.includes("### 4 MCP Resources"));
   });
 });
