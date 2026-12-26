@@ -1,6 +1,10 @@
-import type { ReadResourceTemplateCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer, ReadResourceTemplateCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Variables } from "@modelcontextprotocol/sdk/shared/uriTemplate.js";
-import type { CallToolResult, ReadResourceResult } from "@modelcontextprotocol/sdk/types.js";
+import {
+  type CallToolResult,
+  ListToolsRequestSchema,
+  type ReadResourceResult,
+} from "@modelcontextprotocol/sdk/types.js";
 import { ADAPTERS } from "../adapters/index.js";
 import { type HistoryAdapter, ToolDomainError, type ToolErrorCode } from "../adapters/types.js";
 import type { AppConfig } from "../config.js";
@@ -308,4 +312,57 @@ export function createResourceWrapper(ctx: ToolContext): WrapResource {
     };
   }
   return wrap;
+}
+
+/**
+ * Recursively strips redundant Zod v4 JSON Schema metadata (`$schema`,
+ * safe-integer `maximum`/`minimum` sentinels) from wire `tools/list` output
+ * without altering runtime Zod validation.
+ */
+export function stripJsonSchemaNoise<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripJsonSchemaNoise(item)) as unknown as T;
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (key === "$schema") continue;
+      if (key === "maximum" && entry === Number.MAX_SAFE_INTEGER) continue;
+      if (key === "minimum" && entry === Number.MIN_SAFE_INTEGER) continue;
+      out[key] = stripJsonSchemaNoise(entry);
+    }
+    return out as T;
+  }
+  return value;
+}
+
+/**
+ * Wraps the SDK-installed `tools/list` handler to emit compact JSON Schemas
+ * while keeping full runtime Zod validation intact. Must be called after all
+ * tools are registered.
+ */
+export function installCompactToolsListHandler(mcpServer: McpServer): void {
+  const internalServer = mcpServer.server as unknown as {
+    _requestHandlers?: Map<
+      string,
+      (request: unknown, extra: unknown) => Promise<{ tools?: Array<Record<string, unknown>> }>
+    >;
+  };
+  const original = internalServer._requestHandlers?.get("tools/list");
+  if (!original) return;
+
+  mcpServer.server.setRequestHandler(ListToolsRequestSchema, async (request, extra) => {
+    const result = await original(request, extra);
+    if (!result || !Array.isArray(result.tools)) {
+      return result as { tools: [] };
+    }
+    return {
+      ...result,
+      tools: result.tools.map((tool) => ({
+        ...tool,
+        ...(tool.inputSchema !== undefined ? { inputSchema: stripJsonSchemaNoise(tool.inputSchema) } : {}),
+        ...(tool.outputSchema !== undefined ? { outputSchema: stripJsonSchemaNoise(tool.outputSchema) } : {}),
+      })),
+    } as Awaited<ReturnType<typeof original>> & { tools: Array<Record<string, unknown>> };
+  });
 }

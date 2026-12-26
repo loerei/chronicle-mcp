@@ -1,5 +1,7 @@
+import fs from "node:fs";
 import { parseArgs } from "node:util";
 import { z } from "zod";
+import { getErrorMessage, logger } from "./logger.js";
 
 export const DEFAULT_AUTO_SYNC_COOLDOWN_MS = 5000;
 
@@ -134,4 +136,18 @@ export function loadConfig(
   };
 
   return Object.freeze(config);
+}
+
+export function readPackageVersion(): string {
+  try {
+    const pkgUrl = new URL("../package.json", import.meta.url);
+    const raw = fs.readFileSync(pkgUrl, "utf-8");
+    const parsed = JSON.parse(raw) as { version?: unknown };
+    return typeof parsed.version === "string" && parsed.version.trim() ? parsed.version.trim() : "1.0.0";
+  } catch (e: unknown) {
+    logger.warn("config.package_version_error", `Failed to read package.json version: ${getErrorMessage(e)}`, {
+      error: e,
+    });
+    return "1.0.0";
+  }
 }

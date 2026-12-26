@@ -6,7 +6,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { ADAPTERS } from "./adapters/index.js";
 import type { SessionData } from "./adapters/types.js";
-import { type AppConfig, loadConfig } from "./config.js";
+import { type AppConfig, loadConfig, readPackageVersion } from "./config.js";
 import { closeStore, getStore } from "./db.js";
 import { type EmbeddingClient, getEmbeddingClient } from "./embeddings.js";
 import { getErrorMessage, isEnoentError, logger } from "./logger.js";
@@ -22,6 +22,7 @@ import {
   createResourceWrapper,
   createToolContext,
   createToolWrapper,
+  installCompactToolsListHandler,
 } from "./tools/register.js";
 import { CHRONICLE_INSTRUCTIONS, registerChronicleResources } from "./tools/resources.js";
 import { registerSearchAndStepTools } from "./tools/searchAndStepTools.js";
@@ -51,20 +52,6 @@ export function resetConfig(): void {
 
 export function isAutoSyncEnabled(config: AppConfig = getConfig()): boolean {
   return config.autoSync;
-}
-
-function readPackageVersion(): string {
-  try {
-    const pkgUrl = new URL("../package.json", import.meta.url);
-    const raw = fs.readFileSync(pkgUrl, "utf-8");
-    const parsed = JSON.parse(raw) as { version?: unknown };
-    return typeof parsed.version === "string" && parsed.version.trim() ? parsed.version.trim() : "1.0.0";
-  } catch (e: unknown) {
-    logger.warn("config.package_version_error", `Failed to read package.json version: ${getErrorMessage(e)}`, {
-      error: e,
-    });
-    return "1.0.0";
-  }
 }
 
 export async function syncSingleSession(
@@ -135,6 +122,7 @@ export function createChronicleServer(config: AppConfig, deps: ChronicleServerDe
   registerSessionTools(mcpServer, ctx, wrapTool);
   registerSearchAndStepTools(mcpServer, ctx, wrapTool);
   registerAnalyticsAndSyncTools(mcpServer, ctx, wrapTool);
+  installCompactToolsListHandler(mcpServer);
   registerChronicleResources(mcpServer, ctx, wrapResource);
 
   mcpServer.server.onclose = () => {
