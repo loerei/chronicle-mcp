@@ -253,7 +253,8 @@ export class VectorIndex {
     }
 
     const q = normalizeUnitVector(queryVector);
-    const effectiveK = Math.min(k, state.count);
+    const effectiveK =
+      allowedTurnIds !== null ? Math.min(k, allowedTurnIds.size, state.count) : Math.min(k, state.count);
     const heapTurnIds = new Float64Array(effectiveK);
     const heapScores = new Float64Array(effectiveK);
     let heapSize = 0;

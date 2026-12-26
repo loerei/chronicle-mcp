@@ -1,5 +1,7 @@
+import fs from "node:fs";
 import { parseArgs } from "node:util";
 import { z } from "zod";
+import { getErrorMessage, logger } from "./logger.js";
 
 export const DEFAULT_AUTO_SYNC_COOLDOWN_MS = 5000;
 
@@ -10,6 +12,7 @@ export interface AppConfig {
   readonly forceFullSync: boolean;
   readonly disableStatCache: boolean;
   readonly exportDir?: string;
+  readonly enableGuideTool: boolean;
 }
 
 const TRUE_VALUES = new Set(["true", "1", "yes", "on"]);
@@ -86,6 +89,7 @@ const envSchema = z.object({
   CHRONICLE_FORCE_FULL_SYNC: envBooleanSchema,
   CHRONICLE_DISABLE_STAT_CACHE: envBooleanSchema,
   CHRONICLE_EXPORT_DIR: envOptionalPathSchema,
+  CHRONICLE_ENABLE_GUIDE_TOOL: envBooleanSchema,
 });
 
 export function loadConfig(
@@ -96,6 +100,7 @@ export function loadConfig(
     args: [...argv],
     options: {
       "auto-sync": { type: "boolean" },
+      "guide-tool": { type: "boolean" },
     },
     strict: false,
   });
@@ -107,6 +112,7 @@ export function loadConfig(
     CHRONICLE_FORCE_FULL_SYNC: env.CHRONICLE_FORCE_FULL_SYNC,
     CHRONICLE_DISABLE_STAT_CACHE: env.CHRONICLE_DISABLE_STAT_CACHE,
     CHRONICLE_EXPORT_DIR: env.CHRONICLE_EXPORT_DIR,
+    CHRONICLE_ENABLE_GUIDE_TOOL: env.CHRONICLE_ENABLE_GUIDE_TOOL,
   });
 
   if (!parsedEnv.success) {
@@ -117,6 +123,7 @@ export function loadConfig(
   }
 
   const cliAutoSync = typeof values["auto-sync"] === "boolean" ? values["auto-sync"] : undefined;
+  const cliGuideTool = typeof values["guide-tool"] === "boolean" ? values["guide-tool"] : undefined;
 
   const config: AppConfig = {
     autoSync: cliAutoSync ?? parsedEnv.data.CHRONICLE_AUTO_SYNC,
@@ -125,7 +132,22 @@ export function loadConfig(
     forceFullSync: parsedEnv.data.CHRONICLE_FORCE_FULL_SYNC,
     disableStatCache: parsedEnv.data.CHRONICLE_DISABLE_STAT_CACHE,
     exportDir: parsedEnv.data.CHRONICLE_EXPORT_DIR,
+    enableGuideTool: cliGuideTool ?? parsedEnv.data.CHRONICLE_ENABLE_GUIDE_TOOL,
   };
 
   return Object.freeze(config);
+}
+
+export function readPackageVersion(): string {
+  try {
+    const pkgUrl = new URL("../package.json", import.meta.url);
+    const raw = fs.readFileSync(pkgUrl, "utf-8");
+    const parsed = JSON.parse(raw) as { version?: unknown };
+    return typeof parsed.version === "string" && parsed.version.trim() ? parsed.version.trim() : "1.0.0";
+  } catch (e: unknown) {
+    logger.warn("config.package_version_error", `Failed to read package.json version: ${getErrorMessage(e)}`, {
+      error: e,
+    });
+    return "1.0.0";
+  }
 }

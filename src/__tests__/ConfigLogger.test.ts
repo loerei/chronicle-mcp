@@ -15,6 +15,7 @@ describe("Config validation (src/config.ts)", () => {
       forceFullSync: false,
       disableStatCache: false,
       exportDir: undefined,
+      enableGuideTool: false,
     });
     expect(Object.isFrozen(config)).toBe(true);
   });
@@ -27,6 +28,7 @@ describe("Config validation (src/config.ts)", () => {
       CHRONICLE_FORCE_FULL_SYNC: "1",
       CHRONICLE_DISABLE_STAT_CACHE: "yes",
       CHRONICLE_EXPORT_DIR: "/tmp/exports",
+      CHRONICLE_ENABLE_GUIDE_TOOL: "true",
     });
 
     expect(config).toEqual({
@@ -36,6 +38,7 @@ describe("Config validation (src/config.ts)", () => {
       forceFullSync: true,
       disableStatCache: true,
       exportDir: "/tmp/exports",
+      enableGuideTool: true,
     });
     expect(Object.isFrozen(config)).toBe(true);
   });
@@ -46,6 +49,16 @@ describe("Config validation (src/config.ts)", () => {
 
     const enabledViaEnv = loadConfig([], { CHRONICLE_AUTO_SYNC: "true" });
     expect(enabledViaEnv.autoSync).toBe(true);
+  });
+
+  it("parses enableGuideTool from --guide-tool and CHRONICLE_ENABLE_GUIDE_TOOL with CLI precedence", () => {
+    expect(loadConfig([], {}).enableGuideTool).toBe(false);
+    expect(loadConfig([], { CHRONICLE_ENABLE_GUIDE_TOOL: "true" }).enableGuideTool).toBe(true);
+    expect(loadConfig(["--guide-tool"], { CHRONICLE_ENABLE_GUIDE_TOOL: "false" }).enableGuideTool).toBe(true);
+    expect(loadConfig(["--guide-tool"], {}).enableGuideTool).toBe(true);
+    expect(() => loadConfig([], { CHRONICLE_ENABLE_GUIDE_TOOL: "maybe" })).toThrow(
+      /Invalid Chronicle MCP configuration/,
+    );
   });
 
   it("ignores unknown CLI flags without throwing (strict: false)", () => {

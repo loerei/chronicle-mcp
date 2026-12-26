@@ -9,29 +9,34 @@
 - NEVER call `view_file` or filesystem read tools on raw log files (such as `transcript.jsonl`, `transcript_full.jsonl`, or Cursor state SQLite databases).
 - Doing so is token-inefficient, introduces noise, and causes prompt truncation.
 
-### 2. Mandatory Chronicle MCP Tool Usage
-When asked to read, query, summarize, or search past conversations, sessions, tool executions, or errors, you MUST use the registered `chronicle-mcp` tools:
-- **`chronicle_guide`**: Call first when starting history exploration to review targeted recipes and parameter guidelines. Specify `topic` (or `topics`) for specialized workflows:
-  - `topic: "general"` (default): Decision router flowchart, tool selection matrix, and token conservation rules.
-  - `topic: "search"`: Precision turn search, hybrid vs keyword modes, turn slicing (`lastTurns`, `turnIndex: -1`, `startTurn`/`endTurn`), field projection, and transcript disk export via `output: "<path>"`.
-  - `topic: "artifacts"`: Artifact discovery, shallow/subtree extraction, and zero-token direct disk export via `output: "<path>"`.
-  - `topic: "subagents"`: Swarm topology, delegation trees, and aggregated multi-agent chronological timelines.
-  - `topic: "benchmarks"`: Multi-variant A/B/C performance comparison, token metrics dictionary, and interactive context chart export.
-  - `topic: "debug_errors"`: Tool failure analytics, error rate tracking, and loop thrashing diagnosis (`serverName::toolName`).
-  - `topic: "all"`: Full comprehensive reference manual.
-- **`sync_history`**: Call `sync_history(force=true)` before querying recent history to ensure all un-indexed log entries from disk are indexed into the database.
-- **`query_transcript`**: Primary tool to read, query, filter, slice, or export transcript entries (`detailLevel: 'compact' | 'full' | 'summary'` or granular object `{ dialogue: "full", executions: "compact" }`, with optional category overrides like `dialogueDetailLevel: "full"`). Supports session ID prefix lookup (>= 6 chars).
-- **`list_sessions`**: Retrieve history metadata and session IDs. Defaults to compact 1-line markdown list (saving 80–90% tokens). Supports `format: "json"`, `detailLevel: "compact" | "full"`, `fields` projection, and `limit: 1–100`.
-- **`search_history`**: Perform zero-copy turn-level hybrid (FTS5 + Vector RRF), semantic, or keyword search across sessions. Defaults to compact 1-line markdown. Supports `fields` projection and `output` direct file export.
-- **`get_session_relationship`**: Map parent sessions, ancestors, and child subagent trees (`maxDepth: 1–10`). Defaults to compact Markdown tree (saving 90%+ tokens); supports `format: "json"` (`detailLevel: "compact" | "full"`), prefix resolution, and direct file export via `output`.
-- **`get_tool_usage_stats`**: View per-tool call counts, failure rates, duration analytics, and thrashing loop detection (`format: "markdown"` or `"json"`).
-- **`get_session_benchmarks`**: View execution steps, tool calls, BPE token counts, context window growth, and caching stats.
-- **`get_session_artifacts`**: Retrieve generated plan, task, or walkthrough markdown files with optional subtree discovery.
+### 2. Mandatory Chronicle MCP Surface (v3: 8 Tools + 4 Resources)
+When asked to read, query, summarize, or search past conversations, sessions, tool executions, or errors, you MUST use the registered `chronicle-mcp` tools and resources:
 
-### 3. Progressive Disclosure & Token Efficiency Rules
-- **Prefix Lookup**: Pass short hex session prefixes (minimum 6 chars, e.g. `105081dd`) to any tool accepting `sessionId`.
-- **Default to Compact Formats**: Use the default 1-line Markdown format or `detailLevel: "compact"` for initial exploration. Escalate to `detailLevel: "full"` only when inspecting exact tool inputs/outputs.
-- **Direct File Export**: Use `output: "<path>"` when writing or inspecting large transcripts or benchmark reports to avoid polluting conversation context tokens.
+#### 8 Tools
+- **`list_sessions`**: Browse or filter sessions (`view: "sessions"`, default `limit: 10`) or aggregated projects (`view: "projects"`). Supports `sessionIds`, `rootId`, `parentId`, `lifecycleStatus`, `filePath`, `hasErrors`, `timeRange: { start?, end? }`, `scope: "all" | "workspace"` (default `"all"`), `includeHealth`, `format: "markdown" | "json"`, `detailLevel: "compact" | "full"`, `fields`, `maxFieldChars` (`0` = unlimited), `maxTotalChars`, and `output`.
+- **`search_history`**: Turn-level hybrid (default), semantic, or keyword search across sessions (`limit: 5`, `scope: "all"` default). Supports `expandTop`, `expandDetail`, `rootId`, `onlyRoot`, `onlyUserPrompts` (`mode: "keyword"` only), `timeRange: { start?, end? }`, `maxFieldChars: 0` for untruncated text, `maxTotalChars`, `format`, `fields`, and `output`.
+- **`query_steps`**: Query execution and transcript step rows across sessions (`toolName`, `serverName`, `status`, `kind`, `category`, `filePath`, `exitCode`, `nonZeroExitOnly`, `minDurationMs`, `subagentSessionId`, `includeUndone`) with optional `groupBy` (`"none" | "file" | "tool" | "session" | "status"`). Defaults: `limit: 50`, `includePayloads: false`. Supports `maxFieldChars`, `maxTotalChars`, `format`, `fields`, and `output`.
+- **`inspect_session`**: Single-session inspection replacing legacy relationship/artifact tools:
+  - `view: "overview"` (default): metadata, parent/root/child summary, and artifact list (names, sizes, line counts without bodies).
+  - `view: "relationship"`: subagent hierarchy tree (`maxDepth: 1–10`, `includeAncestors`, `includeMandate`, `includeInbox`).
+  - `view: "artifacts"`: markdown artifacts merged from index and live disk (`artifactName`, `includeSubtree`, `headingsOnly`, `startLine`/`endLine`, literal `matchText`, `maxTotalChars`, `output`). Safe for `>512 KB` files via line slicing, `headingsOnly`, `matchText`, or `output`.
+  - `view: "delivery"`: inbox delivery verification (`messageId`, `senderId`; emits `DELIVERY_UNVERIFIED` when unsupported).
+- **`query_transcript`**: Read, slice, or export a session or subtree transcript (`includeSubtree: true`, `order: "chronological" | "reverse_chronological"`). Supports `turnIndex` (incl. negative like `-1`), `startTurn`/`endTurn`, `lastTurns`, `stepIndex`, `startStep`/`endStep`, literal `matchText`, `omitEmptyTurns`, `includeUndone`, `detailLevel: "compact" | "full"` or `{ dialogue?, executions?, thinking?, system? }`, `maxFieldChars` (`0` = unlimited), `maxTotalChars`, `format`, `fields`, and `output`.
+- **`get_tool_usage_stats`**: Per-tool call counts, failure rates, duration analytics, and `## Thrashing Loops` markdown table (`format: "markdown"` default, `limit: 30`, `topN`, `minCalls`, `thrashThreshold`, `onlyThrashing`, `sortBy`, `sessionIds`, `includeSubtree`, `timeRange: { start?, end? }`, `maxFieldChars`, `maxTotalChars`, `output`).
+- **`get_session_benchmarks`**: Multi-session or grouped comparison of duration, tool calls, token provenance (`tokenSource`), cache efficiency, and errors (`includeSubtree`, `includeToolBreakdown`, `topTools`, `fields`, `format`, `chartOutput`, `includeChartPayloads: false` default, `output`).
+- **`sync_history`**: Always registered (even when `autoSyncEnabled=true`). Incremental sync by default (`sync_history({ force: false })`; set `force: true` to bypass stat caching). Returns structured `SyncResult`, `embeddingCoverage`, `activeProjectPath`, and `authorizedExportRoots` via `outputSchema` / `structuredContent`.
+
+#### 4 MCP Resources
+- `chronicle://guide/{topic}`: Workflow guides (`general`, `search`, `artifacts`, `subagents`, `benchmarks`, `debug_errors`, `all`). For tool-only hosts without resource support, start the server with `--guide-tool` (or `CHRONICLE_ENABLE_GUIDE_TOOL=true`) to expose `chronicle_guide({ topic? })`.
+- `chronicle://status`: Index health, non-sensitive config, and `authorizedExportRoots` (omits `dbPath`).
+- `chronicle://sessions/{sessionId}/artifacts/{filename}`: Exact top-level `.md` artifact read (`<= 512 KB`).
+- `chronicle://sessions/{sessionId}/inbox`: Undelivered inbox messages (`supported: false` when unsupported).
+
+### 3. Retrieval & Token Efficiency Rules
+- **Prefix Lookup**: Pass unique hex/ID prefixes (minimum 6 chars) to any tool accepting `sessionId`. Collisions return `AMBIGUOUS_SESSION_ID` with candidate summaries.
+- **Explicit Scope**: `scope` defaults to `"all"` everywhere; pass `scope: "workspace"` to restrict to the active project.
+- **Orthogonal Budgets**: Default calls return compact markdown. Pass `maxFieldChars: 0` (or `null`) to disable per-field truncation and `maxTotalChars: 0` (or `null`) to disable total output truncation.
+- **Direct File Export**: Pass `output: "<path>"` on any of the 7 read tools to write large payloads directly to disk (extension must match `format`: `.md`/`.txt` for markdown, `.json` for json, `.html`/`.htm` for charts).
 
 ## Releases & Changelog
 - Every PR modifying source code or `package.json` MUST add `.changes/<slug>.md` with frontmatter `bump: patch | minor | major` and a brief summary (skip only with `skip-changelog`; edit or delete an existing pending fragment if superseding or fixing an unreleased change).

@@ -1,21 +1,33 @@
 export {
+  analyzeSteps,
+  type BenchmarkEngineDeps,
+  type ComputeBenchmarksGroup,
+  type ComputeBenchmarksOptions,
   computeSessionBenchmarks,
   getToolUsageStats,
   isCheckpointStep,
   isConversationalStep,
   isPlannerResponseStep,
+  type SessionBenchmarksResponse,
+  type StepAnalysis,
+  simulateCaching,
 } from "./search/benchmarks.js";
-export { generateInteractiveContextChartHtml, type StepContextPoint } from "./search/chart.js";
+export {
+  type GenerateContextChartOptions,
+  generateInteractiveContextChartHtml,
+  type StepContextPoint,
+} from "./search/chart.js";
 export {
   dotProduct,
-  type GranularDetailLevel,
-  SearchHistoryFilter,
+  type FormatPayloadOptions,
+  type SearchEngineDeps,
+  type SearchHistoryFilter,
   type SearchHistoryOptions,
+  type SearchHistoryResponse,
   type SearchHistoryResult,
   type SearchResult,
   searchHistory,
-  type TranscriptComponentDetailLevel,
-  type TranscriptDetailLevel,
+  tryFormatPayload,
 } from "./search/hybrid.js";
 export {
   normalizeDetailLevel,
@@ -23,5 +35,10 @@ export {
   queryTranscript,
   type ResolvedDetailLevels,
   type ToolFilterOptions,
+  type TranscriptDetailLevel,
+  type TranscriptDialogueLevel,
+  type TranscriptEngineDeps,
+  type TranscriptExecutionLevel,
+  type TranscriptGranularDetail,
   type TranscriptQueryOptions,
 } from "./search/transcript.js";

@@ -1,3 +1,42 @@
+import type { AppConfig } from "../config.js";
+
+export const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+
+export type ToolErrorCode =
+  | "INVALID_ARGUMENT"
+  | "INVALID_TIME_RANGE"
+  | "SESSION_NOT_FOUND"
+  | "INVALID_SESSION_PREFIX"
+  | "AMBIGUOUS_SESSION_ID"
+  | "NO_ACTIVE_PROJECT"
+  | "INVALID_OUTPUT_PATH"
+  | "PATH_BLOCKED"
+  | "IO_ERROR"
+  | "EMBEDDING_UNAVAILABLE"
+  | "SYNC_FAILED"
+  | "STORE_ERROR";
+
+export class ToolDomainError extends Error {
+  readonly code: ToolErrorCode;
+  constructor(code: ToolErrorCode, message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "ToolDomainError";
+    this.code = code;
+  }
+}
+
+export type ToolWarningCode =
+  | "EMBEDDING_FALLBACK_TO_KEYWORD"
+  | "TRANSCRIPT_BUDGET_TRUNCATED"
+  | "FIELD_TRUNCATED"
+  | "MISSING_SESSIONS_SKIPPED"
+  | "MIXED_TOKEN_SOURCES"
+  | "ARTIFACT_SKIPPED"
+  | "SYNC_SKIPPED_COOLDOWN"
+  | "SYNC_CANCELLED"
+  | "SYNC_PARTIAL_FAILURE"
+  | "DELIVERY_UNVERIFIED";
+
 export interface SessionData {
   id: string;
   adapter: string;
@@ -110,21 +149,23 @@ export interface ChunkData {
   text: string;
 }
 
-export type TranscriptComponentDetailLevel = "compact" | "full" | "summary";
+export type TranscriptDialogueLevel = "off" | "user" | "assistant" | "both";
 
-export interface GranularDetailLevel {
-  dialogue?: TranscriptComponentDetailLevel;
-  executions?: TranscriptComponentDetailLevel;
-  thinking?: TranscriptComponentDetailLevel;
-  system?: TranscriptComponentDetailLevel;
+export type TranscriptExecutionLevel = "off" | "summary" | "args" | "result" | "error" | "both";
+
+export interface TranscriptGranularDetail {
+  dialogue?: TranscriptDialogueLevel;
+  executions?: TranscriptExecutionLevel;
+  thinking?: boolean;
+  system?: boolean;
 }
 
-export type TranscriptDetailLevel = TranscriptComponentDetailLevel | GranularDetailLevel;
+export type TranscriptDetailLevel = "compact" | "full" | TranscriptGranularDetail;
 
 export interface ToolFilterOptions {
   name?: string | string[];
   server?: string;
-  status?: "DONE" | "ERROR";
+  status?: "DONE" | "ERROR" | "PENDING";
   kind?: "mcp" | "command" | "native" | "subagent";
 }
 
@@ -134,48 +175,23 @@ export interface TranscriptQueryOptions {
   startTurn?: number;
   endTurn?: number;
   lastTurns?: number;
+  stepIndex?: number;
+  startStep?: number;
+  endStep?: number;
   detailLevel?: TranscriptDetailLevel;
-  dialogueDetailLevel?: TranscriptComponentDetailLevel;
-  executionsDetailLevel?: TranscriptComponentDetailLevel;
-  thinkingDetailLevel?: TranscriptComponentDetailLevel;
-  systemDetailLevel?: TranscriptComponentDetailLevel;
-  include?: Array<"dialogue" | "thinking" | "executions" | "system_events">;
   filePath?: string;
   toolFilter?: ToolFilterOptions;
   includeSubtree?: boolean;
-  maxResultChars?: number;
-  query?: string;
   includeUndone?: boolean;
+  omitEmptyTurns?: boolean;
+  matchText?: string;
   order?: "chronological" | "reverse_chronological";
-  limit?: number;
+  maxFieldChars?: number | null;
+  maxTotalChars?: number | null;
+  format?: "markdown" | "json";
+  fields?: readonly string[] | string;
   output?: string;
-
-  /** Transitional property for legacy query compatibility */
-  startStep?: number;
-  /** Transitional property for legacy query compatibility */
-  endStep?: number;
-  /** Transitional property for legacy query compatibility */
-  categories?: string[];
-  /** Transitional property for legacy query compatibility */
-  sources?: string[];
-  /** Transitional property for legacy query compatibility */
-  sort?: string;
-}
-
-export interface SearchHistoryFilter {
-  onlyUserPrompts?: boolean;
-  onlySubagents?: boolean;
-  role?: string;
-  hasErrors?: boolean;
-}
-
-export interface SearchHistoryOptions {
-  query: string;
-  mode?: "hybrid" | "semantic" | "keyword";
-  scope?: "workspace" | "all";
-  projectPath?: string;
-  filter?: SearchHistoryFilter;
-  limit?: number;
+  config?: AppConfig;
 }
 
 export interface SearchHistoryResult {
@@ -288,18 +304,24 @@ export interface SessionBenchmarkMetrics {
   estimatedOutputTokens: number;
   errorStepsCount: number;
   hasDetailedSteps: boolean;
+  adapter?: string;
+  role?: string;
+  projectPath?: string | null;
+  tokenSource?: "exact" | "estimated" | "mixed" | "none";
+  exactStepCount?: number;
+  estimatedStepCount?: number;
+  cacheWriteTokens?: number;
+  thinkingTokens?: number;
+  undoneTurnCount?: number;
+  undoneStepCount?: number;
+  checkpointStepIndices?: number[];
+  topTools?: PerToolStat[];
+  subtreeSessionCount?: number;
 }
 
 export interface ArtifactDescriptor {
   sessionId: string;
   filename: string;
-}
-
-export interface ToolUsageStatsOptions {
-  limit?: number;
-  projectPath?: string;
-  scope?: "workspace" | "all";
-  timeRange?: string;
 }
 
 export interface PerToolStat {
@@ -308,8 +330,11 @@ export interface PerToolStat {
   totalCalls: number;
   errorCount: number;
   successCount: number;
+  pendingCount: number;
   failureRate: number;
   avgDurationMs: number;
+  maxDurationMs: number | null;
+  distinctSessions: number;
 }
 
 export interface ThrashingTool {
@@ -323,6 +348,7 @@ export interface ThrashingTool {
 
 export interface ToolUsageReport {
   summary: {
+    totalTools: number;
     totalCalls: number;
     totalErrors: number;
     overallFailureRate: number;

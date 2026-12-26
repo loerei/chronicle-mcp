@@ -11,22 +11,33 @@ onAntigravityAdapterChange((active) => {
   if (idx !== -1) ADAPTERS[idx] = active;
 });
 
-export function getAdapter(name: string): HistoryAdapter | undefined {
-  const found = ADAPTERS.find((a) => a.name === name);
+export function getAdapter(name: string, adapters?: readonly HistoryAdapter[]): HistoryAdapter | undefined {
+  const list = adapters ?? ADAPTERS;
+  const allowGlobalFallback = adapters === undefined;
+  const found = list.find((a) => a.name === name);
   if (found) return found;
-  if (name === "antigravity") return getAntigravityAdapter();
+  if (allowGlobalFallback && name === "antigravity") return getAntigravityAdapter();
   return undefined;
 }
 
-export function getInboxForSession(sessionId: string, adapterName?: string): SessionInbox | undefined {
+export function getInboxForSession(
+  sessionId: string,
+  adapterName?: string,
+  adapters?: readonly HistoryAdapter[],
+): SessionInbox | undefined {
+  const list = adapters ?? ADAPTERS;
+  const allowGlobalFallback = adapters === undefined;
   if (adapterName) {
-    return getAdapter(adapterName)?.getInbox?.(sessionId);
+    return getAdapter(adapterName, adapters)?.getInbox?.(sessionId);
   }
-  for (const adapter of ADAPTERS) {
+  for (const adapter of list) {
     const inbox = adapter.getInbox?.(sessionId);
     if (inbox) return inbox;
   }
-  return getAdapter("antigravity")?.getInbox?.(sessionId);
+  if (allowGlobalFallback) {
+    return getAdapter("antigravity", adapters)?.getInbox?.(sessionId);
+  }
+  return undefined;
 }
 
 export function checkMessageDeliveryForSession(
@@ -34,40 +45,62 @@ export function checkMessageDeliveryForSession(
   messageId?: string,
   senderId?: string,
   adapterName?: string,
+  adapters?: readonly HistoryAdapter[],
 ): { isDelivered: boolean; pendingCount: number } | undefined {
+  const list = adapters ?? ADAPTERS;
+  const allowGlobalFallback = adapters === undefined;
   if (adapterName) {
-    return getAdapter(adapterName)?.checkMessageDelivery?.(recipientId, messageId, senderId);
+    return getAdapter(adapterName, adapters)?.checkMessageDelivery?.(recipientId, messageId, senderId);
   }
-  for (const adapter of ADAPTERS) {
+  for (const adapter of list) {
     const result = adapter.checkMessageDelivery?.(recipientId, messageId, senderId);
     if (result) return result;
   }
-  return getAdapter("antigravity")?.checkMessageDelivery?.(recipientId, messageId, senderId);
+  if (allowGlobalFallback) {
+    return getAdapter("antigravity", adapters)?.checkMessageDelivery?.(recipientId, messageId, senderId);
+  }
+  return undefined;
 }
 
-export function getSessionArtifactDir(sessionId: string, adapterName?: string): string | null {
+export function getSessionArtifactDir(
+  sessionId: string,
+  adapterName?: string,
+  adapters?: readonly HistoryAdapter[],
+): string | null {
+  const list = adapters ?? ADAPTERS;
+  const allowGlobalFallback = adapters === undefined;
   if (adapterName) {
-    return getAdapter(adapterName)?.getSessionArtifactDir?.(sessionId) ?? null;
+    return getAdapter(adapterName, adapters)?.getSessionArtifactDir?.(sessionId) ?? null;
   }
-  for (const adapter of ADAPTERS) {
+  for (const adapter of list) {
     const dir = adapter.getSessionArtifactDir?.(sessionId);
     if (dir && fs.existsSync(dir)) return dir;
   }
-  return getAdapter("antigravity")?.getSessionArtifactDir?.(sessionId) ?? null;
+  if (allowGlobalFallback) {
+    return getAdapter("antigravity", adapters)?.getSessionArtifactDir?.(sessionId) ?? null;
+  }
+  return null;
 }
 
-export function getArtifactDirs(): string[] {
+export function getArtifactDirs(adapters?: readonly HistoryAdapter[]): string[] {
+  const list = adapters ?? ADAPTERS;
   const dirs: string[] = [];
-  for (const adapter of ADAPTERS) {
+  for (const adapter of list) {
     const dir = adapter.getArtifactBaseDir?.();
     if (dir) dirs.push(dir);
   }
   return dirs;
 }
 
-export function formatSessionLink(sessionId: string, adapterName?: string, title?: string): string {
+export function formatSessionLink(
+  sessionId: string,
+  adapterName?: string,
+  title?: string,
+  adapters?: readonly HistoryAdapter[],
+): string {
   const displayTitle = title || sessionId;
-  const uri = getAdapter(adapterName ?? "antigravity")?.formatSessionUri?.(sessionId) ?? `conversation://${sessionId}`;
+  const uri =
+    getAdapter(adapterName ?? "antigravity", adapters)?.formatSessionUri?.(sessionId) ?? `conversation://${sessionId}`;
   return `[${displayTitle}](${uri})`;
 }
 

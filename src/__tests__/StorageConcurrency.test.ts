@@ -11,7 +11,7 @@ import type { SessionData, SessionInbox, StepData, TurnData } from "../adapters/
 import { loadConfig } from "../config.js";
 import { computeTurnTextHash, SqliteHistoryStore, setStore, turnEmbeddingKey } from "../db.js";
 import { EMBEDDING_DIMENSION } from "../embeddings.js";
-import { createChronicleServer, handleGetSessionRelationship } from "../index.js";
+import { createChronicleServer } from "../index.js";
 import { queryTranscript } from "../search.js";
 
 function makeSession(id: string, overrides: Partial<SessionData> = {}): SessionData {
@@ -161,7 +161,7 @@ describe("Storage Metadata Hydration, Concurrency, and Adapter Decoupling", () =
     expect(compactRes.text).toContain("Profiler timeout after 5000ms");
     expect(compactRes.text).not.toContain("VERBOSE_TOOL_RESULT_PAYLOAD_XYZ789");
 
-    // 2. Full mode: includePayloads: true, includes toolArgs & toolResult
+    // 2. Full mode: payloadColumns includes all 4 columns, includePayloads omitted
     getSessionSpy.mockClear();
     getStepsForTurnsSpy.mockClear();
     const fullRes = await queryTranscript({ sessionId: "sess-1", detailLevel: "full" });
@@ -169,24 +169,28 @@ describe("Storage Metadata Hydration, Concurrency, and Adapter Decoupling", () =
     expect(getStepsForTurnsSpy).toHaveBeenLastCalledWith(
       "sess-1",
       [1],
-      expect.objectContaining({ includePayloads: true }),
+      expect.objectContaining({ payloadColumns: ["toolArgs", "toolResult", "thinking", "content"] }),
     );
+    const fullOpts = getStepsForTurnsSpy.mock.lastCall?.[2] as { includePayloads?: boolean } | undefined;
+    expect(fullOpts?.includePayloads).not.toBe(true);
     expect(fullRes.text).toContain("SELECT * FROM sessions");
     expect(fullRes.text).toContain("VERBOSE_TOOL_RESULT_PAYLOAD_XYZ789");
 
-    // 3. Compact executions + full thinking: includePayloads: true, includes thinking
+    // 3. Summary executions + thinking: true -> payloadColumns: ["thinking"], includePayloads omitted/not true
     getSessionSpy.mockClear();
     getStepsForTurnsSpy.mockClear();
     const thinkingRes = await queryTranscript({
       sessionId: "sess-1",
-      detailLevel: { executions: "compact", thinking: "full" },
+      detailLevel: { executions: "summary", thinking: true },
     });
     expect(getSessionSpy).toHaveBeenCalledTimes(1);
     expect(getStepsForTurnsSpy).toHaveBeenLastCalledWith(
       "sess-1",
       [1],
-      expect.objectContaining({ includePayloads: true }),
+      expect.objectContaining({ payloadColumns: ["thinking"] }),
     );
+    const thinkingOpts = getStepsForTurnsSpy.mock.lastCall?.[2] as { includePayloads?: boolean } | undefined;
+    expect(thinkingOpts?.includePayloads).not.toBe(true);
     expect(thinkingRes.text).toContain("Secret internal reasoning trace ABC123");
 
     // 4. Compact mode with .json disk export: includePayloads: true, JSON file preserves full payloads
@@ -483,7 +487,7 @@ describe("Storage Metadata Hydration, Concurrency, and Adapter Decoupling", () =
     expect(adapterSpy).not.toHaveBeenCalled();
   });
 
-  it("honors 4-way includeInbox precedence in handleGetSessionRelationship and exposes includeInbox in tools/list", async () => {
+  it("honors 4-way includeInbox precedence in inspect_session(view='relationship') and exposes includeInbox in tools/list", async () => {
     const store = trackStore(new SqliteHistoryStore(":memory:"));
     const tmpDir = makeTempDir("chronicle-inbox-prec-");
     const brainDir = path.join(tmpDir, "brain");
@@ -504,9 +508,7 @@ describe("Storage Metadata Hydration, Concurrency, and Adapter Decoupling", () =
       }),
     );
 
-    setAntigravityAdapter(new AntigravityAdapter(brainDir));
-    setStore(store);
-
+    const localAdapter = new AntigravityAdapter(brainDir);
     store.saveSession(makeSession("rel-root-1", { adapter: "antigravity" }));
     store.saveSession(
       makeSession(childId, {
@@ -518,70 +520,91 @@ describe("Storage Metadata Hydration, Concurrency, and Adapter Decoupling", () =
       }),
     );
 
-    const getInboxSpy = vi.spyOn(getAntigravityAdapter(), "getInbox");
+    const getInboxSpy = vi.spyOn(localAdapter, "getInbox");
 
-    // 1. compact (default includeInbox = false) -> 0 getInbox calls, compact ID-only JSON
-    const compactDefault = await handleGetSessionRelationship({
-      sessionId: "rel-root-1",
-      format: "json",
-      detailLevel: "compact",
-    });
-    expect(getInboxSpy).toHaveBeenCalledTimes(0);
-    const compactDefaultJson = JSON.parse(compactDefault.content[0].text);
-    expect(compactDefaultJson.childIds).toEqual([childId]);
-    expect(compactDefaultJson.children).toBeUndefined();
-    expect(compactDefaultJson.inbox).toBeUndefined();
-
-    // 2. compact + includeInbox: true -> getInbox called >= 1 time, preserves compact ID-only JSON DTO
-    getInboxSpy.mockClear();
-    const compactInclude = await handleGetSessionRelationship({
-      sessionId: "rel-root-1",
-      format: "json",
-      detailLevel: "compact",
-      includeInbox: true,
-    });
-    expect(getInboxSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
-    const compactIncludeJson = JSON.parse(compactInclude.content[0].text);
-    expect(compactIncludeJson.childIds).toEqual([childId]);
-    expect(compactIncludeJson.children).toBeUndefined();
-    expect(compactIncludeJson.inbox).toBeUndefined();
-
-    // 3. full (default includeInbox = true) -> getInbox called >= 1 time AND child inbox populated
-    getInboxSpy.mockClear();
-    const fullDefault = await handleGetSessionRelationship({
-      sessionId: "rel-root-1",
-      format: "json",
-      detailLevel: "full",
-    });
-    expect(getInboxSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
-    const fullDefaultJson = JSON.parse(fullDefault.content[0].text);
-    expect(fullDefaultJson.children).toHaveLength(1);
-    expect(fullDefaultJson.children[0].inbox?.pendingCount).toBe(1);
-    expect(fullDefaultJson.children[0].inbox?.undelivered[0].id).toBe(msgUuid);
-
-    // 4. full + includeInbox: false -> 0 getInbox calls AND current/child inbox undefined
-    getInboxSpy.mockClear();
-    const fullOptOut = await handleGetSessionRelationship({
-      sessionId: "rel-root-1",
-      format: "json",
-      detailLevel: "full",
-      includeInbox: false,
-    });
-    expect(getInboxSpy).toHaveBeenCalledTimes(0);
-    const fullOptOutJson = JSON.parse(fullOptOut.content[0].text);
-    expect(fullOptOutJson.current.inbox).toBeUndefined();
-    expect(fullOptOutJson.children[0].inbox).toBeUndefined();
-
-    // 5. MCP tools/list exposes inputSchema.properties.includeInbox with type: "boolean"
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    const mcpServer = createChronicleServer(loadConfig([], {}), { closeStore: () => {} });
+    const mcpServer = createChronicleServer(loadConfig([], {}), {
+      store,
+      adapters: [localAdapter],
+      closeStore: () => {},
+    });
     const client = new Client({ name: "storage-concurrency-test-client", version: "1.0.0" });
     try {
       await Promise.all([mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+
+      // 1. compact (default includeInbox = false) -> 0 getInbox calls, compact ID-only JSON
+      const compactDefault = await client.callTool({
+        name: "inspect_session",
+        arguments: {
+          sessionId: "rel-root-1",
+          view: "relationship",
+          format: "json",
+          detailLevel: "compact",
+        },
+      });
+      expect(getInboxSpy).toHaveBeenCalledTimes(0);
+      const compactDefaultJson = JSON.parse((compactDefault.content as Array<{ text: string }>)[0].text);
+      expect(compactDefaultJson.childIds).toEqual([childId]);
+      expect(compactDefaultJson.children).toBeUndefined();
+      expect(compactDefaultJson.inbox).toBeUndefined();
+
+      // 2. compact + includeInbox: true -> getInbox called >= 1 time, preserves compact ID-only JSON DTO
+      getInboxSpy.mockClear();
+      const compactInclude = await client.callTool({
+        name: "inspect_session",
+        arguments: {
+          sessionId: "rel-root-1",
+          view: "relationship",
+          format: "json",
+          detailLevel: "compact",
+          includeInbox: true,
+        },
+      });
+      expect(getInboxSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
+      const compactIncludeJson = JSON.parse((compactInclude.content as Array<{ text: string }>)[0].text);
+      expect(compactIncludeJson.childIds).toEqual([childId]);
+      expect(compactIncludeJson.children).toBeUndefined();
+      expect(compactIncludeJson.inbox).toBeUndefined();
+
+      // 3. full (default includeInbox = true) -> getInbox called >= 1 time AND child inbox populated
+      getInboxSpy.mockClear();
+      const fullDefault = await client.callTool({
+        name: "inspect_session",
+        arguments: {
+          sessionId: "rel-root-1",
+          view: "relationship",
+          format: "json",
+          detailLevel: "full",
+        },
+      });
+      expect(getInboxSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
+      const fullDefaultJson = JSON.parse((fullDefault.content as Array<{ text: string }>)[0].text);
+      expect(fullDefaultJson.children).toHaveLength(1);
+      expect(fullDefaultJson.children[0].inbox?.pendingCount).toBe(1);
+      expect(fullDefaultJson.children[0].inbox?.undelivered[0].id).toBe(msgUuid);
+
+      // 4. full + includeInbox: false -> 0 getInbox calls AND current/child inbox undefined
+      getInboxSpy.mockClear();
+      const fullOptOut = await client.callTool({
+        name: "inspect_session",
+        arguments: {
+          sessionId: "rel-root-1",
+          view: "relationship",
+          format: "json",
+          detailLevel: "full",
+          includeInbox: false,
+        },
+      });
+      expect(getInboxSpy).toHaveBeenCalledTimes(0);
+      const fullOptOutJson = JSON.parse((fullOptOut.content as Array<{ text: string }>)[0].text);
+      expect(fullOptOutJson.current.inbox).toBeUndefined();
+      expect(fullOptOutJson.children[0].inbox).toBeUndefined();
+
+      // 5. MCP tools/list exposes inputSchema.properties.includeInbox with type: "boolean" on inspect_session
       const listRes = await client.listTools();
-      const relTool = listRes.tools.find((t) => t.name === "get_session_relationship");
-      expect(relTool).toBeDefined();
-      const props = relTool?.inputSchema?.properties as Record<string, { type?: string }> | undefined;
+      const inspectTool = listRes.tools.find((t) => t.name === "inspect_session");
+      expect(inspectTool).toBeDefined();
+      const props = inspectTool?.inputSchema?.properties as Record<string, { type?: string }> | undefined;
       expect(props?.includeInbox).toBeDefined();
       expect(props?.includeInbox?.type).toBe("boolean");
     } finally {
@@ -590,20 +613,74 @@ describe("Storage Metadata Hydration, Concurrency, and Adapter Decoupling", () =
     }
   });
 
-  it("enforces static import boundary: src/storage/*.ts has zero imports from concrete adapters", () => {
+  it("enforces PRD §3 acyclic layer DAG across recursive walks of src/", () => {
     const testDir = path.dirname(fileURLToPath(import.meta.url));
-    const storageDir = path.resolve(testDir, "..", "storage");
-    const files = fs.readdirSync(storageDir).filter((f) => f.endsWith(".ts"));
-    expect(files.length).toBeGreaterThan(0);
+    const srcDir = path.resolve(testDir, "..");
 
-    for (const file of files) {
-      const source = fs.readFileSync(path.join(storageDir, file), "utf8");
-      expect(source, `${file} must not import AntigravityAdapter`).not.toMatch(
-        /from\s+["']\.\.\/adapters\/Antigravity(?:\.[jt]s)?["']/,
-      );
-      expect(source, `${file} must not import CursorAdapter`).not.toMatch(
-        /from\s+["']\.\.\/adapters\/Cursor(?:\.[jt]s)?["']/,
-      );
+    function walkTsFiles(dir: string): string[] {
+      const results: string[] = [];
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          results.push(...walkTsFiles(full));
+        } else if (entry.isFile() && entry.name.endsWith(".ts")) {
+          results.push(full);
+        }
+      }
+      return results;
+    }
+
+    function extractResolvedImports(file: string): string[] {
+      const raw = fs.readFileSync(file, "utf8");
+      const stripped = raw.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+      const re = /(?:from|import\s*\(|import)\s+["'](\.[^"']+)["']/g;
+      const resolved: string[] = [];
+      for (const match of stripped.matchAll(re)) {
+        resolved.push(path.resolve(path.dirname(file), match[1]).replaceAll("\\", "/").toLowerCase());
+      }
+      return resolved;
+    }
+
+    const storagePrefix = `${path.join(srcDir, "storage").replaceAll("\\", "/").toLowerCase()}/`;
+    const searchPrefix = `${path.join(srcDir, "search").replaceAll("\\", "/").toLowerCase()}/`;
+    const toolsPrefix = `${path.join(srcDir, "tools").replaceAll("\\", "/").toLowerCase()}/`;
+    const antigravityPrefix = `${path.join(srcDir, "adapters", "antigravity").replaceAll("\\", "/").toLowerCase()}/`;
+    const cursorPrefix = `${path.join(srcDir, "adapters", "cursor").replaceAll("\\", "/").toLowerCase()}/`;
+
+    // 1. src/adapters/** must not import from storage/, search/, or tools/
+    const adapterFiles = walkTsFiles(path.join(srcDir, "adapters"));
+    expect(adapterFiles.length).toBeGreaterThan(0);
+    for (const file of adapterFiles) {
+      for (const imp of extractResolvedImports(file)) {
+        expect(imp.startsWith(storagePrefix), `${file} -> ${imp}`).toBe(false);
+        expect(imp.startsWith(searchPrefix), `${file} -> ${imp}`).toBe(false);
+        expect(imp.startsWith(toolsPrefix), `${file} -> ${imp}`).toBe(false);
+      }
+    }
+
+    // 2. src/storage/** must not import from search/, tools/, adapters/antigravity/, or adapters/cursor/
+    const storageFiles = walkTsFiles(path.join(srcDir, "storage"));
+    expect(storageFiles.length).toBeGreaterThan(0);
+    for (const file of storageFiles) {
+      for (const imp of extractResolvedImports(file)) {
+        expect(imp.startsWith(searchPrefix), `${file} -> ${imp}`).toBe(false);
+        expect(imp.startsWith(toolsPrefix), `${file} -> ${imp}`).toBe(false);
+        expect(imp.startsWith(antigravityPrefix), `${file} -> ${imp}`).toBe(false);
+        expect(imp.startsWith(cursorPrefix), `${file} -> ${imp}`).toBe(false);
+      }
+    }
+
+    // 3. src/search/**, src/artifacts.ts, and src/presentation.ts must not import from tools/
+    const upperFiles = [
+      ...walkTsFiles(path.join(srcDir, "search")),
+      path.join(srcDir, "artifacts.ts"),
+      path.join(srcDir, "presentation.ts"),
+    ];
+    expect(upperFiles.length).toBeGreaterThan(0);
+    for (const file of upperFiles) {
+      for (const imp of extractResolvedImports(file)) {
+        expect(imp.startsWith(toolsPrefix), `${file} -> ${imp}`).toBe(false);
+      }
     }
   });
 });

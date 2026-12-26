@@ -3,12 +3,22 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import type { PerToolStat, SessionData, StepData, TurnData } from "../adapters/types.js";
+import { loadConfig } from "../config.js";
 import { type HistoryStore, initDatabaseSchema, SqliteHistoryStore, setStore } from "../db.js";
 import { EMBEDDING_DIMENSION } from "../embeddings.js";
-import { handleListSessions } from "../index.js";
-import { buildNormalizedPathLikeClause, type NormalizedPathColumn, parseTimeRange } from "../storage/filters.js";
+import { createChronicleServer } from "../index.js";
+import { logger } from "../logger.js";
+import {
+  buildNormalizedPathLikeClause,
+  buildStepFilterClauses,
+  type NormalizedPathColumn,
+  parseTimeRange,
+  resolveTimeRange,
+} from "../storage/filters.js";
 import {
   buildThrashStatsSql,
   SESSION_ANCESTORS_CTE_SQL,
@@ -1246,6 +1256,7 @@ describe("SqliteHistoryStore Regression Tests & EXPLAIN QUERY PLAN", () => {
     const nullOnly = report.tools.find((t) => t.toolName === "tool_null_only");
     expect(alpha?.avgDurationMs).toBe(150);
     expect(nullOnly?.avgDurationMs).toBe(0);
+    expect(nullOnly?.maxDurationMs).toBeNull();
   });
 
   it("clears prior turns/steps on empty array update and tracks active error_count/total_turns/total_steps invariants", () => {
@@ -1530,9 +1541,15 @@ describe("SqliteHistoryStore Regression Tests & EXPLAIN QUERY PLAN", () => {
     const hits = store.searchTurnsFTS("chronicle_signal", 10);
     expect(hits.length).toBe(2);
     expect(hits[0]?.turnIndex).toBe(2);
-    expect(hits[0]?.userPrompt.length).toBe(500);
-    expect(hits[0]?.assistantSnippet.length).toBe(200);
+    expect(hits[0]?.userPrompt.length).toBe(longPrompt.length);
+    expect(hits[0]?.assistantSnippet.length).toBe(longAssistant.length);
     expect(hits[0]?.rank).toBeLessThan(hits[1]?.rank ?? 0);
+
+    const rankingHits = store.searchTurnsFTS("chronicle_signal", 10, { hydrateFullText: false });
+    expect(rankingHits.length).toBe(2);
+    expect(rankingHits[0]?.turnIndex).toBe(2);
+    expect(rankingHits[0]?.userPrompt.length).toBe(500);
+    expect(rankingHits[0]?.assistantSnippet.length).toBe(200);
   });
 
   it("normalizes invalid, fractional, and large finite LIMIT/OFFSET/lastTurns bounds across SQLite and MCP ingress", async () => {
@@ -1614,15 +1631,46 @@ describe("SqliteHistoryStore Regression Tests & EXPLAIN QUERY PLAN", () => {
     expect(store.listSessions({ offset: Number.POSITIVE_INFINITY })).toHaveLength(2);
     expect(store.getToolUsageStats({ limit: 1e20 }).tools.map((t) => t.toolName)).toEqual(["bounds_tool"]);
 
-    // MCP handleListSessions ingress offset clamping
-    setStore(store);
-    const res1e20 = await handleListSessions({ offset: 1e20, format: "json" });
-    expect(res1e20.isError).not.toBe(true);
-    expect(JSON.parse(res1e20.content[0].text)).toHaveLength(0);
+    // MCP list_sessions ingress offset handling via v3 strict schema
+    const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
+    const mcpServer = createChronicleServer(loadConfig([], {}), {
+      store,
+      adapters: [],
+      closeStore: () => {},
+    });
+    const client = new Client({ name: "hs-bounds-client", version: "1.0.0" });
+    await Promise.all([mcpServer.connect(sTrans), client.connect(cTrans)]);
+    try {
+      const resMaxSafe = await client.callTool({
+        name: "list_sessions",
+        arguments: { offset: Number.MAX_SAFE_INTEGER, format: "json" },
+      });
+      expect(resMaxSafe.isError).not.toBe(true);
+      const parsedMaxSafe = JSON.parse((resMaxSafe.content as Array<{ text: string }>)[0].text) as {
+        sessions: unknown[];
+        totalCount: number;
+        hasMore: boolean;
+      };
+      expect(parsedMaxSafe.sessions).toEqual([]);
+      expect(parsedMaxSafe.hasMore).toBe(false);
+      expect(parsedMaxSafe.totalCount).toBeGreaterThanOrEqual(2);
 
-    const resInf = await handleListSessions({ offset: Number.POSITIVE_INFINITY, format: "json" });
-    expect(resInf.isError).not.toBe(true);
-    expect(JSON.parse(resInf.content[0].text).length).toBeGreaterThanOrEqual(2);
+      // Zod v4 z.number().int() enforces safe integer range (<= MAX_SAFE_INTEGER) and rejects 1e20 / Infinity.
+      const res1e20 = await client.callTool({
+        name: "list_sessions",
+        arguments: { offset: 1e20, format: "json" },
+      });
+      expect(res1e20.isError).toBe(true);
+
+      const resInf = await client.callTool({
+        name: "list_sessions",
+        arguments: { offset: Number.POSITIVE_INFINITY, format: "json" },
+      });
+      expect(resInf.isError).toBe(true);
+    } finally {
+      await client.close();
+      await mcpServer.close();
+    }
   });
 
   it("detects true consecutive ERROR runs in thrashingTools across interleaved agent steps and ignores runs broken by DONE", () => {
@@ -2009,12 +2057,15 @@ describe("SqliteHistoryStore Regression Tests & EXPLAIN QUERY PLAN", () => {
       const thrashSql = buildThrashStatsSql("SELECT id FROM sessions ORDER BY last_active_at DESC LIMIT ?");
 
       const assertThrashPlan = () => {
-        const rows = db.prepare(`EXPLAIN QUERY PLAN ${thrashSql}`).all(30) as Array<{ detail: string }>;
+        const rows = db.prepare(`EXPLAIN QUERY PLAN ${thrashSql}`).all(30, 3, 3) as Array<{ detail: string }>;
         const details = rows.map((r) => r.detail);
         expect(details.some((d) => d.includes("USING INDEX idx_steps_exec_err"))).toBe(true);
         expect(details.some((d) => d.includes("SEARCH st USING INDEX idx_steps_session_turn"))).toBe(true);
+        expect(details.some((d) => d.includes("SEARCH sp USING INTEGER PRIMARY KEY"))).toBe(true);
         expect(details.some((d) => /\bSCAN st\b/.test(d))).toBe(false);
-        expect(details.some((d) => d.includes("AUTOMATIC"))).toBe(false);
+        expect(details.some((d) => /\b(st|sp|sessions|transcript_steps|step_payloads)\b.*AUTOMATIC/.test(d))).toBe(
+          false,
+        );
       };
 
       assertThrashPlan();
@@ -2023,6 +2074,1007 @@ describe("SqliteHistoryStore Regression Tests & EXPLAIN QUERY PLAN", () => {
     } finally {
       db.close();
     }
+  });
+
+  it("resolveSessionIdDetailed enforces exact ordered resolution, ambiguity candidates, and safe getter behavior", () => {
+    const store = createMemoryStore();
+    const save = (id: string, title: string, adapter: string, createdAt: number, lastActiveAt: number) =>
+      store.saveSession(
+        {
+          id,
+          adapter,
+          title,
+          createdAt,
+          lastActiveAt,
+          firstPrompt: "test",
+          artifacts: ["plan.md"],
+        },
+        [{ turnIndex: 1, userPrompt: "hello", assistantResponse: "world", createdAt }],
+        [
+          {
+            stepIndex: 1,
+            turnIndex: 1,
+            stepOrder: 1,
+            category: "user",
+            status: "DONE",
+            content: "hi",
+            createdAt: lastActiveAt,
+          },
+        ],
+      );
+
+    // 6 sessions sharing prefix "sharedpx" (verify LIMIT 5 & ordering last_active_at DESC, created_at DESC)
+    save("sharedpx-1", "Oldest", "antigravity", 1000, 1000);
+    save("sharedpx-2", "Tie Older Created", "cursor", 2000, 5000);
+    save("sharedpx-3", "Tie Newer Created", "antigravity", 3000, 5000);
+    save("sharedpx-4", "Mid", "cursor", 4000, 4000);
+    save("sharedpx-5", "High", "antigravity", 5000, 6000);
+    save("sharedpx-6", "Highest", "cursor", 6000, 7000);
+
+    const amb = store.resolveSessionIdDetailed("sharedpx");
+    expect(amb.status).toBe("ambiguous");
+    expect(amb.id).toBeUndefined();
+    expect(amb.candidates).toHaveLength(5);
+    expect(amb.candidates).toEqual([
+      { id: "sharedpx-6", title: "Highest", adapter: "cursor", lastActiveAt: 7000 },
+      { id: "sharedpx-5", title: "High", adapter: "antigravity", lastActiveAt: 6000 },
+      { id: "sharedpx-3", title: "Tie Newer Created", adapter: "antigravity", lastActiveAt: 5000 },
+      { id: "sharedpx-2", title: "Tie Older Created", adapter: "cursor", lastActiveAt: 5000 },
+      { id: "sharedpx-4", title: "Mid", adapter: "cursor", lastActiveAt: 4000 },
+    ]);
+
+    // Dependent getters return null / empty on ambiguous prefix
+    expect(store.getSession("sharedpx")).toBeNull();
+    expect(store.getTurns("sharedpx")).toEqual([]);
+    expect(store.getSteps("sharedpx")).toEqual([]);
+    expect(store.getStepsForTurns("sharedpx", [1]).get(1)).toEqual([]);
+    expect(store.getSubtreeSessionIds("sharedpx")).toEqual([]);
+    expect(store.getArtifactDescriptors("sharedpx")).toEqual([]);
+
+    // Case-collision: two sessions differing only in ID casing
+    save("AbcDef1", "Upper Case", "antigravity", 1000, 2000);
+    save("abcdef1", "Lower Case", "cursor", 1000, 3000);
+    expect(store.resolveSessionIdDetailed("AbcDef1")).toEqual({ status: "exact", id: "AbcDef1" });
+    expect(store.resolveSessionIdDetailed("abcdef1")).toEqual({ status: "exact", id: "abcdef1" });
+    const caseAmb = store.resolveSessionIdDetailed("ABCDEF1");
+    expect(caseAmb.status).toBe("ambiguous");
+    expect(caseAmb.candidates?.map((c) => c.id)).toEqual(["abcdef1", "AbcDef1"]);
+    expect(store.getSession("ABCDEF1")).toBeNull();
+
+    // Unique >=6-char prefix and case-insensitive single exact match
+    save("UniqueId99", "Unique", "antigravity", 1000, 1000);
+    expect(store.resolveSessionIdDetailed("uniqueid")).toEqual({ status: "prefix", id: "UniqueId99" });
+    expect(store.resolveSessionIdDetailed("uniqueid99")).toEqual({ status: "exact", id: "UniqueId99" });
+
+    // Boundary cases: invalid_prefix vs not_found vs short exact
+    save("s1", "Short", "antigravity", 1000, 1000);
+    expect(store.resolveSessionIdDetailed("")).toEqual({ status: "invalid_prefix" });
+    expect(store.resolveSessionIdDetailed("   ")).toEqual({ status: "invalid_prefix" });
+    expect(store.resolveSessionIdDetailed("abcde")).toEqual({ status: "invalid_prefix" });
+    expect(store.resolveSessionIdDetailed("a".repeat(129))).toEqual({ status: "invalid_prefix" });
+    expect(store.resolveSessionIdDetailed("bad/id!")).toEqual({ status: "invalid_prefix" });
+    expect(store.resolveSessionIdDetailed("deadbeef")).toEqual({ status: "not_found" });
+    expect(store.resolveSessionIdDetailed("s1")).toEqual({ status: "exact", id: "s1" });
+  });
+
+  it("parseJsonColumn guards malformed and wrong-shape JSON across all session mapping sites", () => {
+    const dbPath = path.join(tempDbDir, `json-guard-${Date.now()}.db`);
+    const store = new SqliteHistoryStore(dbPath);
+    const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const rawDb = new DatabaseSync(dbPath);
+    try {
+      store.saveSession({
+        id: "jg-root",
+        adapter: "antigravity",
+        title: "Root",
+        createdAt: 1000,
+        lastActiveAt: 2000,
+        firstPrompt: "root",
+        artifacts: ["root.md"],
+        filesTouched: ["src/root.ts"],
+        metadata: { ok: true },
+      });
+      store.saveSession({
+        id: "jg-bad-child",
+        adapter: "cursor",
+        title: "Bad Child",
+        parentId: "jg-root",
+        rootId: "jg-root",
+        depth: 1,
+        createdAt: 2000,
+        lastActiveAt: 3000,
+        firstPrompt: "bad",
+      });
+      store.saveSession({
+        id: "jg-good-child",
+        adapter: "cursor",
+        title: "Good Child",
+        parentId: "jg-root",
+        rootId: "jg-root",
+        depth: 1,
+        createdAt: 3000,
+        lastActiveAt: 4000,
+        firstPrompt: "good",
+        artifacts: ["valid.md"],
+      });
+
+      // Seed malformed JSON and wrong-shape JSON directly via raw SQLite handle
+      rawDb
+        .prepare(
+          "UPDATE sessions SET artifacts = '{not-json', files_touched = '{\"obj\":1}', metadata = '[1,2]' WHERE id = ?",
+        )
+        .run("jg-bad-child");
+
+      // 1. getSession
+      const bad = store.getSession("jg-bad-child");
+      expect(bad?.artifacts).toEqual([]);
+      expect(bad?.filesTouched).toEqual([]);
+      expect(bad?.metadata).toEqual({});
+      expect(warnSpy).toHaveBeenCalledWith(
+        "storage.artifacts_json_invalid",
+        expect.any(String),
+        expect.objectContaining({ entityId: "jg-bad-child" }),
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        "storage.files_touched_json_invalid",
+        expect.any(String),
+        expect.objectContaining({ entityId: "jg-bad-child" }),
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        "storage.metadata_json_invalid",
+        expect.any(String),
+        expect.objectContaining({ entityId: "jg-bad-child" }),
+      );
+
+      // 2. listSessionsWithCount (without filePath filter)
+      warnSpy.mockClear();
+      const listed = store.listSessionsWithCount();
+      const listedBad = listed.sessions.find((s) => s.id === "jg-bad-child");
+      expect(listedBad?.artifacts).toEqual([]);
+      expect(listedBad?.filesTouched).toEqual([]);
+      expect(listedBad?.metadata).toEqual({});
+      expect(warnSpy).toHaveBeenCalledWith(
+        "storage.artifacts_json_invalid",
+        expect.any(String),
+        expect.objectContaining({ entityId: "jg-bad-child" }),
+      );
+
+      // 3. getSessionRelationship (non-current child node)
+      warnSpy.mockClear();
+      const rel = store.getSessionRelationship("jg-root");
+      const relBad = rel?.children.find((c) => c.id === "jg-bad-child");
+      const relGood = rel?.children.find((c) => c.id === "jg-good-child");
+      expect(relBad?.artifacts).toEqual([]);
+      expect(relGood?.artifacts).toEqual(["valid.md"]);
+      expect(warnSpy).toHaveBeenCalledWith(
+        "storage.artifacts_json_invalid",
+        expect.any(String),
+        expect.objectContaining({ entityId: "jg-bad-child" }),
+      );
+
+      // 4. getArtifactDescriptors (bad row alongside valid sibling)
+      warnSpy.mockClear();
+      const descs = store.getArtifactDescriptors("jg-root", true);
+      expect(descs).toHaveLength(2);
+      expect(descs).toEqual(
+        expect.arrayContaining([
+          { sessionId: "jg-root", filename: "root.md" },
+          { sessionId: "jg-good-child", filename: "valid.md" },
+        ]),
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        "storage.artifacts_json_invalid",
+        expect.any(String),
+        expect.objectContaining({ entityId: "jg-bad-child" }),
+      );
+    } finally {
+      warnSpy.mockRestore();
+      rawDb.close();
+      store.close();
+    }
+  });
+
+  it("listSessionsWithCount supports extended filters, sorting, json_each filePath matching, and missingSessionIds", () => {
+    const dbPath = path.join(tempDbDir, `list-ext-${Date.now()}.db`);
+    const store = new SqliteHistoryStore(dbPath);
+    const rawDb = new DatabaseSync(dbPath);
+    try {
+      store.saveSession(
+        {
+          id: "ls-root",
+          adapter: "antigravity",
+          title: "Root",
+          projectPath: "C:\\Repo\\One",
+          createdAt: 1000,
+          lastActiveAt: 5000,
+          totalTokens: 100,
+          totalTurns: 2,
+          totalSteps: 5,
+          errorCount: 0,
+          firstPrompt: "r",
+          filesTouched: ["src\\Alpha\\File.ts"],
+          lifecycle: { status: "completed", hasTurnCompletion: true },
+        },
+        [{ turnIndex: 1, userPrompt: "u", assistantResponse: "a", errorCount: 0, createdAt: 1000 }],
+      );
+      store.saveSession(
+        {
+          id: "ls-sub",
+          adapter: "cursor",
+          title: "Sub",
+          projectPath: "C:\\Repo\\One",
+          parentId: "ls-root",
+          rootId: "ls-root",
+          depth: 1,
+          createdAt: 2000,
+          lastActiveAt: 9000,
+          totalTokens: 500,
+          totalTurns: 4,
+          totalSteps: 12,
+          errorCount: 3,
+          firstPrompt: "s",
+          lifecycle: { status: "in_flight", hasTurnCompletion: false },
+        },
+        [{ turnIndex: 1, userPrompt: "u", assistantResponse: "a", errorCount: 3, createdAt: 2000 }],
+      );
+      store.saveSession(
+        {
+          id: "ls-bad-json",
+          adapter: "antigravity",
+          title: "Malformed files_touched",
+          createdAt: 3000,
+          lastActiveAt: 4000,
+          firstPrompt: "b",
+        },
+        [],
+        [
+          {
+            stepIndex: 1,
+            turnIndex: 1,
+            stepOrder: 1,
+            category: "execution",
+            status: "DONE",
+            toolName: "read_file",
+            filePath: "C:/Other/Path.ts",
+            createdAt: 4000,
+          },
+        ],
+      );
+      rawDb.prepare("UPDATE sessions SET files_touched = '{broken' WHERE id = 'ls-bad-json'").run();
+
+      // rootId, onlySubagents, lifecycleStatus
+      expect(store.listSessionsWithCount({ rootId: "ls-root" }).sessions.map((s) => s.id)).toEqual(["ls-sub"]);
+      expect(store.listSessionsWithCount({ onlySubagents: true }).sessions.map((s) => s.id)).toEqual(["ls-sub"]);
+      expect(store.listSessionsWithCount({ lifecycleStatus: "in_flight" }).sessions.map((s) => s.id)).toEqual([
+        "ls-sub",
+      ]);
+
+      // Sorting
+      expect(store.listSessionsWithCount({ sortBy: "tokens" }).sessions[0].id).toBe("ls-sub");
+      expect(store.listSessionsWithCount({ sortBy: "turns" }).sessions[0].id).toBe("ls-sub");
+      expect(store.listSessionsWithCount({ sortBy: "steps" }).sessions[0].id).toBe("ls-sub");
+      expect(store.listSessionsWithCount({ sortBy: "errors" }).sessions[0].id).toBe("ls-sub");
+
+      // timeField: "created"
+      expect(
+        store
+          .listSessionsWithCount({ timeField: "created", timeRange: { start: 1500, end: 2500 } })
+          .sessions.map((s) => s.id),
+      ).toEqual(["ls-sub"]);
+
+      // filePath matching: bidirectional slashes, mixed case, files_touched-only, negative control, malformed JSON safe
+      expect(store.listSessionsWithCount({ filePath: "src/alpha/file.ts" }).sessions.map((s) => s.id)).toEqual([
+        "ls-root",
+      ]);
+      expect(store.listSessionsWithCount({ filePath: "c:\\other\\path.ts" }).sessions.map((s) => s.id)).toEqual([
+        "ls-bad-json",
+      ]);
+      expect(store.listSessionsWithCount({ filePath: "no/such/file.ts" }).sessions).toEqual([]);
+
+      // Pagination + totalCount + hasMore + missingSessionIds
+      const page = store.listSessionsWithCount({ limit: 1, offset: 0 });
+      expect(page.sessions).toHaveLength(1);
+      expect(page.totalCount).toBe(3);
+      expect(page.hasMore).toBe(true);
+
+      const withMissing = store.listSessionsWithCount({ sessionIds: ["ls-root", "missing-id", "ls-root"] });
+      expect(withMissing.sessions.map((s) => s.id)).toEqual(["ls-root"]);
+      expect(withMissing.totalCount).toBe(1);
+      expect(withMissing.missingSessionIds).toEqual(["missing-id"]);
+
+      // Empty sessionIds short-circuit
+      expect(store.listSessionsWithCount({ sessionIds: [] })).toEqual({ sessions: [], totalCount: 0, hasMore: false });
+
+      // >1,000 sessionIds via json_each(?)
+      const manyIds = Array.from({ length: 1200 }, (_, i) => `missing-${i}`);
+      manyIds.push("ls-root");
+      const manyRes = store.listSessionsWithCount({ sessionIds: manyIds });
+      expect(manyRes.sessions.map((s) => s.id)).toEqual(["ls-root"]);
+      expect(manyRes.missingSessionIds).toHaveLength(1200);
+    } finally {
+      rawDb.close();
+      store.close();
+    }
+  });
+
+  it("listProjects and getIndexHealth aggregate session, turn, and embedding metadata", () => {
+    const store = createMemoryStore();
+    const vec = createDenseVector(1);
+    store.saveSession(
+      {
+        id: "proj-a-1",
+        adapter: "antigravity",
+        title: "A1",
+        projectPath: "/repo/alpha",
+        createdAt: 1000,
+        lastActiveAt: 2000,
+        totalTokens: 100,
+        firstPrompt: "a1",
+        lifecycle: { status: "completed", hasTurnCompletion: true },
+      },
+      [
+        {
+          turnIndex: 1,
+          userPrompt: "u1",
+          assistantResponse: "a1",
+          errorCount: 1,
+          turnVector: vec,
+          embeddingModel: "m1",
+          createdAt: 1000,
+        },
+        { turnIndex: 2, userPrompt: "u2", assistantResponse: "a2", errorCount: 0, createdAt: 2000 },
+        {
+          turnIndex: 3,
+          userPrompt: "undone",
+          assistantResponse: "x",
+          isUndone: true,
+          turnVector: vec,
+          createdAt: 2500,
+        },
+      ],
+    );
+    store.saveSession(
+      {
+        id: "proj-a-2",
+        adapter: "cursor",
+        title: "A2",
+        projectPath: "/repo/alpha",
+        createdAt: 2000,
+        lastActiveAt: 5000,
+        totalTokens: 200,
+        firstPrompt: "a2",
+        lifecycle: { status: "in_flight", hasTurnCompletion: false },
+      },
+      [
+        {
+          turnIndex: 1,
+          userPrompt: "u3",
+          assistantResponse: "a3",
+          errorCount: 0,
+          turnVector: vec,
+          embeddingModel: "m2",
+          createdAt: 5000,
+        },
+      ],
+    );
+    store.saveSession(
+      {
+        id: "proj-b-1",
+        adapter: "cursor",
+        title: "B1",
+        projectPath: "/repo/beta",
+        createdAt: 3000,
+        lastActiveAt: 3000,
+        totalTokens: 50,
+        firstPrompt: "b1",
+        lifecycle: { status: "completed", hasTurnCompletion: true },
+      },
+      [{ turnIndex: 1, userPrompt: "u4", assistantResponse: "a4", errorCount: 0, createdAt: 3000 }],
+    );
+
+    const projects = store.listProjects();
+    expect(projects).toEqual([
+      {
+        projectPath: "/repo/alpha",
+        isActiveProject: true,
+        sessionCount: 2,
+        errorSessionCount: 1,
+        totalTurns: 3,
+        totalTokens: 300,
+        lastActiveAt: 5000,
+        adapters: ["antigravity", "cursor"],
+      },
+      {
+        projectPath: "/repo/beta",
+        isActiveProject: false,
+        sessionCount: 1,
+        errorSessionCount: 0,
+        totalTurns: 1,
+        totalTokens: 50,
+        lastActiveAt: 3000,
+        adapters: ["cursor"],
+      },
+    ]);
+
+    expect(store.listProjects({ sortBy: "path" }).map((p) => p.projectPath)).toEqual(["/repo/alpha", "/repo/beta"]);
+    expect(store.listProjects({ adapter: "antigravity" }).map((p) => p.projectPath)).toEqual(["/repo/alpha"]);
+
+    const health = store.getIndexHealth();
+    expect(health).toEqual({
+      activeProjectPath: "/repo/alpha",
+      totalSessions: 3,
+      sessionsByAdapter: { antigravity: 1, cursor: 2 },
+      sessionsByLifecycle: { completed: 2, in_flight: 1 },
+      activeTurns: 4,
+      embeddedTurns: 2,
+      embeddingCoveragePct: 50,
+      embeddingModels: { m1: 1, m2: 1 },
+      vectorIndexMode: "empty",
+    });
+  });
+
+  it("resolveTimeRange validates object bounds and preserves string parity", () => {
+    expect(resolveTimeRange(undefined)).toBeNull();
+    expect(resolveTimeRange({ start: 1000, end: 2000 })).toEqual({ start: 1000, end: 2000 });
+    expect(resolveTimeRange({ start: 1000, end: null })).toEqual({ start: 1000, end: null });
+    expect(resolveTimeRange({ start: null, end: 2000 })).toEqual({ start: null, end: 2000 });
+    expect(resolveTimeRange("1000..2000")).toEqual(resolveTimeRange({ start: 1000, end: 2000 }));
+    expect(() => resolveTimeRange({ start: null, end: null })).toThrow(/provide start, end, or both/);
+    expect(() => resolveTimeRange({ start: Number.NaN, end: null })).toThrow(/start bound/);
+    expect(() => resolveTimeRange({ start: null, end: 1.5 })).toThrow(/end bound/);
+    expect(() => resolveTimeRange({ start: 3000, end: 1000 })).toThrow(/less than or equal/);
+  });
+
+  it("supports two-phase full-text search, hydrateFullText toggle, getTurnsByIds, and FTS5 error propagation", () => {
+    const dbPath = path.join(tempDbDir, `two-phase-${Date.now()}.db`);
+    const store = new SqliteHistoryStore(dbPath);
+    const consoleErrSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const rawDb = new DatabaseSync(dbPath);
+    try {
+      const longPrompt = `twophasetoken ${"P".repeat(1100)}`;
+      const longResponse = `answerbody ${"R".repeat(1100)}`;
+      const vec = createDenseVector(1);
+      store.saveSession(
+        {
+          id: "tp-sess",
+          adapter: "antigravity",
+          title: "Two Phase",
+          parentId: null,
+          rootId: "tp-sess",
+          createdAt: 1000,
+          lastActiveAt: 2000,
+          firstPrompt: "tp",
+          lifecycle: { status: "completed", hasTurnCompletion: true },
+        },
+        [
+          {
+            turnIndex: 1,
+            userPrompt: longPrompt,
+            assistantResponse: longResponse,
+            toolCount: 4,
+            errorCount: 1,
+            durationMs: 250,
+            inputTokens: 100,
+            outputTokens: 50,
+            thinkingTokens: 10,
+            turnVector: vec,
+            isUndone: false,
+            createdAt: 1000,
+          },
+          {
+            turnIndex: 2,
+            userPrompt: "twophasetoken undone",
+            assistantResponse: "undone response",
+            isUndone: true,
+            createdAt: 2000,
+          },
+        ],
+      );
+
+      // FTS default (hydrateFullText omitted -> true) returns full untruncated text + turnId
+      const ftsFull = store.searchTurnsFTS("twophasetoken", 5);
+      expect(ftsFull).toHaveLength(1);
+      expect(typeof ftsFull[0].turnId).toBe("number");
+      expect(ftsFull[0].userPrompt.length).toBe(longPrompt.length);
+      expect(ftsFull[0].assistantSnippet.length).toBe(longResponse.length);
+
+      // FTS ranking-only (hydrateFullText: false) retains bounded SUBSTR
+      const ftsCompact = store.searchTurnsFTS("twophasetoken", 5, { hydrateFullText: false });
+      expect(ftsCompact).toHaveLength(1);
+      expect(ftsCompact[0].turnId).toBe(ftsFull[0].turnId);
+      expect(ftsCompact[0].userPrompt.length).toBe(500);
+      expect(ftsCompact[0].assistantSnippet.length).toBe(200);
+
+      // Vector default vs hydrateFullText: false
+      const vecFull = store.searchTurnsVector(vec, 5);
+      expect(vecFull).toHaveLength(1);
+      expect(vecFull[0].turnId).toBe(ftsFull[0].turnId);
+      expect(vecFull[0].userPrompt.length).toBe(longPrompt.length);
+      expect(vecFull[0].assistantSnippet.length).toBe(longResponse.length);
+
+      const vecCompact = store.searchTurnsVector(vec, 5, { hydrateFullText: false });
+      expect(vecCompact).toHaveLength(1);
+      expect(vecCompact[0].turnId).toBe(ftsFull[0].turnId);
+      expect(vecCompact[0].userPrompt.length).toBe(500);
+      expect(vecCompact[0].assistantSnippet.length).toBe(200);
+
+      // getTurnsByIds excludes is_undone = 1 and returns exact camelCase fields
+      const undoneRow = rawDb
+        .prepare("SELECT id FROM transcript_turns WHERE session_id = 'tp-sess' AND is_undone = 1")
+        .get() as { id: number };
+      const hydrated = store.getTurnsByIds([ftsFull[0].turnId, Number(undoneRow.id)]);
+      expect(hydrated.size).toBe(1);
+      expect(hydrated.has(Number(undoneRow.id))).toBe(false);
+      expect(hydrated.get(ftsFull[0].turnId)).toEqual({
+        turnId: ftsFull[0].turnId,
+        sessionId: "tp-sess",
+        turnIndex: 1,
+        userPrompt: longPrompt,
+        assistantResponse: longResponse,
+        toolCount: 4,
+        errorCount: 1,
+        durationMs: 250,
+        inputTokens: 100,
+        outputTokens: 50,
+        thinkingTokens: 10,
+        adapter: "antigravity",
+        parentId: null,
+        rootId: "tp-sess",
+        lifecycle: "completed",
+      });
+      expect(store.getTurnsByIds([]).size).toBe(0);
+
+      // FTS5 query error propagates with zero console.error calls
+      rawDb.exec("DROP TABLE transcript_turns_fts;");
+      expect(() => store.searchTurnsFTS("twophasetoken", 5)).toThrow();
+      expect(consoleErrSpy).not.toHaveBeenCalled();
+    } finally {
+      consoleErrSpy.mockRestore();
+      rawDb.close();
+      store.close();
+    }
+  });
+
+  it("validates buildStepFilterClauses alias allowlist and getSteps/getStepsForTurns startStep/endStep ranges", () => {
+    const params: unknown[] = [];
+    const sql = buildStepFilterClauses({ serverName: "native", status: "ERROR" }, "1=1", params, "st");
+    expect(sql).toContain("st.is_undone = 0");
+    expect(sql).toContain("(st.server_name IS NULL OR st.server_name = 'native')");
+    expect(() => buildStepFilterClauses({}, "1=1", [], "evil" as unknown as "" | "st")).toThrow(RangeError);
+    expect(() => buildStepFilterClauses({}, "1=1", [], "toString" as unknown as "" | "st")).toThrow(RangeError);
+
+    const store = createMemoryStore();
+    store.saveSession(
+      {
+        id: "step-range-sess",
+        adapter: "antigravity",
+        title: "Step Range",
+        createdAt: 1000,
+        lastActiveAt: 4000,
+        firstPrompt: "range",
+      },
+      [],
+      [0, 1, 2, 3].map((idx) => ({
+        stepIndex: idx,
+        turnIndex: 1,
+        stepOrder: idx,
+        category: "execution" as const,
+        status: "DONE",
+        toolName: "read_file",
+        createdAt: 1000 + idx * 100,
+      })),
+    );
+
+    // Inclusive [1, 2], single-sided, and exact match
+    expect(store.getSteps("step-range-sess", { startStep: 1, endStep: 2 }).map((s) => s.stepIndex)).toEqual([1, 2]);
+    expect(store.getSteps("step-range-sess", { startStep: 2 }).map((s) => s.stepIndex)).toEqual([2, 3]);
+    expect(store.getSteps("step-range-sess", { endStep: 1 }).map((s) => s.stepIndex)).toEqual([0, 1]);
+    expect(store.getSteps("step-range-sess", { startStep: 2, endStep: 2 }).map((s) => s.stepIndex)).toEqual([2]);
+
+    const byTurn = store.getStepsForTurns("step-range-sess", [1], { startStep: 1, endStep: 2 });
+    expect(byTurn.get(1)?.map((s) => s.stepIndex)).toEqual([1, 2]);
+
+    // Boundary RangeError rejections on stepIndex/startStep/endStep
+    for (const bad of [-1, 1.5, Number.NaN]) {
+      expect(() => store.getSteps("step-range-sess", { stepIndex: bad })).toThrow(RangeError);
+      expect(() => store.getSteps("step-range-sess", { startStep: bad })).toThrow(RangeError);
+      expect(() => store.getSteps("step-range-sess", { endStep: bad })).toThrow(RangeError);
+      expect(() => store.getStepsForTurns("step-range-sess", [1], { startStep: bad })).toThrow(RangeError);
+      expect(() => store.getStepsForTurns("step-range-sess", [1], { endStep: bad })).toThrow(RangeError);
+    }
+    expect(() => store.getSteps("step-range-sess", { startStep: 3, endStep: 1 })).toThrow(RangeError);
+    expect(() => store.getStepsForTurns("step-range-sess", [1], { startStep: 3, endStep: 1 })).toThrow(RangeError);
+  });
+
+  it("getToolUsageStats expands PerToolStat, coalesces NULL/'native', validates bounds, scales past 30/1000 sessions, and guarantees deterministic latest errors", () => {
+    const store = createMemoryStore();
+
+    // Validation boundaries
+    expect(store.getToolUsageStats({ sessionIds: [] })).toEqual({
+      summary: { totalTools: 0, totalCalls: 0, totalErrors: 0, overallFailureRate: 0 },
+      tools: [],
+      thrashingTools: [],
+    });
+    for (const bad of [-1, 1.5, Number.NaN]) {
+      expect(() => store.getToolUsageStats({ minCalls: bad })).toThrow(RangeError);
+    }
+    for (const bad of [0, -1, 1.5, Number.NaN]) {
+      expect(() => store.getToolUsageStats({ thrashThreshold: bad })).toThrow(RangeError);
+    }
+
+    // Coalescing NULL + 'native' + discriminating mcp_other + other tool + pending/duration/distinctSessions
+    store.saveSession(
+      { id: "tus-1", adapter: "antigravity", title: "T1", createdAt: 1000, lastActiveAt: 2000, firstPrompt: "t1" },
+      [],
+      [
+        // NULL serverName + 'boom' (2 errors + 1 pending)
+        {
+          stepIndex: 1,
+          turnIndex: 1,
+          stepOrder: 1,
+          category: "execution",
+          status: "ERROR",
+          toolName: "boom",
+          errorMessage: "e1",
+          toolDurationMs: 100,
+          createdAt: 1000,
+        },
+        {
+          stepIndex: 2,
+          turnIndex: 1,
+          stepOrder: 2,
+          category: "execution",
+          status: "ERROR",
+          toolName: "boom",
+          errorMessage: "e2",
+          toolDurationMs: 300,
+          createdAt: 1100,
+        },
+        // literal 'native' + 'boom' (1 error -> makes 3 consecutive errors with NULL!)
+        {
+          stepIndex: 3,
+          turnIndex: 1,
+          stepOrder: 3,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "boom",
+          errorMessage: "e3",
+          toolDurationMs: 200,
+          createdAt: 1200,
+        },
+        {
+          stepIndex: 4,
+          turnIndex: 1,
+          stepOrder: 4,
+          category: "execution",
+          status: "PENDING",
+          serverName: "native",
+          toolName: "boom",
+          createdAt: 1300,
+        },
+        // Distractors that must be excluded by serverName: 'native' + toolName: 'boom'
+        {
+          stepIndex: 5,
+          turnIndex: 1,
+          stepOrder: 5,
+          category: "execution",
+          status: "ERROR",
+          serverName: "mcp_other",
+          toolName: "boom",
+          errorMessage: "other",
+          createdAt: 1400,
+        },
+        {
+          stepIndex: 6,
+          turnIndex: 1,
+          stepOrder: 6,
+          category: "execution",
+          status: "DONE",
+          serverName: "native",
+          toolName: "other",
+          createdAt: 1500,
+        },
+      ],
+    );
+    store.saveSession(
+      { id: "tus-2", adapter: "antigravity", title: "T2", createdAt: 2000, lastActiveAt: 3000, firstPrompt: "t2" },
+      [],
+      [
+        // Small thrashing tool (2 consecutive errors, 2 calls total) to verify minCalls drops it from thrashingTools too
+        {
+          stepIndex: 1,
+          turnIndex: 1,
+          stepOrder: 1,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "tiny_thrash",
+          errorMessage: "tiny1",
+          createdAt: 2000,
+        },
+        {
+          stepIndex: 2,
+          turnIndex: 1,
+          stepOrder: 2,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "tiny_thrash",
+          errorMessage: "tiny2",
+          createdAt: 2100,
+        },
+      ],
+    );
+
+    const nativeBoom = store.getToolUsageStats({
+      sessionIds: ["tus-1"],
+      serverName: "native",
+      toolName: "boom",
+      minCalls: 0,
+      thrashThreshold: 3,
+    });
+    expect(nativeBoom.summary.totalTools).toBe(1);
+    expect(nativeBoom.tools).toHaveLength(1);
+    expect(nativeBoom.tools[0]).toMatchObject({
+      serverName: "native",
+      toolName: "boom",
+      totalCalls: 4,
+      errorCount: 3,
+      successCount: 0,
+      pendingCount: 1,
+      maxDurationMs: 300,
+      distinctSessions: 1,
+    });
+    expect(nativeBoom.thrashingTools).toHaveLength(1);
+    expect(nativeBoom.thrashingTools[0]).toMatchObject({
+      sessionId: "tus-1",
+      serverName: "native",
+      toolName: "boom",
+      consecutiveFailures: 3,
+      sampleError: "e3",
+    });
+
+    // minCalls + onlyThrashing keep summary and thrashingTools aligned
+    const filteredThrash = store.getToolUsageStats({
+      sessionIds: ["tus-1", "tus-2"],
+      thrashThreshold: 2,
+      minCalls: 3,
+      onlyThrashing: true,
+    });
+    expect(filteredThrash.tools.map((t) => t.toolName)).toEqual(["boom"]);
+    expect(filteredThrash.summary).toEqual({
+      totalTools: 1,
+      totalCalls: 4,
+      totalErrors: 3,
+      overallFailureRate: 75,
+    });
+    expect(filteredThrash.thrashingTools.every((t) => t.toolName === "boom")).toBe(true);
+
+    // thrashThreshold: 1 positive case
+    const t1 = store.getToolUsageStats({ sessionIds: ["tus-2"], thrashThreshold: 1 });
+    expect(t1.thrashingTools).toHaveLength(1);
+    expect(t1.thrashingTools[0].consecutiveFailures).toBe(2);
+
+    // >30 subtree sessions with limit omitted vs explicit limit
+    store.saveSession(
+      {
+        id: "sub-root",
+        adapter: "antigravity",
+        title: "Sub Root",
+        createdAt: 1000,
+        lastActiveAt: 1000,
+        firstPrompt: "r",
+      },
+      [],
+      [
+        {
+          stepIndex: 1,
+          turnIndex: 1,
+          stepOrder: 1,
+          category: "execution",
+          status: "DONE",
+          serverName: "srv",
+          toolName: "ping",
+          createdAt: 1000,
+        },
+      ],
+    );
+    for (let i = 1; i <= 35; i++) {
+      store.saveSession(
+        {
+          id: `sub-child-${i}`,
+          adapter: "antigravity",
+          title: `Child ${i}`,
+          parentId: "sub-root",
+          rootId: "sub-root",
+          depth: 1,
+          createdAt: 1000 + i,
+          lastActiveAt: 2000 + i,
+          firstPrompt: "c",
+        },
+        [],
+        [
+          {
+            stepIndex: 1,
+            turnIndex: 1,
+            stepOrder: 1,
+            category: "execution",
+            status: "DONE",
+            serverName: "srv",
+            toolName: "ping",
+            createdAt: 2000 + i,
+          },
+        ],
+      );
+    }
+    const subtreeStats = store.getToolUsageStats({ sessionIds: ["sub-root"], includeSubtree: true });
+    expect(subtreeStats.tools[0].distinctSessions).toBe(36);
+    expect(subtreeStats.tools[0].totalCalls).toBe(36);
+
+    const cappedSubtree = store.getToolUsageStats({ sessionIds: ["sub-root"], includeSubtree: true, limit: 5 });
+    expect(cappedSubtree.tools[0].distinctSessions).toBe(5);
+    expect(cappedSubtree.tools[0].totalCalls).toBe(5);
+
+    // >1,000 explicit sessionIds via json_each(?)
+    const hugeIds = Array.from({ length: 1200 }, (_, i) => `absent-${i}`);
+    hugeIds.push("tus-1");
+    const hugeRes = store.getToolUsageStats({ sessionIds: hugeIds, serverName: "native", toolName: "boom" });
+    expect(hugeRes.summary.totalTools).toBe(1);
+    expect(hugeRes.tools[0].totalCalls).toBe(4);
+
+    // Multi-run latest-error determinism (>500 chars untruncated), NULL/empty error run, and non-ERROR grp isolation
+    const longLatestError = `A_latest_error:${"L".repeat(600)}`;
+    store.saveSession(
+      { id: "det-sess", adapter: "antigravity", title: "Det", createdAt: 1000, lastActiveAt: 5000, firstPrompt: "d" },
+      [],
+      [
+        // Run 1: earlier qualifying run with lexicographically larger error "Z_old_error"
+        {
+          stepIndex: 1,
+          turnIndex: 1,
+          stepOrder: 1,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "flaky",
+          errorMessage: "Z_old_error",
+          createdAt: 1000,
+        },
+        {
+          stepIndex: 2,
+          turnIndex: 1,
+          stepOrder: 2,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "flaky",
+          errorMessage: "Z_old_error",
+          createdAt: 1100,
+        },
+        {
+          stepIndex: 3,
+          turnIndex: 1,
+          stepOrder: 3,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "flaky",
+          errorMessage: "Z_old_error",
+          createdAt: 1200,
+        },
+        // Breaker DONE step
+        {
+          stepIndex: 4,
+          turnIndex: 1,
+          stepOrder: 4,
+          category: "execution",
+          status: "DONE",
+          serverName: "native",
+          toolName: "flaky",
+          errorMessage: "DO_NOT_LEAK",
+          createdAt: 1300,
+        },
+        // Run 2: later qualifying run with lexicographically smaller >500 char error
+        {
+          stepIndex: 5,
+          turnIndex: 1,
+          stepOrder: 5,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "flaky",
+          errorMessage: "mid_err",
+          createdAt: 1400,
+        },
+        {
+          stepIndex: 6,
+          turnIndex: 1,
+          stepOrder: 6,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "flaky",
+          errorMessage: longLatestError,
+          createdAt: 1500,
+        },
+        {
+          stepIndex: 7,
+          turnIndex: 1,
+          stepOrder: 7,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "flaky",
+          errorMessage: "",
+          createdAt: 1600,
+        },
+
+        // Tool with all NULL/empty ERROR messages + DONE step carrying errorMessage (must NOT leak!)
+        {
+          stepIndex: 10,
+          turnIndex: 1,
+          stepOrder: 10,
+          category: "execution",
+          status: "DONE",
+          serverName: "native",
+          toolName: "silent_fail",
+          errorMessage: "NON_ERROR_LEAK_1",
+          createdAt: 2000,
+        },
+        {
+          stepIndex: 11,
+          turnIndex: 1,
+          stepOrder: 11,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "silent_fail",
+          createdAt: 2100,
+        },
+        {
+          stepIndex: 12,
+          turnIndex: 1,
+          stepOrder: 12,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "silent_fail",
+          errorMessage: "",
+          createdAt: 2200,
+        },
+        {
+          stepIndex: 13,
+          turnIndex: 1,
+          stepOrder: 13,
+          category: "execution",
+          status: "ERROR",
+          serverName: "native",
+          toolName: "silent_fail",
+          createdAt: 2300,
+        },
+        {
+          stepIndex: 14,
+          turnIndex: 1,
+          stepOrder: 14,
+          category: "execution",
+          status: "PENDING",
+          serverName: "native",
+          toolName: "silent_fail",
+          errorMessage: "NON_ERROR_LEAK_2",
+          createdAt: 2400,
+        },
+      ],
+    );
+
+    const det = store.getToolUsageStats({ sessionIds: ["det-sess"] });
+    const flaky = det.thrashingTools.find((t) => t.toolName === "flaky");
+    const silent = det.thrashingTools.find((t) => t.toolName === "silent_fail");
+    expect(flaky?.sampleError).toBe(longLatestError);
+    expect(flaky?.sampleError?.length).toBeGreaterThan(500);
+    expect(silent).toBeDefined();
+    expect(silent?.consecutiveFailures).toBe(3);
+    expect(silent?.sampleError).toBeUndefined();
   });
 });
 

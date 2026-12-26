@@ -1,11 +1,19 @@
-import type { GetStepsOptions, SearchHistoryFilter } from "./types.js";
+import { ToolDomainError } from "../adapters/types.js";
+import type { SearchHistoryFilter, StepFilterOptions } from "./types.js";
 
-export type NormalizedPathColumn = "file_path" | "s.project_path" | "project_path";
+export interface TimeRangeBounds {
+  start: number | null;
+  end: number | null;
+}
+
+export type NormalizedPathColumn = "file_path" | "st.file_path" | "s.project_path" | "project_path" | "je.value";
 
 const NORMALIZED_PATH_COLUMN_SQL: Record<NormalizedPathColumn, string> = {
   file_path: "file_path",
+  "st.file_path": "st.file_path",
   "s.project_path": "s.project_path",
   project_path: "project_path",
+  "je.value": "je.value",
 };
 
 export function escapeLikePattern(input: string): string {
@@ -27,21 +35,59 @@ export function buildNormalizedPathLikeClause(
   };
 }
 
-export function buildStepFilterClauses(options: GetStepsOptions, sql: string, params: unknown[]): string {
+const STEP_ALIAS_SQL: Record<"" | "st", string> = {
+  "": "",
+  st: "st.",
+};
+
+export function buildStepFilterClauses(
+  options: StepFilterOptions,
+  sql: string,
+  params: unknown[],
+  alias: "" | "st" = "",
+): string {
+  if (!Object.hasOwn(STEP_ALIAS_SQL, alias)) {
+    throw new RangeError(`Unsupported step table alias: ${String(alias)}`);
+  }
+  const p = STEP_ALIAS_SQL[alias];
+  const filePathCol: NormalizedPathColumn = alias === "st" ? "st.file_path" : "file_path";
+
+  if (!options.includeUndone) {
+    sql += ` AND ${p}is_undone = 0`;
+  }
   if (options.category !== undefined) {
-    sql += ` AND category = ?`;
+    sql += ` AND ${p}category = ?`;
     params.push(options.category);
   }
   if (options.kind !== undefined) {
-    sql += ` AND kind = ?`;
+    sql += ` AND ${p}kind = ?`;
     params.push(options.kind);
   }
+  if (options.type !== undefined) {
+    sql += ` AND ${p}type = ?`;
+    params.push(options.type);
+  }
   if (options.status !== undefined) {
-    sql += ` AND status = ?`;
+    sql += ` AND ${p}status = ?`;
     params.push(options.status);
   }
+  if (options.exitCode !== undefined) {
+    sql += ` AND ${p}exit_code = ?`;
+    params.push(options.exitCode);
+  }
+  if (options.nonZeroExitOnly === true) {
+    sql += ` AND ${p}exit_code IS NOT NULL AND ${p}exit_code != 0`;
+  }
+  if (options.minDurationMs !== undefined) {
+    sql += ` AND ${p}tool_duration_ms IS NOT NULL AND ${p}tool_duration_ms >= ?`;
+    params.push(options.minDurationMs);
+  }
+  if (options.subagentSessionId !== undefined) {
+    sql += ` AND ${p}subagent_session_id = ?`;
+    params.push(options.subagentSessionId);
+  }
   if (options.filePath !== undefined) {
-    const { clause, param } = buildNormalizedPathLikeClause("file_path", options.filePath);
+    const { clause, param } = buildNormalizedPathLikeClause(filePathCol, options.filePath);
     sql += ` AND ${clause}`;
     params.push(param);
   }
@@ -51,19 +97,53 @@ export function buildStepFilterClauses(options: GetStepsOptions, sql: string, pa
         sql += ` AND 1 = 0`;
       } else {
         const placeholders = options.toolName.map(() => "?").join(",");
-        sql += ` AND tool_name IN (${placeholders})`;
+        sql += ` AND ${p}tool_name IN (${placeholders})`;
         params.push(...options.toolName);
       }
     } else {
-      sql += ` AND tool_name = ?`;
+      sql += ` AND ${p}tool_name = ?`;
       params.push(options.toolName);
     }
   }
   if (options.serverName !== undefined) {
-    sql += ` AND server_name = ?`;
-    params.push(options.serverName);
+    if (options.serverName === "native") {
+      sql += ` AND (${p}server_name IS NULL OR ${p}server_name = 'native')`;
+    } else {
+      sql += ` AND ${p}server_name = ?`;
+      params.push(options.serverName);
+    }
+  }
+  if (options.timeRange !== undefined) {
+    const range = resolveTimeRange(options.timeRange);
+    if (range) {
+      if (range.start !== null) {
+        sql += ` AND ${p}created_at >= ?`;
+        params.push(range.start);
+      }
+      if (range.end !== null) {
+        sql += ` AND ${p}created_at <= ?`;
+        params.push(range.end);
+      }
+    }
   }
   return sql;
+}
+
+export function hasTurnSqlFilters(
+  resolvedProjectPath: string | undefined,
+  filter: SearchHistoryFilter | undefined,
+): boolean {
+  return (
+    resolvedProjectPath !== undefined ||
+    filter?.adapter !== undefined ||
+    filter?.sessionId !== undefined ||
+    filter?.rootId !== undefined ||
+    filter?.onlyRoot === true ||
+    filter?.role !== undefined ||
+    filter?.hasErrors !== undefined ||
+    filter?.onlySubagents === true ||
+    filter?.timeRange !== undefined
+  );
 }
 
 export function applySqliteTurnFilters(
@@ -76,6 +156,25 @@ export function applySqliteTurnFilters(
     const { clause, param } = buildNormalizedPathLikeClause("s.project_path", resolvedProjectPath);
     sql += ` AND ${clause}`;
     params.push(param);
+  }
+
+  if (filter?.adapter !== undefined) {
+    sql += " AND s.adapter = ?";
+    params.push(filter.adapter);
+  }
+
+  if (filter?.sessionId !== undefined) {
+    sql += " AND s.id = ?";
+    params.push(filter.sessionId);
+  }
+
+  if (filter?.rootId !== undefined) {
+    sql += " AND s.root_id = ?";
+    params.push(filter.rootId);
+  }
+
+  if (filter?.onlyRoot === true) {
+    sql += " AND s.parent_id IS NULL";
   }
 
   if (filter?.role !== undefined) {
@@ -94,7 +193,7 @@ export function applySqliteTurnFilters(
   }
 
   if (filter?.timeRange !== undefined) {
-    const range = parseTimeRange(filter.timeRange);
+    const range = resolveTimeRange(filter.timeRange);
     if (range) {
       if (range.start !== null) {
         sql += " AND t.created_at >= ?";
@@ -144,14 +243,15 @@ const BOUND_TOKEN_PATTERN =
   "(?:\\d+|\\d{4}-\\d{2}-\\d{2}(?:[Tt ]\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d{1,9})?)?(?:[Zz]|[+-]\\d{2}:?\\d{2})?)?)";
 const COLON_RANGE_RE = new RegExp(`^(${BOUND_TOKEN_PATTERN})?\\s*:\\s*(${BOUND_TOKEN_PATTERN})?$`);
 
-function invalidTimeRangeError(input: string, detail?: string): Error {
+function invalidTimeRangeError(input: string, detail?: string): ToolDomainError {
   const suffix = detail ? `: ${detail}.` : ".";
-  return new Error(
+  return new ToolDomainError(
+    "INVALID_TIME_RANGE",
     `Invalid timeRange "${input}"${suffix} Expected ISO-8601 range separated by ".." or ":" (e.g., "2026-06-20..2026-06-22").`,
   );
 }
 
-function validateCalendarDate(y: number, m: number, d: number, datePart: string, originalInput: string): void {
+export function validateCalendarDate(y: number, m: number, d: number, datePart: string, originalInput: string): void {
   if (m < 1 || m > 12 || d < 1 || d > 31) {
     throw invalidTimeRangeError(originalInput);
   }
@@ -161,11 +261,28 @@ function validateCalendarDate(y: number, m: number, d: number, datePart: string,
   }
 }
 
-function parseTimeRangeBound(raw: string, isEnd: boolean, originalInput: string): number | null {
+export interface ParseIsoDateBoundOptions {
+  requireTimezone?: boolean;
+  allowNumericEpoch?: boolean;
+}
+
+export function parseIsoDateBound(
+  raw: string,
+  isEnd: boolean,
+  originalInput: string,
+  options?: ParseIsoDateBoundOptions,
+): number | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
+  const allowNumericEpoch = options?.allowNumericEpoch ?? true;
   if (/^\d+$/.test(trimmed)) {
+    if (!allowNumericEpoch) {
+      throw invalidTimeRangeError(
+        originalInput,
+        "bare numeric epochs are not allowed; use ISO-8601 dates or datetimes",
+      );
+    }
     const num = Number(trimmed);
     if (!Number.isSafeInteger(num)) {
       throw invalidTimeRangeError(originalInput);
@@ -187,6 +304,9 @@ function parseTimeRangeBound(raw: string, isEnd: boolean, originalInput: string)
 
   const isoMatch = ISO_DATETIME_PARTS_RE.exec(trimmed);
   if (isoMatch) {
+    if (options?.requireTimezone && isoMatch[8] === undefined && isoMatch[9] === undefined) {
+      throw invalidTimeRangeError(originalInput, "timezone offset (Z or ±HH:MM/±HHMM) is required");
+    }
     const datePart = `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
     const y = Number(isoMatch[1]);
     const m = Number(isoMatch[2]);
@@ -215,7 +335,7 @@ function parseTimeRangeBound(raw: string, isEnd: boolean, originalInput: string)
   throw invalidTimeRangeError(originalInput);
 }
 
-export function parseTimeRange(timeRange: string): { start: number | null; end: number | null } | null {
+export function parseTimeRange(timeRange: string): TimeRangeBounds | null {
   if (!timeRange?.trim()) {
     return null;
   }
@@ -242,8 +362,8 @@ export function parseTimeRange(timeRange: string): { start: number | null; end: 
     rawEnd = match[2] ?? "";
   }
 
-  const start = parseTimeRangeBound(rawStart, false, timeRange);
-  const end = parseTimeRangeBound(rawEnd, true, timeRange);
+  const start = parseIsoDateBound(rawStart, false, timeRange);
+  const end = parseIsoDateBound(rawEnd, true, timeRange);
 
   if (start === null && end === null) {
     throw invalidTimeRangeError(timeRange);
@@ -252,5 +372,29 @@ export function parseTimeRange(timeRange: string): { start: number | null; end: 
     throw invalidTimeRangeError(timeRange, "start must be less than or equal to end");
   }
 
+  return { start, end };
+}
+
+export function resolveTimeRange(input?: string | TimeRangeBounds): TimeRangeBounds | null {
+  if (input === undefined) {
+    return null;
+  }
+  if (typeof input === "string") {
+    return parseTimeRange(input);
+  }
+  const start = input.start ?? null;
+  const end = input.end ?? null;
+  if (start === null && end === null) {
+    throw new ToolDomainError("INVALID_TIME_RANGE", "Invalid timeRange: provide start, end, or both.");
+  }
+  if (start !== null && !Number.isSafeInteger(start)) {
+    throw new ToolDomainError("INVALID_TIME_RANGE", `Invalid timeRange start bound: ${String(start)}`);
+  }
+  if (end !== null && !Number.isSafeInteger(end)) {
+    throw new ToolDomainError("INVALID_TIME_RANGE", `Invalid timeRange end bound: ${String(end)}`);
+  }
+  if (start !== null && end !== null && start > end) {
+    throw new ToolDomainError("INVALID_TIME_RANGE", "Invalid timeRange: start must be less than or equal to end.");
+  }
   return { start, end };
 }

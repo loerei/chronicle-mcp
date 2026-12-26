@@ -3,7 +3,7 @@ import path from "node:path";
 import { SqliteHistoryStore } from "./storage/SqliteHistoryStore.js";
 import type { HistoryStore } from "./storage/types.js";
 
-export { parseTimeRange, sanitizeFts5Query } from "./storage/filters.js";
+export { parseTimeRange, resolveTimeRange, sanitizeFts5Query, type TimeRangeBounds } from "./storage/filters.js";
 export { computeTurnTextHash, initDatabaseSchema } from "./storage/migrations.js";
 export { SqliteHistoryStore } from "./storage/SqliteHistoryStore.js";
 export {
@@ -20,6 +20,7 @@ export {
   type SqliteHistoryStoreOptions,
   type StepCategory,
   type StepSortMode,
+  type ToolUsageStatsOptions,
   type TurnEmbeddingMeta,
   turnEmbeddingKey,
   type VectorInput,

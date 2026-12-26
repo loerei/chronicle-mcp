@@ -1,9 +1,13 @@
 import assert from "node:assert";
-import { afterEach, beforeEach, describe, it } from "vitest";
-import type { SessionData, StepData, TurnData } from "../adapters/types.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import zlib from "node:zlib";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { type SessionData, type StepData, ToolDomainError, type TurnData } from "../adapters/types.js";
 import { SqliteHistoryStore, setStore } from "../db.js";
 import { type EmbeddingClient, getEmbeddingClient, setEmbeddingClient } from "../embeddings.js";
-import { computeSessionBenchmarks, searchHistory } from "../search.js";
+import { analyzeSteps, computeSessionBenchmarks, searchHistory, simulateCaching } from "../search.js";
 import { MockEmbeddingClient } from "./doubles/MockEmbeddingClient.js";
 
 describe("Benchmarking Logic", () => {
@@ -16,9 +20,10 @@ describe("Benchmarking Logic", () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     setEmbeddingClient(originalEmbeddingClient);
     sqliteStore.close();
-    setStore(null as any);
+    setStore(null as unknown as SqliteHistoryStore);
   });
 
   it("should calculate session benchmark metrics and caching simulation correctly", async () => {
@@ -531,9 +536,9 @@ describe("Benchmarking Logic", () => {
       limit: 5,
     });
     assert.strictEqual(embedCallCount, 1, "Hybrid search should issue exactly one embedding call per query");
-    assert.strictEqual(hits.length, 5, "Hybrid search must enforce requested limit across 50 indexed turns");
-    assert.strictEqual(hits[0].sessionId, "perf-session-1");
-    assert.strictEqual(hits[0].turnIndex, 1);
+    assert.strictEqual(hits.results.length, 5, "Hybrid search must enforce requested limit across 50 indexed turns");
+    assert.strictEqual(hits.results[0].sessionId, "perf-session-1");
+    assert.strictEqual(hits.results[0].turnIndex, 1);
   });
 
   it("should generate interactive HTML line chart HTML string correctly", async () => {
@@ -1076,50 +1081,244 @@ describe("Benchmarking Logic", () => {
     assert.ok(m.estimatedOutputTokens < estimateTokensFromText(toolResultText));
   });
 
-  it("maps session ID prefixes to canonical IDs in grouped benchmarks and disambiguates multi-session linechart_output", async () => {
-    const fs = await import("node:fs");
-    const os = await import("node:os");
-    const path = await import("node:path");
-    const { handleGetSessionBenchmarks } = await import("../index.js");
+  it("maps session ID prefixes to canonical IDs in grouped benchmarks and disambiguates multi-session chartOutput", async () => {
+    const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+    const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+    const { loadConfig } = await import("../config.js");
+    const { createChronicleServer } = await import("../index.js");
+    const { ErrorEnvelopeSchema } = await import("../tools/contracts.js");
 
     const store = sqliteStore;
-    setStore(store);
-
     const idA = "aaaa1111-0000-4000-8000-000000000001";
     const idB = "bbbb2222-0000-4000-8000-000000000002";
+    const colA = "abcdef12-1111-4000-8000-000000000001";
+    const colB = "abcdef12-2222-4000-8000-000000000002";
+    const rootSub = "subroot1-0000-4000-8000-000000000001";
+    const subCol1 = "subcol12-1111-4000-8000-000000000001";
+    const subCol2 = "subcol12-2222-4000-8000-000000000002";
+    const undoneSess = "undone01-0000-4000-8000-000000000001";
 
-    for (const [id, title] of [
-      [idA, "Session A"],
-      [idB, "Session B"],
+    for (const [id, title, parentId, rootId] of [
+      [idA, "Session A", undefined, undefined],
+      [idB, "Session B", undefined, undefined],
+      [colA, "Collider Alpha", undefined, undefined],
+      [colB, "Collider Beta", undefined, undefined],
+      [rootSub, "Subtree Root", undefined, rootSub],
+      [subCol1, "Subtree Child One", rootSub, rootSub],
+      [subCol2, "Subtree Child Two", rootSub, rootSub],
     ] as const) {
       store.saveSession(
-        { id, adapter: "antigravity", title, createdAt: 1000, firstPrompt: "hi" },
+        {
+          id,
+          adapter: "antigravity",
+          title,
+          createdAt: 1000,
+          firstPrompt: "hi",
+          ...(parentId ? { parentId } : {}),
+          ...(rootId ? { rootId } : {}),
+        },
         [],
         [
-          { stepIndex: 0, turnIndex: 1, category: "user", status: "DONE", content: "hi", createdAt: 1000 },
-          { stepIndex: 1, turnIndex: 1, category: "agent", status: "DONE", content: "hello", createdAt: 1100 },
+          { stepIndex: 0, turnIndex: 1, category: "user", status: "DONE", content: `user-${title}`, createdAt: 1000 },
+          { stepIndex: 1, turnIndex: 1, category: "agent", status: "DONE", content: `agent-${title}`, createdAt: 1100 },
         ],
       );
     }
 
+    const hugeActiveContent = "active-payload-".repeat(20);
+    const hugeUndoneContent = "undone-payload-".repeat(20);
+    store.saveSession(
+      { id: undoneSess, adapter: "antigravity", title: "Undone Session", createdAt: 1000, firstPrompt: "hi" },
+      [],
+      [
+        {
+          stepIndex: 0,
+          turnIndex: 1,
+          category: "user",
+          status: "DONE",
+          content: hugeActiveContent,
+          isUndone: false,
+          createdAt: 1000,
+        },
+        {
+          stepIndex: 1,
+          turnIndex: 1,
+          category: "agent",
+          status: "DONE",
+          content: hugeUndoneContent,
+          isUndone: true,
+          createdAt: 1100,
+        },
+      ],
+    );
+
+    const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
+    const mcpServer = createChronicleServer(loadConfig([], {}), {
+      store,
+      adapters: [],
+      embeddingClient: new MockEmbeddingClient(),
+      closeStore: () => {},
+    });
+    const client = new Client({ name: "bench-chart-client", version: "1.0.0" });
+    await Promise.all([mcpServer.connect(sTrans), client.connect(cTrans)]);
+
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "chronicle-chart-multi-"));
     try {
-      const chartBase = path.join(tmpDir, "timeline.html");
-      const res = await handleGetSessionBenchmarks({
-        sessionIds: [idA.slice(0, 8), idB.slice(0, 8)],
-        groups: [
-          { name: "Group A", sessionIds: [idA.slice(0, 8)] },
-          { name: "Group B", sessionIds: [idB.slice(0, 8)] },
-        ],
-        linechart_output: chartBase,
+      // 1. Standard prefix resolution + .html multi-session path derivation (no .html_<id>.html)
+      const chartBase = path.join(tmpDir, "report.html");
+      const res = await client.callTool({
+        name: "get_session_benchmarks",
+        arguments: {
+          sessionIds: [idA.slice(0, 8), idB.slice(0, 8)],
+          groups: [
+            { name: "Group A", sessionIds: [idA.slice(0, 8)] },
+            { name: "Group B", sessionIds: [idB.slice(0, 8)] },
+          ],
+          chartOutput: chartBase,
+        },
       });
-
-      const text = res.content[0].text as string;
+      const text = (res.content as Array<{ text: string }>)[0].text;
       assert.ok(text.includes("**Group A** (1 sessions)"));
       assert.ok(text.includes("**Group B** (1 sessions)"));
-      assert.ok(fs.existsSync(path.join(tmpDir, "timeline_aaaa1111.html")));
-      assert.ok(fs.existsSync(path.join(tmpDir, "timeline_bbbb2222.html")));
+      assert.ok(fs.existsSync(path.join(tmpDir, "report_aaaa1111.html")));
+      assert.ok(fs.existsSync(path.join(tmpDir, "report_bbbb2222.html")));
+      assert.strictEqual(fs.existsSync(path.join(tmpDir, "report.html_aaaa1111.html")), false);
+
+      // 2. Prefix collision disambiguation across colliding 8-char prefixes
+      const colDir = path.join(tmpDir, "collisions");
+      const colRes = await client.callTool({
+        name: "get_session_benchmarks",
+        arguments: {
+          sessionIds: [colA, colB],
+          chartOutput: `${colDir}${path.sep}`,
+        },
+      });
+      assert.ok(!colRes.isError);
+      const colPathA = path.join(colDir, `context_chart_${colA}.html`);
+      const colPathB = path.join(colDir, `context_chart_${colB}.html`);
+      assert.ok(fs.existsSync(colPathA));
+      assert.ok(fs.existsSync(colPathB));
+      assert.ok(fs.readFileSync(colPathA, "utf-8").includes("Collider Alpha"));
+      assert.ok(fs.readFileSync(colPathB, "utf-8").includes("Collider Beta"));
+
+      // 3. Directory-intent ending in .html/ and extensionless multi-session base path
+      const htmlDir = path.join(tmpDir, "charts.html");
+      const dirRes = await client.callTool({
+        name: "get_session_benchmarks",
+        arguments: {
+          sessionIds: [idA, idB],
+          chartOutput: `${htmlDir}${path.sep}`,
+        },
+      });
+      assert.ok(!dirRes.isError);
+      assert.ok(fs.existsSync(path.join(htmlDir, "context_chart_aaaa1111.html")));
+      assert.ok(fs.existsSync(path.join(htmlDir, "context_chart_bbbb2222.html")));
+      assert.strictEqual(fs.existsSync(path.join(tmpDir, "charts._aaaa1111.html")), false);
+
+      const extlessBase = path.join(tmpDir, "extless");
+      const extlessRes = await client.callTool({
+        name: "get_session_benchmarks",
+        arguments: {
+          sessionIds: [idA, idB],
+          chartOutput: extlessBase,
+        },
+      });
+      assert.ok(!extlessRes.isError);
+      assert.ok(fs.existsSync(path.join(tmpDir, "extless_aaaa1111.html")));
+      assert.ok(fs.existsSync(path.join(tmpDir, "extless_bbbb2222.html")));
+
+      // 4. groups-only chartOutput (omitting top-level sessionIds)
+      const groupsDir = path.join(tmpDir, "groups-only");
+      const groupsRes = await client.callTool({
+        name: "get_session_benchmarks",
+        arguments: {
+          groups: [{ name: "Only Group", sessionIds: [idA, idB] }],
+          chartOutput: `${groupsDir}${path.sep}`,
+        },
+      });
+      assert.ok(!groupsRes.isError);
+      assert.ok(fs.existsSync(path.join(groupsDir, "context_chart_aaaa1111.html")));
+      assert.ok(fs.existsSync(path.join(groupsDir, "context_chart_bbbb2222.html")));
+
+      // 5. includeSubtree: true with colliding child prefixes
+      const subtreeDir = path.join(tmpDir, "subtree");
+      const subRes = await client.callTool({
+        name: "get_session_benchmarks",
+        arguments: {
+          sessionIds: [rootSub],
+          includeSubtree: true,
+          chartOutput: `${subtreeDir}${path.sep}`,
+        },
+      });
+      assert.ok(!subRes.isError);
+      assert.ok(fs.existsSync(path.join(subtreeDir, "context_chart_subroot1.html")));
+      assert.ok(fs.existsSync(path.join(subtreeDir, `context_chart_${subCol1}.html`)));
+      assert.ok(fs.existsSync(path.join(subtreeDir, `context_chart_${subCol2}.html`)));
+
+      // 6. zstdDecompressSync parity (no 2x decompression) & zero decompression of is_undone=1 rows
+      const zstdSpy = vi.spyOn(zlib, "zstdDecompressSync");
+      await client.callTool({
+        name: "get_session_benchmarks",
+        arguments: { sessionIds: [undoneSess] },
+      });
+      const baselineCalls = zstdSpy.mock.calls.length;
+      zstdSpy.mockClear();
+
+      const undoneChart = path.join(tmpDir, "undone.html");
+      const undoneRes = await client.callTool({
+        name: "get_session_benchmarks",
+        arguments: { sessionIds: [undoneSess], chartOutput: undoneChart },
+      });
+      assert.ok(!undoneRes.isError);
+      assert.strictEqual(zstdSpy.mock.calls.length, baselineCalls);
+      const undoneChartHtml = fs.readFileSync(undoneChart, "utf-8");
+      assert.strictEqual(undoneChartHtml.includes("undone-payload-"), false);
+      zstdSpy.mockRestore();
+
+      // 7. Out-of-root and NTFS ADS chartOutput rejected before fs.statSync
+      const statSpy = vi.spyOn(fs, "statSync");
+      const outsideChart = process.platform === "win32" ? "C:\\Windows\\System32\\drivers\\etc\\hosts" : "/etc/hosts";
+      const outsideRes = await client.callTool({
+        name: "get_session_benchmarks",
+        arguments: { sessionIds: [idA], chartOutput: outsideChart },
+      });
+      assert.strictEqual(outsideRes.isError, true);
+      const outsideCode = ErrorEnvelopeSchema.parse(JSON.parse((outsideRes.content as Array<{ text: string }>)[0].text))
+        .error.code;
+      assert.strictEqual(outsideCode, "PATH_BLOCKED");
+      assert.strictEqual(statSpy.mock.calls.filter(([p]) => String(p).toLowerCase().includes("hosts")).length, 0);
+
+      const adsRes = await client.callTool({
+        name: "get_session_benchmarks",
+        arguments: { sessionIds: [idA], chartOutput: "chart:stream.html" },
+      });
+      assert.strictEqual(adsRes.isError, true);
+      const adsCode = ErrorEnvelopeSchema.parse(JSON.parse((adsRes.content as Array<{ text: string }>)[0].text)).error
+        .code;
+      assert.strictEqual(adsCode, "INVALID_OUTPUT_PATH");
+      assert.strictEqual(statSpy.mock.calls.filter(([p]) => String(p).includes(":stream")).length, 0);
+      statSpy.mockRestore();
+
+      // 8. realpathSync throwing ELOOP maps to IO_ERROR (never STORE_ERROR)
+      const loopTarget = path.join(tmpDir, "eloop-chart.html");
+      const realRp = fs.realpathSync.bind(fs);
+      vi.spyOn(fs, "realpathSync").mockImplementation((p) => {
+        if (String(p).includes("eloop-chart")) {
+          throw Object.assign(new Error("symlink loop"), { code: "ELOOP" });
+        }
+        return realRp(p);
+      });
+      const eloopRes = await client.callTool({
+        name: "get_session_benchmarks",
+        arguments: { sessionIds: [idA], chartOutput: loopTarget },
+      });
+      assert.strictEqual(eloopRes.isError, true);
+      const eloopCode = ErrorEnvelopeSchema.parse(JSON.parse((eloopRes.content as Array<{ text: string }>)[0].text))
+        .error.code;
+      assert.strictEqual(eloopCode, "IO_ERROR");
     } finally {
+      await client.close();
+      await mcpServer.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
@@ -1152,5 +1351,553 @@ describe("Benchmarking Logic", () => {
     assert.ok(!html.includes(xssTitle));
     assert.ok(html.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert.ok(html.includes("&lt;img src=x onerror=alert(2)&gt;"));
+  });
+
+  it("matches exact O(1) simulateCaching arithmetic on non-zero checkpoint steps", () => {
+    const steps: StepData[] = [
+      { stepIndex: 0, turnIndex: 1, category: "system", type: "CHECKPOINT", status: "DONE", content: "ckpt" },
+      { stepIndex: 1, turnIndex: 1, category: "user", status: "DONE", content: "user" },
+      { stepIndex: 2, turnIndex: 1, category: "agent", status: "DONE", content: "model1" },
+      { stepIndex: 3, turnIndex: 1, category: "agent", status: "DONE", content: "model2" },
+    ];
+    const ctx = [100, 50, 20, 30];
+    const out = [0, 0, 20, 30];
+    const res = simulateCaching(steps, ctx, out);
+
+    assert.strictEqual(res.cumulativeInputTokens, 320);
+    assert.strictEqual(res.cacheHitTokens, 170);
+    assert.strictEqual(res.cacheMissTokens, 150);
+    assert.strictEqual(res.peakContextSize, 170);
+    assert.strictEqual(res.currentContextSize, 200);
+    assert.strictEqual(res.checkpointsCount, 1);
+    assert.deepStrictEqual(res.checkpointStepIndices, [0]);
+  });
+
+  it("tracks tokenSource, cacheWriteTokens, thinkingTokens, undone counts, missingSessionIds, MIXED_TOKEN_SOURCES, subtree, toolBreakdown, groups, and fields", async () => {
+    const store = sqliteStore;
+    setStore(store);
+
+    const exactId = "bench-v3-exact-root";
+    const childId = "bench-v3-exact-child";
+    const estId = "bench-v3-estimated-1";
+
+    store.saveSession(
+      {
+        id: exactId,
+        adapter: "antigravity",
+        title: "Exact Root",
+        role: "Lead",
+        projectPath: "/repo/demo",
+        createdAt: 1000,
+        firstPrompt: "start",
+      },
+      [
+        {
+          turnIndex: 1,
+          userPrompt: "active",
+          assistantResponse: "ok",
+          inputTokens: 100,
+          outputTokens: 20,
+          thinkingTokens: 5,
+          isUndone: false,
+          createdAt: 1000,
+        },
+        {
+          turnIndex: 2,
+          userPrompt: "undone",
+          assistantResponse: "gone",
+          inputTokens: 9999,
+          outputTokens: 9999,
+          thinkingTokens: 9999,
+          isUndone: true,
+          createdAt: 1500,
+        },
+      ],
+      [
+        {
+          stepIndex: 0,
+          turnIndex: 1,
+          category: "agent",
+          status: "DONE",
+          content: "reply",
+          inputTokens: 100,
+          cacheReadTokens: 40,
+          cacheWriteTokens: 15,
+          contextTokens: 155,
+          outputTokens: 20,
+          thinkingTokens: 5,
+          tokenSource: "exact",
+          createdAt: 1000,
+        },
+        {
+          stepIndex: 1,
+          turnIndex: 1,
+          category: "execution",
+          kind: "mcp",
+          serverName: "github",
+          toolName: "list_issues",
+          status: "DONE",
+          toolDurationMs: 25,
+          createdAt: 1100,
+        },
+        {
+          stepIndex: 2,
+          turnIndex: 2,
+          category: "agent",
+          status: "DONE",
+          content: "undone step",
+          inputTokens: 8888,
+          contextTokens: 8888,
+          outputTokens: 8888,
+          thinkingTokens: 8888,
+          tokenSource: "exact",
+          isUndone: true,
+          createdAt: 1500,
+        },
+      ],
+    );
+
+    store.saveSession(
+      {
+        id: childId,
+        adapter: "antigravity",
+        title: "Exact Child",
+        parentId: exactId,
+        rootId: exactId,
+        depth: 1,
+        createdAt: 1200,
+        firstPrompt: "sub",
+      },
+      [{ turnIndex: 1, userPrompt: "sub", assistantResponse: "done", createdAt: 1200 }],
+      [
+        {
+          stepIndex: 0,
+          turnIndex: 1,
+          category: "agent",
+          status: "DONE",
+          content: "subreply",
+          inputTokens: 50,
+          cacheReadTokens: 10,
+          cacheWriteTokens: 5,
+          contextTokens: 65,
+          outputTokens: 10,
+          thinkingTokens: 2,
+          tokenSource: "exact",
+          createdAt: 1200,
+        },
+      ],
+    );
+
+    store.saveSession(
+      {
+        id: estId,
+        adapter: "cursor",
+        title: "Estimated Session",
+        createdAt: 2000,
+        firstPrompt: "hello",
+      },
+      [{ turnIndex: 1, userPrompt: "hello", assistantResponse: "world", thinkingTokens: 12, createdAt: 2000 }],
+      [
+        { stepIndex: 0, turnIndex: 1, category: "user", status: "DONE", content: "hello", createdAt: 2000 },
+        { stepIndex: 1, turnIndex: 1, category: "agent", status: "DONE", content: "world", createdAt: 2100 },
+      ],
+    );
+
+    // Groups without top-level sessionIds + missing ID + mixed sources + tool breakdown
+    const resp = await computeSessionBenchmarks(
+      {
+        groups: [
+          { name: "Exact", sessionIds: [exactId] },
+          { name: "Est", sessionIds: [estId, "missing-bench-xyz"] },
+        ],
+        includeToolBreakdown: true,
+        topTools: 5,
+      },
+      { store },
+    );
+
+    expect(resp.missingSessionIds).toEqual(["missing-bench-xyz"]);
+    expect(resp.warnings.some((w) => w.code === "MISSING_SESSIONS_SKIPPED")).toBe(true);
+    expect(resp.warnings.some((w) => w.code === "MIXED_TOKEN_SOURCES")).toBe(true);
+    expect(resp.metrics).toHaveLength(2);
+
+    const exactM = resp.metrics.find((m) => m.sessionId === exactId);
+    expect(exactM?.tokenSource).toBe("exact");
+    expect(exactM?.exactStepCount).toBe(1);
+    expect(exactM?.cacheWriteTokens).toBe(15);
+    expect(exactM?.thinkingTokens).toBe(5);
+    expect(exactM?.undoneTurnCount).toBe(1);
+    expect(exactM?.undoneStepCount).toBe(1);
+    expect(exactM?.totalTurns).toBe(1);
+    expect(exactM?.totalSteps).toBe(2);
+    expect(exactM?.cumulativeInputTokens).toBe(155);
+    expect(exactM?.adapter).toBe("antigravity");
+    expect(exactM?.role).toBe("Lead");
+    expect(exactM?.projectPath).toBe("/repo/demo");
+    expect(exactM?.topTools?.length).toBeGreaterThan(0);
+
+    const estM = resp.metrics.find((m) => m.sessionId === estId);
+    expect(estM?.tokenSource).toBe("estimated");
+    expect(estM?.thinkingTokens).toBe(12);
+    expect(estM?.cacheWriteTokens).toBe(0);
+    expect(Number.isNaN(estM?.durationMs)).toBe(false);
+
+    // Subtree rollup
+    const subResp = await computeSessionBenchmarks({ sessionIds: [exactId], includeSubtree: true }, { store });
+    expect(subResp.metrics).toHaveLength(1);
+    expect(subResp.metrics[0].subtreeSessionCount).toBe(2);
+    expect(subResp.metrics[0].cumulativeInputTokens).toBe(220);
+    expect(subResp.metrics[0].cacheWriteTokens).toBe(20);
+    expect(subResp.metrics[0].thinkingTokens).toBe(7);
+
+    // fields projection
+    const projResp = await computeSessionBenchmarks(
+      { sessionIds: [exactId], includeToolBreakdown: true, fields: ["sessionId", "adapter", "role", "topTools"] },
+      { store },
+    );
+    expect(Object.keys(projResp.metrics[0]).sort()).toEqual(["adapter", "role", "sessionId", "topTools"]);
+
+    // Guard analyzeSteps / durationMs against createdAt: Number.NaN
+    const nanAnalysis = analyzeSteps([
+      { stepIndex: 0, turnIndex: 1, category: "user", status: "DONE", content: "a", createdAt: 1000 },
+      { stepIndex: 1, turnIndex: 1, category: "agent", status: "DONE", content: "b", createdAt: Number.NaN },
+    ]);
+    expect(nanAnalysis.minCreatedAt).toBe(1000);
+    expect(nanAnalysis.maxCreatedAt).toBe(1000);
+    expect(Number.isNaN(nanAnalysis.maxCreatedAt - nanAnalysis.minCreatedAt)).toBe(false);
+
+    const nanStore = {
+      resolveSessionIdDetailed: (id: string) => ({ status: "exact" as const, id }),
+      getSession: (id: string) => ({
+        id,
+        adapter: "cursor",
+        title: "NaN Timestamp",
+        createdAt: 1000,
+        firstPrompt: "x",
+      }),
+      getTurns: () => [],
+      getSteps: () => [
+        { stepIndex: 0, turnIndex: 1, category: "user" as const, status: "DONE", content: "x", createdAt: Number.NaN },
+      ],
+    } as unknown as typeof store;
+    const nanResp = await computeSessionBenchmarks({ sessionIds: ["nan-ts-1"] }, { store: nanStore });
+    expect(nanResp.metrics[0].durationMs).toBeNull();
+  });
+
+  it("skips zstd decompression on exact-token sessions without non-CHECKPOINT system steps and overlays only system content otherwise", async () => {
+    const store = sqliteStore;
+    setStore(store);
+
+    const noSysId = "bench-zstd-no-sys";
+    const withSysId = "bench-zstd-with-sys";
+    const bigBody = "Z".repeat(300);
+
+    store.saveSession(
+      { id: noSysId, adapter: "antigravity", title: "No Sys", createdAt: 1000, firstPrompt: "hi" },
+      [],
+      [
+        { stepIndex: 0, turnIndex: 1, category: "user", status: "DONE", content: bigBody, createdAt: 1000 },
+        {
+          stepIndex: 1,
+          turnIndex: 1,
+          category: "agent",
+          status: "DONE",
+          content: bigBody,
+          inputTokens: 100,
+          contextTokens: 100,
+          outputTokens: 20,
+          tokenSource: "exact",
+          createdAt: 1100,
+        },
+      ],
+    );
+
+    store.saveSession(
+      { id: withSysId, adapter: "antigravity", title: "With Sys", createdAt: 1000, firstPrompt: "hi" },
+      [],
+      [
+        { stepIndex: 0, turnIndex: 1, category: "user", status: "DONE", content: bigBody, createdAt: 1000 },
+        {
+          stepIndex: 1,
+          turnIndex: 1,
+          category: "agent",
+          status: "DONE",
+          content: bigBody,
+          inputTokens: 100,
+          contextTokens: 100,
+          outputTokens: 20,
+          tokenSource: "exact",
+          createdAt: 1100,
+        },
+        {
+          stepIndex: 5,
+          turnIndex: 2,
+          category: "system",
+          type: "SYSTEM_NOTE",
+          status: "DONE",
+          content: `# Resuming from a compaction\n${bigBody}`,
+          createdAt: 1200,
+        },
+      ],
+    );
+
+    const spy = vi.spyOn(zlib, "zstdDecompressSync");
+
+    spy.mockClear();
+    const r1 = await computeSessionBenchmarks({ sessionIds: [noSysId] }, { store });
+    expect(spy).toHaveBeenCalledTimes(0);
+    expect(r1.metrics[0].checkpointsCount).toBe(0);
+
+    spy.mockClear();
+    const r2 = await computeSessionBenchmarks({ sessionIds: [withSysId] }, { store });
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(r2.metrics[0].checkpointsCount).toBe(1);
+    expect(r2.metrics[0].checkpointStepIndices).toEqual([5]);
+  });
+
+  it("throws AMBIGUOUS_SESSION_ID when benchmark prefix collides", async () => {
+    const store = sqliteStore;
+    store.saveSession(
+      { id: "benchamb-111", adapter: "antigravity", title: "A1", createdAt: 1000, firstPrompt: "1" },
+      [],
+      [],
+    );
+    store.saveSession(
+      { id: "benchamb-222", adapter: "antigravity", title: "A2", createdAt: 1001, firstPrompt: "2" },
+      [],
+      [],
+    );
+
+    await expect(computeSessionBenchmarks({ sessionIds: ["benchamb"] }, { store })).rejects.toMatchObject({
+      name: ToolDomainError.name,
+      code: "AMBIGUOUS_SESSION_ID",
+    });
+  });
+
+  it("invokes onSessionSteps once with active-only steps and precomputed StepAnalysis", async () => {
+    const store = sqliteStore;
+    const sid = "bench-hook-sess";
+    store.saveSession(
+      { id: sid, adapter: "antigravity", title: "Hook", createdAt: 1000, firstPrompt: "hi" },
+      [],
+      [
+        { stepIndex: 0, turnIndex: 1, category: "user", status: "DONE", content: "active", createdAt: 1000 },
+        {
+          stepIndex: 1,
+          turnIndex: 1,
+          category: "agent",
+          status: "DONE",
+          content: "undone",
+          isUndone: true,
+          createdAt: 1100,
+        },
+      ],
+    );
+
+    const received: Array<{ sessionId: string; stepCount: number; hasAnalysis: boolean }> = [];
+    const resp = await computeSessionBenchmarks(
+      {
+        sessionIds: [sid],
+        onSessionSteps: (sessionId, steps, analysis) => {
+          received.push({
+            sessionId,
+            stepCount: steps.length,
+            hasAnalysis: Boolean(analysis && analysis.stepContextTokens.length === steps.length),
+          });
+        },
+      },
+      { store },
+    );
+    expect(resp.metrics[0].undoneStepCount).toBe(1);
+    expect(received).toEqual([{ sessionId: sid, stepCount: 1, hasAnalysis: true }]);
+  });
+
+  it("supports O(1) checkpoint reset, precomputedAnalysis reuse, payload toggle, circular toolArgs, safe UTF-16 truncation, unlimited 0/null, and safe timestamps in chart HTML", async () => {
+    const benchmarksMod = await import("../search/benchmarks.js");
+    const { generateInteractiveContextChartHtml } = await import("../search/chart.js");
+
+    const decodePoints = (html: string) => {
+      const m = html.match(/const pointsDataB64 = "([^"]+)";/);
+      assert.ok(m, "pointsDataB64 must be embedded in chart HTML");
+      return JSON.parse(Buffer.from(m[1], "base64").toString("utf8")) as Array<{
+        context: number;
+        preview: string;
+        fullContent: string;
+        createdAt: string;
+        stepIndex: number;
+      }>;
+    };
+
+    // 1. Exact O(1) checkpoint reset + precomputedAnalysis reuse (zero duplicate analyzeSteps)
+    const ckptSteps: StepData[] = [
+      {
+        stepIndex: 0,
+        turnIndex: 1,
+        category: "user",
+        status: "DONE",
+        content: "A".repeat(400),
+        createdAt: 1700000000000,
+      },
+      {
+        stepIndex: 1,
+        turnIndex: 1,
+        category: "system",
+        type: "CHECKPOINT",
+        status: "DONE",
+        content: "C".repeat(400),
+        createdAt: 1700000060000,
+      },
+      {
+        stepIndex: 2,
+        turnIndex: 1,
+        category: "user",
+        status: "DONE",
+        content: "D".repeat(200),
+        createdAt: Number.POSITIVE_INFINITY,
+      },
+      { stepIndex: 3, turnIndex: 1, category: "agent", status: "DONE", content: "E".repeat(100), createdAt: 1e16 },
+    ];
+    const precomputed = benchmarksMod.analyzeSteps(ckptSteps);
+    const analyzeSpy = vi.spyOn(benchmarksMod, "analyzeSteps");
+    const ckptHtml = generateInteractiveContextChartHtml("ckpt-sess", "Ckpt Test", ckptSteps, {
+      precomputedAnalysis: precomputed,
+    });
+    expect(analyzeSpy).not.toHaveBeenCalled();
+    const ckptPoints = decodePoints(ckptHtml);
+    expect(ckptPoints[1].context).toBe(precomputed.stepContextTokens[1]);
+    expect(ckptPoints[1].context).toBeGreaterThan(0);
+    expect(ckptPoints[2].context).toBe(precomputed.stepContextTokens[1] + precomputed.stepContextTokens[2]);
+    // Time-of-day present for finite timestamp; N/A for Infinity / out-of-range
+    expect(ckptPoints[0].createdAt).toContain(":");
+    expect(ckptPoints[2].createdAt).toBe("N/A");
+    expect(ckptPoints[3].createdAt).toBe("N/A");
+
+    // 2. Payload toggle (default false retains metadata only; true includes body blocks) + circular toolArgs
+    const circular: Record<string, unknown> = { name: "circ" };
+    circular.self = circular;
+    const toggleStep: StepData = {
+      stepIndex: 0,
+      turnIndex: 1,
+      category: undefined,
+      status: "ERROR",
+      toolName: "demo_tool",
+      serverName: "srv",
+      filePath: "src/foo.ts",
+      toolDurationMs: 42,
+      errorMessage: "boom",
+      toolArgs: '{"argKey":"argVal"}',
+      toolResult: "result-secret-body",
+      thinking: "thinking-secret-body",
+      content: "content-secret-body",
+      createdAt: 1700000000000,
+    };
+    const defaultPts = decodePoints(generateInteractiveContextChartHtml("t1", "T", [toggleStep]));
+    expect(defaultPts[0].fullContent).toContain("Tool: demo_tool (srv)");
+    expect(defaultPts[0].fullContent).toContain("File: src/foo.ts");
+    expect(defaultPts[0].fullContent).toContain("Status: ERROR");
+    expect(defaultPts[0].fullContent).toContain("Duration: 42ms");
+    expect(defaultPts[0].fullContent).toContain("Error: boom");
+    expect(defaultPts[0].fullContent).not.toContain("argVal");
+    expect(defaultPts[0].fullContent).not.toContain("result-secret-body");
+    expect(defaultPts[0].fullContent).not.toContain("thinking-secret-body");
+    expect(defaultPts[0].fullContent).not.toContain("content-secret-body");
+
+    const fullPts = decodePoints(
+      generateInteractiveContextChartHtml("t1", "T", [toggleStep], { includeChartPayloads: true }),
+    );
+    expect(fullPts[0].fullContent).toContain("argVal");
+    expect(fullPts[0].fullContent).toContain("result-secret-body");
+    expect(fullPts[0].fullContent).toContain("thinking-secret-body");
+    expect(fullPts[0].fullContent).toContain("content-secret-body");
+
+    const circStep: StepData = {
+      ...toggleStep,
+      toolArgs: circular as unknown as string,
+    };
+    expect(() =>
+      generateInteractiveContextChartHtml("t-circ", "Circ", [circStep], { includeChartPayloads: true }),
+    ).not.toThrow();
+
+    // 3. Unlimited 0/null bypass preserves full text (>150 / >8000 chars); invalid limits throw RangeError
+    const longText = "L".repeat(8500);
+    const longStep: StepData = {
+      stepIndex: 0,
+      turnIndex: 1,
+      category: "user",
+      status: "DONE",
+      content: longText,
+      createdAt: 1700000000000,
+    };
+    for (const unlimited of [0, null] as const) {
+      const pts = decodePoints(
+        generateInteractiveContextChartHtml("t-unlim", "Unlim", [longStep], {
+          includeChartPayloads: true,
+          maxLabelChars: unlimited,
+          maxTooltipChars: unlimited,
+        }),
+      );
+      expect(pts[0].preview).toBe(longText);
+      expect(pts[0].fullContent).toContain(longText);
+    }
+    expect(() => generateInteractiveContextChartHtml("t-bad", "Bad", [longStep], { maxLabelChars: -1 })).toThrow(
+      RangeError,
+    );
+    expect(() => generateInteractiveContextChartHtml("t-bad", "Bad", [longStep], { maxTooltipChars: 1.5 })).toThrow(
+      RangeError,
+    );
+
+    // 4. Non-BMP emoji boundary leaves zero lone trailing UTF-16 high surrogates
+    const emojiStep: StepData = {
+      stepIndex: 0,
+      turnIndex: 1,
+      category: "user",
+      status: "DONE",
+      content: "😀".repeat(20),
+      createdAt: 1700000000000,
+    };
+    const emojiPts = decodePoints(
+      generateInteractiveContextChartHtml("t-emoji", "Emoji", [emojiStep], {
+        includeChartPayloads: true,
+        maxLabelChars: 5,
+        maxTooltipChars: 21,
+      }),
+    );
+    const loneHighSurrogateRe = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])/;
+    expect(loneHighSurrogateRe.test(emojiPts[0].preview)).toBe(false);
+    expect(loneHighSurrogateRe.test(emojiPts[0].fullContent)).toBe(false);
+
+    // 5. Undone rows excluded from pointsDataB64 when driven via onSessionSteps
+    const undoneSid = "bench-chart-undone-excl";
+    sqliteStore.saveSession(
+      { id: undoneSid, adapter: "antigravity", title: "Chart Undone", createdAt: 1000, firstPrompt: "hi" },
+      [{ turnIndex: 1, userPrompt: "hi", assistantResponse: "ok", createdAt: 1000 }],
+      [
+        { stepIndex: 10, turnIndex: 1, category: "user", status: "DONE", content: "active", createdAt: 1000 },
+        {
+          stepIndex: 20,
+          turnIndex: 1,
+          category: "user",
+          status: "DONE",
+          content: "undone",
+          isUndone: true,
+          createdAt: 1100,
+        },
+      ],
+    );
+    let chartFromHook = "";
+    const hookResp = await computeSessionBenchmarks(
+      {
+        sessionIds: [undoneSid],
+        onSessionSteps: (sid, steps, analysis) => {
+          chartFromHook = generateInteractiveContextChartHtml(sid, "Hook Chart", steps, {
+            precomputedAnalysis: analysis,
+          });
+        },
+      },
+      { store: sqliteStore },
+    );
+    expect(hookResp.metrics[0].undoneStepCount).toBe(1);
+    const hookPts = decodePoints(chartFromHook);
+    expect(hookPts.map((p) => p.stepIndex)).toEqual([10]);
   });
 });
