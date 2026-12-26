@@ -1355,7 +1355,7 @@ export class SqliteHistoryStore implements HistoryStore {
       try {
         const parsed = JSON.parse(r.adapters_json);
         if (Array.isArray(parsed)) {
-          adapters = parsed.filter((a): a is string => typeof a === "string").sort();
+          adapters = parsed.filter((a): a is string => typeof a === "string").sort((a, b) => a.localeCompare(b));
         }
       } catch {}
       return {

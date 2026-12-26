@@ -528,30 +528,7 @@ function resolveFieldValue(item: Record<string, any>, field: string, entityType?
   }
 
   if (entityType === "session") {
-    switch (field) {
-      case "id":
-      case "title":
-      case "projectPath":
-      case "totalTurns":
-      case "totalSteps":
-      case "totalTokens":
-      case "createdAt":
-      case "lastActiveAt":
-      case "firstPrompt":
-      case "filesTouched":
-      case "artifacts":
-      case "errorCount":
-      case "role":
-      case "adapter":
-      case "metadata":
-      case "lifecycle":
-      case "parentId":
-      case "rootId":
-      case "depth":
-        return item[field];
-      default:
-        return item[field];
-    }
+    return item[field];
   }
 
   if (entityType === "step") {
