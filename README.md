@@ -6,19 +6,20 @@ Developer agents operating across multiple sessions and workspaces often struggl
 2. **High Noise Ratio**: Actual developer-agent dialogue is buried within raw JSON logs, requiring parsing to extract clean context.
 3. **No Cross-Session Search**: Finding past solutions or specific execution errors (such as failed tool calls) across multiple workspaces is impossible without reading log files sequentially.
 
-This local Model Context Protocol (MCP) server indexes, synchronizes, and exposes agent conversation logs, tool execution steps, subagent hierarchies, and execution benchmarks from **Antigravity** and **Cursor** workspaces. It provides hybrid search (FTS5 + vector RRF), BPE token analysis, exact usage aggregation when recorded, and prompt caching simulations over transactional SQLite storage.
+This local Model Context Protocol (MCP) server indexes, synchronizes, and exposes agent conversation logs, tool execution steps, subagent hierarchies, artifacts, and execution benchmarks from **Antigravity** and **Cursor** workspaces over transactional SQLite storage.
 
 ## Features
 
-- **Incremental History Synchronization**: Scans and parses local logs (`transcript.jsonl` and Composer states) from your active agent workspace. Skips unchanged sessions via stat caching and updates changed records using SQLite `ON CONFLICT DO UPDATE`.
+- **Pure-Retriever v3 Surface**: 8 cohesive tools (one per data grain), concise `ServerOptions.instructions`, and 4 MCP resources.
+- **Four Orthogonal Retrieval Axes**: `Select` (flat predicates, `scope: "all" | "workspace"` defaulting to `"all"`, strict ISO-8601 `timeRange: { start?, end? }`), `Slice` (`offset`, unbounded `limit >= 1`, turn/step/line ranges, literal `matchText`), `Include / Project` (`camelCase` `fields` enum array, `detailLevel`, `headingsOnly`, `includePayloads`, `includeHealth`, `includeSubtree`), and `Budget` (`maxFieldChars`, `maxTotalChars` where `0`/`null` disables truncation, and confined `output` export).
+- **Incremental History Synchronization**: Scans and parses local logs (`transcript.jsonl` and Composer states). Skips unchanged sessions via stat caching and updates changed records using SQLite `ON CONFLICT DO UPDATE`. `sync_history` is always registered, defaults to `force: false`, and declares `outputSchema` / `structuredContent`.
 - **Background Auto-Sync**: Optional background synchronization (`CHRONICLE_AUTO_SYNC=true` or `--auto-sync` flag) runs automatically before query tools, with coalesced locking and a configurable cooldown (`CHRONICLE_AUTO_SYNC_COOLDOWN_MS`, default `5000` ms).
-- **Workspace Isolation & Resolution**: Infers project workspace paths from logs/tool working directories and supports `scope: "workspace"` (default for `search_history`) or `scope: "all"`.
-- **Hybrid Turn-Level Search**: Combines SQLite FTS5 keyword search with vector cosine similarity using Reciprocal Rank Fusion (RRF), plus `keyword` and `semantic` modes.
-- **2-Layer Progressive Disclosure**: Compact 1-line markdown outputs by default across `list_sessions`, `search_history`, and `get_session_relationship`, with granular `detailLevel` (`compact`, `summary`, `full`, or `{ dialogue, executions, thinking, system }`) in `query_transcript`.
-- **Subagent Linking & Timelines**: Extracts child session links, renders hierarchy trees via `get_session_relationship`, and merges multi-agent timelines chronologically with `includeSubtree: true`.
-- **Tool Execution Analytics**: Aggregates per-tool call counts, error rates, average duration, and thrashing loop detection via `get_tool_usage_stats`.
-- **Performance Benchmarking & Context Charts**: Uses exact server-side token usage when available and falls back to BPE token estimation (`js-tiktoken`) with prefix caching simulation. Exports interactive HTML context-window timelines via `linechart_output` (auto-disambiguated per session for multi-session runs).
-- **Confined Export & Artifact Security**: Routes all `output` writes through a symlink-safe (`fs.realpathSync`) writer restricted to workspace `cwd`, `os.tmpdir()`, configured export directories (`CHRONICLE_EXPORT_DIR`), and adapter brain directories while blocking Chronicle's own database directory. `get_session_artifacts` validates `sessionId`, rejects symlinks, enforces `.md` allowlisting, and rejects files over `512 KB` before reading.
+- **Hybrid Turn-Level Search & Two-Phase Full Fetch**: Combines SQLite FTS5 keyword search with vector cosine similarity, plus `keyword` and `semantic` modes. Winning rows are hydrated in full so callers control truncation solely via `maxFieldChars`.
+- **Cross-Session Step Search (`query_steps`)**: Filters execution and transcript step rows (`toolName`, `serverName`, `status`, `kind`, `filePath`, `exitCode`, `nonZeroExitOnly`, `minDurationMs`, `subagentSessionId`) with optional `groupBy` aggregation and `includePayloads: false` default.
+- **Unified Session Inspection (`inspect_session`)**: Replaces legacy relationship and artifact tools with 4 views: `overview` (default metadata + artifact list without bodies), `relationship`, `artifacts` (live disk merge, `headingsOnly`, `startLine`/`endLine`, literal `matchText`, streaming reads for `>512 KB` files), and `delivery` (explicit `DELIVERY_UNVERIFIED` when unsupported).
+- **Tool Execution Analytics**: Aggregates per-tool call counts, error rates, duration stats, and a `## Thrashing Loops` markdown table via `get_tool_usage_stats` (latest untruncated sample error per thrashing tool).
+- **Performance Benchmarking & Context Charts**: Uses exact server-side token usage when available and falls back to BPE token estimation with prefix caching simulation. Exports XSS-safe interactive HTML context-window timelines via `chartOutput` (`includeChartPayloads: false` by default).
+- **Confined Export & Artifact Security**: Routes all `output` writes through a symlink-safe (`fs.realpathSync`) writer restricted to workspace `cwd`, `os.tmpdir()`, configured export directories (`CHRONICLE_EXPORT_DIR`), and adapter brain directories while blocking Chronicle's own database directory. Artifact reads enforce `SAFE_SESSION_ID_RE`, symlink rejection, `.md` allowlisting, and explicit refusal of unbounded `>512 KB` inline reads.
 - **Runtime Dependencies**: Uses Node.js built-in `node:sqlite` (WAL mode) for storage alongside local native `onnxruntime-node` CPU inference via `@huggingface/transformers` for embeddings.
 
 ## Support Matrix
@@ -47,11 +48,13 @@ chronicle-mcp/
 │   ├── adapters/            # Antigravity & Cursor log adapters
 │   ├── search/              # Hybrid search, transcript slicer, benchmarks, HTML chart
 │   ├── storage/             # SQLite schema, migrations, filters, HistoryStore
-│   ├── config.ts            # Boot-time CLI + Zod env config loader
+│   ├── tools/               # v3 tool contracts, handlers, DI context, MCP resources
+│   ├── artifacts.ts         # Streaming line-sliced markdown artifact reader
+│   ├── config.ts            # Boot-time CLI + Zod env config loader & package version
 │   ├── db.ts                # Store singleton & re-exports
 │   ├── embeddings.ts        # Local embedding client
-│   ├── guide.ts             # Self-documentation tool (chronicle_guide)
-│   ├── index.ts             # McpServer entrypoint & tool handlers
+│   ├── guide.ts             # Topic-based workflow guide content
+│   ├── index.ts             # McpServer bootstrap & CLI entrypoint
 │   ├── logger.ts            # Structured JSON stderr logger with path redaction
 │   ├── output.ts            # Symlink-safe confined output writer
 │   ├── presentation.ts      # Markdown formatters, field projection, backtick fencing
@@ -111,13 +114,14 @@ Add the server to your MCP client configuration (e.g. Claude Desktop at `%APPDAT
 | Flag / Env Var | Default | Description |
 | :--- | :--- | :--- |
 | `--auto-sync` / `CHRONICLE_AUTO_SYNC` | `false` | Run incremental sync automatically before query tools (respects cooldown). |
+| `--guide-tool` / `CHRONICLE_ENABLE_GUIDE_TOOL` | `false` | Expose optional `chronicle_guide({ topic? })` tool for hosts without MCP resource support. |
 | `CHRONICLE_AUTO_SYNC_COOLDOWN_MS` | `5000` | Minimum interval in ms between automatic background sync runs. |
 | `CHRONICLE_DB_PATH` | `~/.config/chronicle-mcp/history.db` | Override SQLite database location. |
 | `CHRONICLE_EXPORT_DIR` | unset | Additional authorized root directory for `output` file exports. |
 | `CHRONICLE_FORCE_FULL_SYNC` | `false` | Force full re-scan on sync. |
 | `CHRONICLE_DISABLE_STAT_CACHE` | `false` | Bypass mtime/size stat fast-path during sync. |
 
-## Tools
+## Tools & Resources
 
 ### Tool Selection Router
 
@@ -125,33 +129,49 @@ Add the server to your MCP client configuration (e.g. Claude Desktop at `%APPDAT
 flowchart TD
     Task["Need Session History or Tool Logs"] --> Choice{"What is the query objective?"}
 
-    Choice -->|"Search past solutions / code / error codes"| SearchHist["1. search_history(query, mode='hybrid', scope='workspace'|'all')"]
+    Choice -->|"Search past solutions / code / text"| SearchHist["1. search_history(query, mode='hybrid', scope='all'|'workspace')"]
     SearchHist --> ViewTurn["2. query_transcript(sessionId, turnIndex=..., detailLevel='compact')"]
 
-    Choice -->|"List recent sessions or filter by role/errors"| ListSess["list_sessions(scope='workspace', limit=10)"]
+    Choice -->|"List recent sessions or projects"| ListSess["list_sessions(view='sessions'|'projects', limit=10)"]
 
-    Choice -->|"Read recent dialogue"| ReadDialogue["query_transcript(sessionId, lastTurns=5, detailLevel='compact')"]
+    Choice -->|"Filter execution step rows"| QuerySteps["query_steps(status='ERROR', groupBy='tool')"]
 
-    Choice -->|"Inspect tool calls / errors / system events"| DeepInspect["query_transcript(sessionId, turnIndex=-1, detailLevel='full')"]
+    Choice -->|"Inspect metadata / tree / artifacts / delivery"| Inspect["inspect_session(sessionId, view='overview'|'relationship'|'artifacts'|'delivery')"]
 
-    Choice -->|"Trace subagent hierarchy"| RelTree["get_session_relationship(sessionId, maxDepth=3)"]
-
-    Choice -->|"Retrieve markdown artifacts"| Artifacts["get_session_artifacts(sessionId, includeSubtree=true)"]
+    Choice -->|"Read turns, step ranges, or export transcript"| ReadTrans["query_transcript(sessionId, lastTurns=5, detailLevel='compact')"]
 
     Choice -->|"Audit tool health & thrashing"| ToolStats["get_tool_usage_stats(limit=30, format='markdown')"]
 
-    Choice -->|"Compare token benchmarks & export chart"| Benchmarks["get_session_benchmarks(sessionIds=['...'], linechart_output='...')"]
+    Choice -->|"Compare token benchmarks & export chart"| Benchmarks["get_session_benchmarks(sessionIds=['...'], chartOutput='...')"]
+
+    Choice -->|"Index latest logs"| Sync["sync_history({ force: false })"]
 ```
 
-- **`chronicle_guide`**: Self-guide tool providing usage recipes, decision router, and parameter documentation (`topic: "general" | "search" | "artifacts" | "subagents" | "benchmarks" | "debug_errors" | "all"`).
-- **`sync_history`**: Triggers incremental or full (`force?: boolean`) synchronization of local history logs.
-- **`list_sessions`**: Lists indexed sessions with filters (`adapter`, `projectPath`, `scope`, `parentId`, `role`, `hasErrors`, `sortBy`, `limit`, `format`, `fields`, `output`).
-- **`search_history`**: Zero-copy turn-level search (`mode: "hybrid" | "keyword" | "semantic"`, defaults: `limit: 5`, `scope: "workspace"`). Supports `format: "markdown" | "json"`, `fields`, and confined `output` export.
-- **`query_transcript`**: Slices and renders conversation transcripts by `turnIndex` (canonical in single-session mode; supports negative indices like `-1`), `startTurn`/`endTurn`, `lastTurns`, `detailLevel` (`compact`, `summary`, `full`, or granular object), `include` (`dialogue`, `thinking`, `executions`, `system_events`), `toolFilter`, `filePath`, `includeSubtree`, and confined `output` export.
-- **`get_session_relationship`**: Returns parent, root, ancestor, sibling, and child subagent hierarchy as a compact Markdown tree or JSON (`maxDepth`, `includeAncestors`, `includeMandate`, `includeInbox`, `output`).
-- **`get_session_artifacts`**: Retrieves markdown artifacts produced by a session (or subtree) with strict `sessionId` validation, symlink rejection, `.md` allowlist, `512 KB` pre-read size guard, and breakout-safe markdown fencing.
-- **`get_tool_usage_stats`**: Aggregates per-tool call counts, failure counts/rates, average duration, and thrashing loop alerts (`limit`, `scope`, `projectPath`, `timeRange`, `format`, `output`).
-- **`get_session_benchmarks`**: Compares exact or simulated token/cache metrics across sessions and optional groups (resolving short ID prefixes to canonical IDs) and exports XSS-safe interactive HTML context-window charts via `linechart_output`.
+### 8 Tools
+
+All 7 read tools default to `format: "markdown"`, `scope: "all"` (where applicable), `camelCase` JSON keys, strict schemas (`additionalProperties: false`), `maxFieldChars` / `maxTotalChars` (`0` or `null` = unlimited), and confined `output` disk export.
+
+- **`list_sessions`**: Lists indexed sessions (`view: "sessions"`, default `limit: 10`) or aggregated projects (`view: "projects"`). Supports `sessionIds`, `adapter`, `parentId`, `rootId`, `onlySubagents`, `lifecycleStatus`, `filePath`, `role`, `hasErrors`, `timeRange: { start?, end? }`, `timeField`, `sortBy`, `includeHealth`, `offset`, `limit`, `format`, `detailLevel`, `fields`, `maxFieldChars`, `maxTotalChars`, and `output`.
+- **`search_history`**: Turn-level search (`mode: "hybrid" | "semantic" | "keyword"`, defaults: `limit: 5`, `scope: "all"`). Supports `adapter`, `sessionId`, `rootId`, `role`, `hasErrors`, `onlySubagents`, `onlyRoot`, `onlyUserPrompts` (`mode: "keyword"` only), `timeRange: { start?, end? }`, `expandTop`, `expandDetail`, `offset`, `limit`, `format`, `detailLevel`, `fields`, `maxFieldChars`, `maxTotalChars`, and `output`.
+- **`query_steps`**: Execution and transcript step row search across sessions (`toolName`, `serverName`, `status`, `kind`, `category`, `type`, `filePath`, `exitCode`, `nonZeroExitOnly`, `minDurationMs`, `subagentSessionId`, `includeUndone`, `timeRange: { start?, end? }`, `sortBy`, `groupBy`). Defaults: `limit: 50`, `includePayloads: false`, `groupBy: "none"`. Supports `fields`, `maxFieldChars`, `maxTotalChars`, `offset`, `limit`, `format`, and `output`.
+- **`inspect_session`**: Unified single-session inspector:
+  - `view: "overview"` (default): session metadata, root/parent/child summary, and artifact list (names, sizes, line counts without bodies).
+  - `view: "relationship"`: subagent tree (`maxDepth: 1–10`, `includeAncestors`, `includeMandate`, `includeInbox`).
+  - `view: "artifacts"`: markdown artifacts merged from index and live disk (`artifactName`, `includeSubtree`, `headingsOnly`, `startLine`/`endLine`, literal `matchText`, `maxTotalChars`, `output`). Supports streaming line-sliced reads on `>512 KB` files.
+  - `view: "delivery"`: inbox delivery status (`messageId`, `senderId`; emits `DELIVERY_UNVERIFIED` if unsupported).
+- **`query_transcript`**: Reads and slices turns and steps for a session or subtree (`includeSubtree: true`, `order: "chronological" | "reverse_chronological"`). Supports `turnIndex` (incl. negative indices like `-1`), `startTurn`/`endTurn`, `lastTurns`, `stepIndex`, `startStep`/`endStep`, `detailLevel` (`"compact"`, `"full"`, or `{ dialogue?, executions?, thinking?, system? }`), `filePath`, `toolName`, `serverName`, `status`, `kind`, `includeUndone`, `omitEmptyTurns`, literal `matchText`, `fields`, `maxFieldChars`, `maxTotalChars`, `format`, and `output`.
+- **`get_tool_usage_stats`**: Aggregates per-tool call counts, failure counts/rates, duration stats, and a `## Thrashing Loops` markdown table (`sessionIds`, `includeSubtree`, `limit: 30`, `topN`, `scope`, `projectPath`, `adapter`, `serverName`, `toolName`, `timeRange: { start?, end? }`, `minCalls`, `thrashThreshold`, `onlyThrashing`, `sortBy`, `maxFieldChars`, `maxTotalChars`, `format`, `output`).
+- **`get_session_benchmarks`**: Compares exact or simulated token/cache metrics across sessions and optional `groups` (`includeSubtree`, `includeToolBreakdown`, `topTools`, `fields`, `includeChartPayloads: false`, `maxLabelChars`, `maxTooltipChars`, `maxFieldChars`, `format`, `output`, `chartOutput`).
+- **`sync_history`**: Always registered (even when `autoSyncEnabled=true`). Triggers incremental (`force: false` default) or full (`force: true`) synchronization and returns structured `SyncResult`, `embeddingCoverage`, `activeProjectPath`, and `authorizedExportRoots` via `outputSchema`.
+
+### 4 MCP Resources
+
+| URI | MIME Type | Description |
+| :--- | :--- | :--- |
+| `chronicle://guide/{topic}` | `text/markdown` | Workflow guide (`general`, `search`, `artifacts`, `subagents`, `benchmarks`, `debug_errors`, `all`). |
+| `chronicle://status` | `application/json` | Index health, non-sensitive config, and `authorizedExportRoots` (omits `dbPath`). |
+| `chronicle://sessions/{sessionId}/artifacts/{filename}` | `text/markdown` | Read a single top-level `.md` artifact (`<= 512 KB`). |
+| `chronicle://sessions/{sessionId}/inbox` | `application/json` | Undelivered inbox messages (`supported: false` when unavailable). |
 
 ## License
 
