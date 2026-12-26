@@ -2,6 +2,7 @@ import assert from "node:assert";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -990,7 +991,12 @@ describe("Chronicle MCP v3 Tool Query Surface", () => {
   it("resolves session links and artifacts through adapter capabilities", async () => {
     populateSampleData();
 
-    const expectedBrainPrefix = `file:///${fs.realpathSync(brainDir).replaceAll("\\", "/")}`;
+    const expectedRootArtifactUrl = pathToFileURL(
+      fs.realpathSync(path.join(brainDir, "root-sess-1", "implementation_plan.md")),
+    ).href;
+    const expectedChildArtifactUrl = pathToFileURL(
+      fs.realpathSync(path.join(brainDir, "child-sess-1", "walkthrough.md")),
+    ).href;
     const artifactsRes = await callTool("inspect_session", {
       sessionId: "root-sess-1",
       view: "artifacts",
@@ -999,8 +1005,8 @@ describe("Chronicle MCP v3 Tool Query Surface", () => {
     const artifactsText = firstText(artifactsRes);
     assert.ok(artifactsText.includes("File: [implementation_plan.md]"));
     assert.ok(artifactsText.includes("File: [walkthrough.md]"));
-    assert.ok(artifactsText.includes(`${expectedBrainPrefix}/root-sess-1/implementation_plan.md`));
-    assert.ok(artifactsText.includes(`${expectedBrainPrefix}/child-sess-1/walkthrough.md`));
+    assert.ok(artifactsText.includes(expectedRootArtifactUrl));
+    assert.ok(artifactsText.includes(expectedChildArtifactUrl));
 
     assert.strictEqual(store.getSession("orphan-unindexed-id"), null);
     assert.strictEqual(
